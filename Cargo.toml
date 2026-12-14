@@ -19,7 +19,8 @@ futures = "0.3"
 gpui = "=0.3.0"
 # Single-threaded in the browser: the threaded build needs a nightly toolchain and
 # cross-origin isolation headers on every host that serves the page.
-gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+# Shaders compile at startup so that building needs no Metal toolchain from Xcode.
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 log = "0.4"
 parking_lot = "0.12"

@@ -23,7 +23,9 @@ pub enum Highlight {
     Punctuation,
 }
 
-static LANGUAGE: LazyLock<Language> = LazyLock::new(|| tree_sitter_yaml::LANGUAGE.into());
+fn language() -> Language {
+    tree_sitter_yaml::LANGUAGE.into()
+}
 
 /// Later patterns win, so keys come last: they are also strings, numbers or booleans.
 const HIGHLIGHTS: &str = r#"
@@ -40,7 +42,7 @@ const HIGHLIGHTS: &str = r#"
 "#;
 
 static QUERY: LazyLock<Option<(Query, Vec<Highlight>)>> = LazyLock::new(|| {
-    let query = Query::new(&LANGUAGE, HIGHLIGHTS)
+    let query = Query::new(&language(), HIGHLIGHTS)
         .inspect_err(|error| log::error!("invalid highlight query: {error}"))
         .ok()?;
     let highlights = query
@@ -84,7 +86,7 @@ impl Syntax {
     /// Parses `text`, reusing whatever the interpolated tree still describes.
     pub fn parse(&self, text: &Rope) -> Self {
         let mut parser = Parser::new();
-        if let Err(error) = parser.set_language(&LANGUAGE) {
+        if let Err(error) = parser.set_language(&language()) {
             log::error!("could not load the YAML grammar: {error}");
             return self.clone();
         }

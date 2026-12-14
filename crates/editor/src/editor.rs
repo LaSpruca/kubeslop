@@ -21,7 +21,7 @@ use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, ParentElement, Pixels, Point as ScreenPoint, Render, SharedString, Styled,
     Subscription, Task, Window, div, point, px,
 };

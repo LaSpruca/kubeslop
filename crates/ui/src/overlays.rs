@@ -1,0 +1,268 @@
+//! Menus and dialogs. They belong to the window rather than to whatever opened them, so any
+//! view can ask for one and only one of each is ever open.
+
+use std::rc::Rc;
+
+use editor::Editor;
+use gpui::{
+    AnyView, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, Global, IntoElement, ManagedView, ParentElement, Pixels, Point, Render,
+    SharedString, Styled, Subscription, Window, actions, anchored, deferred, div, prelude::*, px,
+};
+
+use crate::{
+    components::{Button, Menu, MenuItem, menu},
+    theme,
+};
+
+actions!(dialog, [ConfirmDialog]);
+
+#[derive(Default)]
+pub struct Overlays {
+    menu: Option<(AnyView, Point<Pixels>, Subscription)>,
+    dialog: Option<(AnyView, Subscription)>,
+    /// What to focus again once everything has closed.
+    previous_focus: Option<FocusHandle>,
+}
+
+struct Handle(Entity<Overlays>);
+
+impl Global for Handle {}
+
+impl Overlays {
+    pub fn init(cx: &mut App) -> Entity<Self> {
+        let overlays = cx.new(|_| Self::default());
+        cx.set_global(Handle(overlays.clone()));
+        overlays
+    }
+
+    pub fn has_dialog(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    fn take_focus(&mut self, handle: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_none() && self.dialog.is_none() {
+            self.previous_focus = window.focused(cx);
+        }
+        window.focus(handle, cx);
+    }
+
+    fn closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_none()
+            && self.dialog.is_none()
+            && let Some(previous) = self.previous_focus.take()
+        {
+            window.focus(&previous, cx);
+        }
+        cx.notify();
+    }
+}
+
+pub fn show_menu(items: Vec<MenuItem>, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let menu = cx.new(|cx| Menu::new(items, cx));
+    show_popover(menu, position, window, cx);
+}
+
+pub fn show_popover<V: ManagedView>(
+    view: Entity<V>,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let overlays = cx.global::<Handle>().0.clone();
+    overlays.update(cx, |overlays, cx| {
+        overlays.take_focus(&view.focus_handle(cx), window, cx);
+        let subscription = cx.subscribe_in(&view, window, |this, _, _: &DismissEvent, window, cx| {
+            this.menu = None;
+            this.closed(window, cx);
+        });
+        overlays.menu = Some((view.into(), position, subscription));
+        cx.notify();
+    });
+}
+
+pub fn show_dialog<V: ManagedView>(view: Entity<V>, window: &mut Window, cx: &mut App) {
+    let overlays = cx.global::<Handle>().0.clone();
+    overlays.update(cx, |overlays, cx| {
+        overlays.take_focus(&view.focus_handle(cx), window, cx);
+        let subscription = cx.subscribe_in(&view, window, |this, _, _: &DismissEvent, window, cx| {
+            this.dialog = None;
+            this.closed(window, cx);
+        });
+        overlays.dialog = Some((view.into(), subscription));
+        cx.notify();
+    });
+}
+
+impl Render for Overlays {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .children(self.dialog.as_ref().map(|(dialog, _)| {
+                deferred(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .occlude()
+                        .bg(gpui::black().opacity(0.4))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .pt(px(90.))
+                        .child(dialog.clone()),
+                )
+                .with_priority(3)
+            }))
+            .children(self.menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .snap_to_window_with_margin(px(6.))
+                        .child(menu.clone()),
+                )
+                .with_priority(4)
+            }))
+    }
+}
+
+pub struct Confirmation {
+    title: SharedString,
+    body: SharedString,
+    action: SharedString,
+    danger: bool,
+    input: Option<Entity<Editor>>,
+    handler: Rc<dyn Fn(&str, &mut Window, &mut App)>,
+    focus_handle: FocusHandle,
+}
+
+impl EventEmitter<DismissEvent> for Confirmation {}
+
+impl Focusable for Confirmation {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.input {
+            Some(input) => input.focus_handle(cx),
+            None => self.focus_handle.clone(),
+        }
+    }
+}
+
+/// Asks before doing something that can't be taken back.
+pub fn confirm(
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    action: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    handler: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let view = cx.new(|cx| Confirmation {
+        title: title.into(),
+        body: body.into(),
+        action: action.into(),
+        danger: true,
+        input: None,
+        handler: Rc::new(move |_, window, cx| handler(window, cx)),
+        focus_handle: cx.focus_handle(),
+    });
+    show_dialog(view, window, cx);
+}
+
+/// Asks for one line of text.
+pub fn prompt(
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    action: impl Into<SharedString>,
+    value: &str,
+    window: &mut Window,
+    cx: &mut App,
+    handler: impl Fn(&str, &mut Window, &mut App) + 'static,
+) {
+    let input = editor::text_field("", window, cx);
+    input.update(cx, |input, cx| {
+        input.set_text(value, cx);
+        input.go_to(0..value.len(), cx);
+    });
+    let view = cx.new(|cx| Confirmation {
+        title: title.into(),
+        body: body.into(),
+        action: action.into(),
+        danger: false,
+        input: Some(input),
+        handler: Rc::new(handler),
+        focus_handle: cx.focus_handle(),
+    });
+    show_dialog(view, window, cx);
+}
+
+impl Confirmation {
+    fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handler = self.handler.clone();
+        let value = self.input.as_ref().map(|input| input.read(cx).text()).unwrap_or_default();
+        cx.emit(DismissEvent);
+        window.defer(cx, move |window, cx| handler(&value, window, cx));
+    }
+}
+
+impl Render for Confirmation {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let action = Button::new("confirm", self.action.clone())
+            .on_click(cx.listener(|this, _, window, cx| this.finish(window, cx)));
+        crate::components::popover()
+            .key_context("Dialog")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ConfirmDialog, window, cx| this.finish(window, cx)))
+            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .w(px(420.))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(self.title.clone()),
+            )
+            .when(!self.body.is_empty(), |this| {
+                this.child(div().text_color(theme::muted()).child(self.body.clone()))
+            })
+            .children(self.input.clone().map(|input| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .bg(theme::background())
+                    .border_1()
+                    .border_color(theme::accent())
+                    .rounded_md()
+                    .child(input)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel", "Cancel")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                    )
+                    .child(if self.danger { action.danger() } else { action.primary() }),
+            )
+    }
+}
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    editor::bind(
+        cx,
+        Some("Dialog"),
+        vec![
+            ("enter", Box::new(ConfirmDialog)),
+            ("escape", Box::new(menu::Cancel)),
+        ],
+    );
+}

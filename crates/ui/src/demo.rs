@@ -1,0 +1,923 @@
+//! A backend with made-up clusters. Tests run against it, and `--demo` lets anyone try the
+//! interface without a cluster. Timers come from GPUI so that it also works in the browser and
+//! under a test's clock.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use futures::{FutureExt as _, SinkExt as _, StreamExt as _, channel::mpsc, future::BoxFuture, stream};
+use gpui::BackgroundExecutor;
+use serde_json::{Value, json};
+use services_api::*;
+
+use crate::time::now;
+
+const TICK: Duration = Duration::from_millis(1500);
+
+pub struct DemoServices {
+    executor: BackgroundExecutor,
+    state: Arc<Mutex<State>>,
+    /// Whether objects change by themselves.
+    lively: bool,
+}
+
+#[derive(Default)]
+struct State {
+    rows: HashMap<Arc<str>, Object>,
+    revision: u64,
+    shells: HashMap<String, mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+#[derive(Clone)]
+struct Object {
+    row: Row,
+    changed: u64,
+    /// Set by an edit; otherwise the manifest is generated from the row.
+    manifest: Option<String>,
+    suspended: bool,
+}
+
+struct DemoKind {
+    group: &'static str,
+    version: &'static str,
+    plural: &'static str,
+    name: &'static str,
+    namespaced: bool,
+    columns: &'static [&'static str],
+}
+
+const fn kind(
+    group: &'static str,
+    version: &'static str,
+    plural: &'static str,
+    name: &'static str,
+    namespaced: bool,
+    columns: &'static [&'static str],
+) -> DemoKind {
+    DemoKind { group, version, plural, name, namespaced, columns }
+}
+
+const KINDS: &[DemoKind] = &[
+    kind("", "v1", "nodes", "Node", false, &["Roles", "Version", "Internal IP"]),
+    kind("", "v1", "namespaces", "Namespace", false, &[]),
+    kind("", "v1", "events", "Event", true, &["Reason", "Object", "Message", "Count"]),
+    kind("", "v1", "pods", "Pod", true, &["Restarts", "Node", "IP"]),
+    kind("apps", "v1", "deployments", "Deployment", true, &["Images"]),
+    kind("apps", "v1", "statefulsets", "StatefulSet", true, &["Images"]),
+    kind("apps", "v1", "daemonsets", "DaemonSet", true, &["Images"]),
+    kind("apps", "v1", "replicasets", "ReplicaSet", true, &["Revision", "Images"]),
+    kind("batch", "v1", "jobs", "Job", true, &["Images"]),
+    kind("batch", "v1", "cronjobs", "CronJob", true, &["Schedule", "Last run"]),
+    kind("", "v1", "services", "Service", true, &["Type", "Cluster IP", "Ports"]),
+    kind("networking.k8s.io", "v1", "ingresses", "Ingress", true, &["Class", "Hosts"]),
+    kind("", "v1", "configmaps", "ConfigMap", true, &["Keys"]),
+    kind("", "v1", "secrets", "Secret", true, &["Type", "Keys"]),
+    kind("", "v1", "persistentvolumeclaims", "PersistentVolumeClaim", true, &["Capacity", "Storage class"]),
+    kind("", "v1", "serviceaccounts", "ServiceAccount", true, &[]),
+    kind("cert-manager.io", "v1", "certificates", "Certificate", true, &["Secret", "Issuer"]),
+    kind("cert-manager.io", "v1", "issuers", "Issuer", true, &[]),
+    kind("argoproj.io", "v1alpha1", "applications", "Application", true, &["Sync status", "Health"]),
+    kind("monitoring.coreos.com", "v1", "servicemonitors", "ServiceMonitor", true, &[]),
+    kind("shop.example.com", "v1", "storefronts", "Storefront", true, &["Theme", "Replicas"]),
+];
+
+const CONTEXTS: &[(&str, &str, &str, u32)] = &[
+    ("gke-prod-us-east1", "~/.kube/config", "v1.33.4-gke.1200", 24),
+    ("gke-prod-europe-west4", "~/.kube/config", "v1.33.4-gke.1200", 18),
+    ("gke-staging", "~/.kube/config", "v1.34.1-gke.2000", 6),
+    ("kind-local", "~/.kube/config", "v1.34.0", 1),
+    ("homelab-k3s", "~/.kube/homelab.yaml", "v1.32.6+k3s1", 3),
+    ("office-lab", "~/.kube/homelab.yaml", "", 0),
+];
+
+/// Name, plural, namespace, pods wanted.
+const APPS: &[(&str, &str, &str, u32)] = &[
+    ("checkout", "deployments", "shop", 6),
+    ("storefront", "deployments", "shop", 8),
+    ("cart", "deployments", "shop", 4),
+    ("search", "deployments", "shop", 3),
+    ("recommendations", "deployments", "shop", 2),
+    ("payments-api", "deployments", "payments", 5),
+    ("payments-worker", "deployments", "payments", 3),
+    ("ledger", "statefulsets", "payments", 3),
+    ("fraud-check", "deployments", "payments", 2),
+    ("postgres", "statefulsets", "data", 3),
+    ("redis", "statefulsets", "data", 3),
+    ("kafka", "statefulsets", "data", 3),
+    ("nightly-report", "cronjobs", "data", 0),
+    ("db-backup", "cronjobs", "data", 0),
+    ("migrate-schema", "jobs", "data", 1),
+    ("grafana", "deployments", "monitoring", 1),
+    ("prometheus", "statefulsets", "monitoring", 2),
+    ("node-exporter", "daemonsets", "monitoring", 4),
+    ("coredns", "deployments", "kube-system", 2),
+    ("metrics-server", "deployments", "kube-system", 1),
+    ("kube-proxy", "daemonsets", "kube-system", 4),
+    ("cert-manager", "deployments", "cert-manager", 1),
+];
+
+fn hash(text: &str) -> u32 {
+    text.bytes().fold(2_166_136_261, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+    })
+}
+
+fn suffix(text: &str, length: usize) -> String {
+    const LETTERS: &[u8] = b"bcdfghjklmnpqrstvwxz2456789";
+    let mut value = u64::from(hash(text)) << 20 | u64::from(hash(&format!("{text}."))) >> 12;
+    (0..length)
+        .map(|_| {
+            let letter = LETTERS[(value % LETTERS.len() as u64) as usize];
+            value /= LETTERS.len() as u64;
+            letter as char
+        })
+        .collect()
+}
+
+impl DemoKind {
+    fn id(&self) -> KindId {
+        KindId::new(self.group, self.version, self.plural)
+    }
+}
+
+fn demo_kind(plural: &str) -> &'static DemoKind {
+    KINDS
+        .iter()
+        .find(|kind| kind.plural == plural)
+        .unwrap_or(&KINDS[0])
+}
+
+impl State {
+    fn add(
+        &mut self,
+        context: &ContextId,
+        plural: &str,
+        namespace: &str,
+        name: &str,
+        status: Status,
+        cells: Vec<String>,
+    ) -> Arc<str> {
+        let kind = demo_kind(plural);
+        let key = format!("{context}/{plural}/{namespace}/{name}");
+        let uid: Arc<str> = key.as_str().into();
+        self.revision += 1;
+        let row = Row {
+            uid: uid.clone(),
+            object: ObjectRef {
+                context: context.clone(),
+                kind: kind.id(),
+                kind_name: kind.name.into(),
+                namespace: namespace.into(),
+                name: name.into(),
+            },
+            status,
+            created: now() - 3600 - i64::from(hash(&key) % 4_000_000),
+            pods: None,
+            system: namespace == "kube-system" || name.starts_with("kube-"),
+            cells,
+        };
+        let object = Object {
+            row,
+            changed: self.revision,
+            manifest: None,
+            suspended: false,
+        };
+        self.rows.insert(uid.clone(), object);
+        uid
+    }
+
+    fn seed(&mut self) {
+        let good = |text| Status::new(Tone::Good, text);
+        let plain = |text| Status::new(Tone::Neutral, text);
+        for (context, _, version, nodes) in CONTEXTS {
+            let context = &ContextId::from(*context);
+            for index in 0..*nodes {
+                let name = format!("{context}-pool-{}", suffix(&format!("{context}{index}"), 5));
+                let cells = vec!["worker".into(), version.to_string(), format!("10.128.0.{}", index + 2)];
+                self.add(context, "nodes", "", &name, good("Ready"), cells);
+            }
+            let mut namespaces: Vec<_> = APPS.iter().map(|app| app.2).collect();
+            namespaces.extend(["default"]);
+            namespaces.sort_unstable();
+            namespaces.dedup();
+            for namespace in namespaces {
+                self.add(context, "namespaces", "", namespace, good("Active"), vec![]);
+                self.add(context, "serviceaccounts", namespace, "default", plain(""), vec![]);
+                let cells = vec!["ca.crt".into()];
+                self.add(context, "configmaps", namespace, "kube-root-ca.crt", plain(""), cells);
+            }
+            for (name, plural, namespace, wanted) in APPS {
+                // Small clusters don't run everything.
+                if *nodes < 4 && hash(&format!("{context}{name}")).is_multiple_of(3) {
+                    continue;
+                }
+                self.add_app(context, name, plural, namespace, *wanted);
+            }
+            let cells = vec!["shop-example-com-tls".into(), "letsencrypt".into()];
+            self.add(context, "certificates", "shop", "shop-example-com", good("Ready"), cells);
+            self.add(context, "issuers", "cert-manager", "letsencrypt", good("Ready"), vec![]);
+            let cells = vec!["Synced".into(), "Healthy".into()];
+            self.add(context, "applications", "argocd", "shop", plain(""), cells);
+            self.add(context, "servicemonitors", "monitoring", "checkout", plain(""), vec![]);
+            let cells = vec!["midnight".into(), "8".into()];
+            self.add(context, "storefronts", "shop", "main", plain(""), cells);
+        }
+        self.break_something();
+    }
+
+    fn add_app(&mut self, context: &ContextId, name: &str, plural: &str, namespace: &str, wanted: u32) {
+        let good = |text| Status::new(Tone::Good, text);
+        let plain = |text| Status::new(Tone::Neutral, text);
+        let image = format!("registry.example.com/{name}:1.{}.2", hash(name) % 40);
+        let (status, cells) = match plural {
+            "cronjobs" => (plain("Scheduled"), vec!["0 2 * * *".into(), "9h ago".into()]),
+            "jobs" => (good("Complete"), vec![image.clone()]),
+            _ => (good("OK"), vec![image.clone()]),
+        };
+        let uid = self.add(context, plural, namespace, name, status, cells);
+        if plural == "cronjobs" {
+            return;
+        }
+        if let Some(object) = self.rows.get_mut(&uid) {
+            object.row.pods = Some((wanted, wanted));
+        }
+        let mut owner = name.to_string();
+        if plural == "deployments" {
+            owner = format!("{name}-{}", suffix(&format!("{context}{name}"), 9));
+            let revision = (hash(name) % 20 + 3).to_string();
+            let set =
+                self.add(context, "replicasets", namespace, &owner, good("OK"), vec![revision, image]);
+            if let Some(object) = self.rows.get_mut(&set) {
+                object.row.pods = Some((wanted, wanted));
+            }
+        }
+        for index in 0..wanted {
+            let pod = if plural == "statefulsets" {
+                format!("{name}-{index}")
+            } else {
+                format!("{owner}-{}", suffix(&format!("{uid}{index}"), 5))
+            };
+            self.add_pod(context, namespace, &pod);
+        }
+        let port = if name == "postgres" { "5432/TCP" } else { "80/TCP" };
+        let address = format!("10.96.{}.{}", hash(name) % 250, hash(&uid) % 250);
+        let cells = vec!["ClusterIP".into(), address, port.into()];
+        self.add(context, "services", namespace, name, plain(""), cells);
+        let cells = vec!["application.yaml, features.json".into()];
+        self.add(context, "configmaps", namespace, &format!("{name}-config"), plain(""), cells);
+        if plural == "statefulsets" {
+            let cells = vec!["Opaque".into(), "password, username".into()];
+            self.add(context, "secrets", namespace, &format!("{name}-credentials"), plain(""), cells);
+            let cells = vec!["50Gi".into(), "standard-rwo".into()];
+            let claim = format!("data-{name}-0");
+            self.add(context, "persistentvolumeclaims", namespace, &claim, good("Bound"), cells);
+        }
+        if name == "storefront" {
+            let cells = vec!["nginx".into(), "shop.example.com".into()];
+            self.add(context, "ingresses", namespace, name, plain(""), cells);
+        }
+    }
+
+    fn add_pod(&mut self, context: &ContextId, namespace: &str, name: &str) -> Arc<str> {
+        let node = format!("{context}-pool-{}", suffix(&format!("{context}{}", hash(name) % 3), 5));
+        let address = format!("10.4.{}.{}", hash(name) % 200, hash(node.as_str()) % 250);
+        let cells = vec!["0".into(), node, address];
+        self.add(context, "pods", namespace, name, Status::new(Tone::Good, "Running"), cells)
+    }
+
+    /// One failing and one updating workload, so the interface has something to say.
+    fn break_something(&mut self) {
+        let failing = "gke-prod-us-east1/deployments/payments/fraud-check";
+        let updating = "gke-staging/deployments/shop/search";
+        let mut pods = Vec::new();
+        for (key, tone, text, pods_ready) in [
+            (failing, Tone::Error, "CrashLoopBackOff", (0, 2)),
+            (updating, Tone::Warning, "Updating", (2, 3)),
+        ] {
+            if let Some(object) = self.rows.get_mut(key) {
+                object.row.status = Status::new(tone, text);
+                object.row.pods = Some(pods_ready);
+                let row = &object.row;
+                pods.push((row.object.clone(), tone, text));
+            }
+        }
+        for (owner, tone, text) in pods {
+            let mut broken = self
+                .rows
+                .values_mut()
+                .filter(|object| runs(&owner, &object.row))
+                .collect::<Vec<_>>();
+            broken.sort_by(|a, b| a.row.uid.cmp(&b.row.uid));
+            let count = if tone == Tone::Error { broken.len() } else { 1 };
+            for pod in broken.into_iter().take(count) {
+                let text = if tone == Tone::Error { text } else { "ContainerCreating" };
+                pod.row.status = Status::new(tone, text);
+                if tone == Tone::Error {
+                    pod.row.cells[0] = "14".into();
+                }
+            }
+            self.event(&owner, "Warning", "BackOff", "Back-off restarting failed container");
+        }
+        let context = ContextId::from("gke-prod-us-east1");
+        let checkout = self.rows.get(format!("{context}/deployments/shop/checkout").as_str());
+        if let Some(owner) = checkout.map(|object| object.row.object.clone()) {
+            self.event(&owner, "Normal", "ScalingReplicaSet", "Scaled up replica set to 6");
+        }
+    }
+
+    fn event(&mut self, about: &ObjectRef, class: &str, reason: &str, message: &str) {
+        let name = format!("{}.{}", about.name, suffix(&format!("{}{reason}", self.revision), 8));
+        let tone = if class == "Warning" { Tone::Warning } else { Tone::Neutral };
+        let object = format!("{}/{}", about.kind_name, about.name);
+        let cells = vec![reason.into(), object, message.into(), "1".into()];
+        let uid =
+            self.add(&about.context, "events", &about.namespace, &name, Status::new(tone, class), cells);
+        if let Some(event) = self.rows.get_mut(&uid) {
+            event.row.created = now();
+        }
+    }
+
+    fn touch(&mut self, uid: &str, change: impl FnOnce(&mut Object)) {
+        self.revision += 1;
+        if let Some(object) = self.rows.get_mut(uid) {
+            change(object);
+            object.changed = self.revision;
+        }
+    }
+
+    fn set_pods(&mut self, object: &ObjectRef, wanted: u32) {
+        let uid = key(object);
+        let pods: Vec<_> = self.pods_of(object);
+        if pods.len() as u32 > wanted {
+            for pod in &pods[wanted as usize..] {
+                self.rows.remove(&pod.uid);
+            }
+            self.revision += 1;
+        }
+        for index in pods.len() as u32..wanted {
+            let name = format!("{}-{}", object.name, suffix(&format!("{uid}{index}{}", self.revision), 5));
+            let pod = self.add_pod(&object.context, &object.namespace, &name);
+            self.touch(&pod, |pod| pod.row.created = now());
+        }
+        self.touch(&uid, |object| object.row.pods = Some((wanted, wanted)));
+        self.event(object, "Normal", "ScalingReplicaSet", &format!("Scaled to {wanted}"));
+    }
+
+    fn pods_of(&self, owner: &ObjectRef) -> Vec<Row> {
+        let mut pods: Vec<_> = self
+            .rows
+            .values()
+            .filter(|object| runs(owner, &object.row))
+            .map(|object| object.row.clone())
+            .collect();
+        pods.sort_by(|a, b| a.uid.cmp(&b.uid));
+        pods
+    }
+
+    fn matches(&self, query: &ResourceQuery) -> HashMap<Arc<str>, (u64, Row)> {
+        self.rows
+            .values()
+            .filter(|object| {
+                let row = &object.row;
+                row.object.context == query.context
+                    && row.object.kind == query.kind
+                    && query.namespace.as_deref().is_none_or(|ns| ns == &*row.object.namespace)
+                    && query.labels.as_deref().is_none_or(|labels| {
+                        let app = labels.strip_prefix("app=").unwrap_or(labels);
+                        app_of(&row.object) == app
+                    })
+                    && query.fields.as_deref().is_none_or(|fields| {
+                        fields
+                            .split(',')
+                            .filter_map(|field| field.strip_prefix("involvedObject.name="))
+                            .all(|name| row.object.name.starts_with(name))
+                    })
+            })
+            .map(|object| (object.row.uid.clone(), (object.changed, object.row.clone())))
+            .collect()
+    }
+
+    fn detail(&self, object: &ObjectRef) -> Result<ObjectDetail, ServiceError> {
+        let key = key(object);
+        let stored = self.rows.get(key.as_str()).ok_or_else(|| {
+            let message = format!("{} \"{}\" not found", object.kind, object.name);
+            ServiceError::new(ErrorKind::NotFound, message)
+        })?;
+        let row = stored.row.clone();
+        let app = app_of(object);
+        let runs_pods = object.kind.runs_pods();
+        let scaled = object.kind.scalable();
+        let image = format!("registry.example.com/{app}:1.{}.2", hash(&app) % 40);
+        let container = Container {
+            name: app.clone(),
+            image,
+            init: false,
+            status: object.kind.is("", "pods").then(|| row.status.clone()),
+            restarts: row.cells.first().and_then(|cell| cell.parse().ok()).unwrap_or(0),
+            ports: vec!["http 8080/TCP".into()],
+            cpu_request: Some(0.25),
+            cpu_limit: Some(1.),
+            memory_request: Some(268_435_456.),
+            memory_limit: Some(536_870_912.),
+        };
+        let labels = BTreeMap::from([
+            ("app".to_string(), app.clone()),
+            ("app.kubernetes.io/managed-by".into(), "Helm".into()),
+        ]);
+        let data_keys = match &*object.kind.plural {
+            "secrets" => row.cells[1].split(", ").map(Into::into).collect(),
+            "configmaps" => row.cells[0].split(", ").map(Into::into).collect(),
+            _ => Vec::new(),
+        };
+        Ok(ObjectDetail {
+            manifest: stored.manifest.clone().unwrap_or_else(|| manifest(&row, &app)),
+            columns: columns(&object.kind.plural),
+            resource_version: stored.changed.to_string(),
+            labels,
+            annotations: BTreeMap::new(),
+            conditions: if runs_pods {
+                vec![Condition {
+                    name: if scaled { "Available" } else { "Ready" }.into(),
+                    holds: row.status.tone == Tone::Good,
+                    tone: row.status.tone,
+                    reason: if scaled { "MinimumReplicasAvailable" } else { "" }.into(),
+                    message: String::new(),
+                    since: row.created,
+                }]
+            } else {
+                Vec::new()
+            },
+            containers: if runs_pods { vec![container] } else { Vec::new() },
+            owners: Vec::new(),
+            pod_selector: (runs_pods && !object.kind.is("", "pods")).then(|| format!("app={app}")),
+            replicas: scaled.then(|| row.pods.map_or(0, |pods| pods.1)),
+            suspended: object.kind.is("batch", "cronjobs").then_some(stored.suspended),
+            unschedulable: object.kind.is("", "nodes").then_some(stored.suspended),
+            data_keys,
+            facts: Vec::new(),
+            row,
+        })
+    }
+}
+
+fn key(object: &ObjectRef) -> String {
+    format!("{}/{}/{}/{}", object.context, object.kind.plural, object.namespace, object.name)
+}
+
+fn runs(owner: &ObjectRef, pod: &Row) -> bool {
+    pod.object.kind.is("", "pods")
+        && pod.object.context == owner.context
+        && pod.object.namespace == owner.namespace
+        && app_of(&pod.object) == app_of(owner)
+}
+
+/// The app an object belongs to, going by its name.
+fn app_of(object: &ObjectRef) -> String {
+    APPS.iter()
+        .map(|app| app.0)
+        .filter(|app| {
+            object.name.strip_prefix(app).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        })
+        .max_by_key(|app| app.len())
+        .map_or_else(|| object.name.to_string(), Into::into)
+}
+
+fn columns(plural: &str) -> Vec<Column> {
+    demo_kind(plural)
+        .columns
+        .iter()
+        .map(|name| match *name {
+            "Restarts" | "Count" | "Revision" | "Replicas" => Column::number(name),
+            name => Column::text(name),
+        })
+        .collect()
+}
+
+fn manifest(row: &Row, app: &str) -> String {
+    let object = &row.object;
+    let mut text = format!("apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n", object.kind.api_version(), object.kind_name, object.name);
+    if !object.namespace.is_empty() {
+        text += &format!("  namespace: {}\n", object.namespace);
+    }
+    text += &format!("  labels:\n    app: {app}\n    app.kubernetes.io/managed-by: Helm\n");
+    let template = |indent: usize| {
+        let body = format!(
+            "containers:\n  - name: {app}\n    image: registry.example.com/{app}:1.{}.2\n    ports:\n      - name: http\n        containerPort: 8080\n        protocol: TCP\n    env:\n      - name: LOG_LEVEL\n        value: \"info\"\n    resources:\n      limits:\n        cpu: \"1\"\n        memory: 512Mi\n      requests:\n        cpu: 250m\n        memory: 256Mi\n    readinessProbe:\n      httpGet:\n        path: /healthz\n        port: http\n      periodSeconds: 10\nrestartPolicy: Always\nterminationGracePeriodSeconds: 30\n",
+            hash(app) % 40
+        );
+        body.lines().map(|line| format!("{:indent$}{line}\n", "")).collect::<String>()
+    };
+    match &*object.kind.plural {
+        "pods" => text + "spec:\n" + &template(2),
+        "deployments" | "statefulsets" | "replicasets" => {
+            let replicas = row.pods.map_or(0, |pods| pods.1);
+            text + &format!("spec:\n  replicas: {replicas}\n  revisionHistoryLimit: 10\n  selector:\n    matchLabels:\n      app: {app}\n  template:\n    metadata:\n      labels:\n        app: {app}\n    spec:\n")
+                + &template(6)
+        }
+        "configmaps" => text + "data:\n  application.yaml: |\n    server:\n      port: 8080\n  features.json: '{\"newCheckout\": true}'\n",
+        "secrets" => text + "type: Opaque\ndata:\n  password: aHVudGVyMg==\n  username: YWRtaW4=\n",
+        "services" => text + &format!("spec:\n  type: ClusterIP\n  selector:\n    app: {app}\n  ports:\n    - name: http\n      port: 80\n      targetPort: http\n"),
+        _ => text + "spec: {}\n",
+    }
+}
+
+fn schema() -> Value {
+    let quantity = json!({"type": "object", "additionalProperties": {"x-kubernetes-int-or-string": true},
+        "description": "Amounts of compute resources, such as cpu and memory."});
+    let container = json!({"type": "object", "required": ["name"], "description": "A single application container that you want to run within a pod.", "properties": {
+        "name": {"type": "string", "description": "Name of the container. Each container in a pod must have a unique name."},
+        "image": {"type": "string", "description": "Container image name."},
+        "imagePullPolicy": {"type": "string", "enum": ["Always", "IfNotPresent", "Never"], "description": "When to pull the image. Defaults to Always if the :latest tag is used."},
+        "ports": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "containerPort": {"type": "integer"}, "protocol": {"type": "string", "enum": ["TCP", "UDP", "SCTP"]}}}},
+        "env": {"type": "array", "items": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "value": {"type": "string"}, "valueFrom": {"type": "object"}}}},
+        "resources": {"type": "object", "properties": {"limits": quantity, "requests": quantity}},
+        "readinessProbe": {"type": "object", "properties": {"httpGet": {"type": "object", "properties": {"path": {"type": "string"}, "port": {"x-kubernetes-int-or-string": true}}}, "periodSeconds": {"type": "integer"}, "timeoutSeconds": {"type": "integer"}}}
+    }});
+    let pod = json!({"type": "object", "properties": {
+        "containers": {"type": "array", "items": container, "description": "Containers belonging to the pod."},
+        "restartPolicy": {"type": "string", "enum": ["Always", "OnFailure", "Never"], "description": "Restart policy for all containers within the pod."},
+        "terminationGracePeriodSeconds": {"type": "integer"},
+        "serviceAccountName": {"type": "string"},
+        "nodeSelector": {"type": "object", "additionalProperties": {"type": "string"}}
+    }});
+    let mut spec = json!({
+        "replicas": {"type": "integer", "description": "Number of desired pods. Defaults to 1."},
+        "revisionHistoryLimit": {"type": "integer", "description": "How many old ReplicaSets to keep so that a rollback is possible."},
+        "minReadySeconds": {"type": "integer", "description": "How long a new pod must be ready before it counts as available."},
+        "paused": {"type": "boolean", "description": "Whether the deployment is paused."},
+        "selector": {"type": "object", "properties": {"matchLabels": {"type": "object", "additionalProperties": {"type": "string"}}}},
+        "strategy": {"type": "object", "properties": {"type": {"type": "string", "enum": ["RollingUpdate", "Recreate"]}}},
+        "template": {"type": "object", "properties": {"metadata": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}, "spec": pod}}
+    });
+    if let (Some(spec), Some(pod)) = (spec.as_object_mut(), pod["properties"].as_object()) {
+        for (name, value) in pod {
+            spec.entry(name.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    json!({"type": "object", "properties": {
+        "apiVersion": {"type": "string"}, "kind": {"type": "string"},
+        "metadata": {"type": "object", "properties": {
+            "name": {"type": "string"}, "namespace": {"type": "string"},
+            "labels": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Map of string keys and values that can be used to organize and categorize objects."},
+            "annotations": {"type": "object", "additionalProperties": {"type": "string"}}
+        }},
+        "spec": {"type": "object", "properties": spec},
+        "type": {"type": "string"},
+        "data": {"type": "object", "additionalProperties": {"type": "string"}}
+    }})
+}
+
+impl DemoServices {
+    pub fn new(executor: BackgroundExecutor, lively: bool) -> Self {
+        let mut state = State::default();
+        state.seed();
+        let services = Self {
+            executor,
+            state: Arc::new(Mutex::new(state)),
+            lively,
+        };
+        if lively {
+            services.stir();
+        }
+        services
+    }
+
+    /// Rolls through small changes the way a real cluster does.
+    fn stir(&self) {
+        let (state, executor) = (Arc::downgrade(&self.state), self.executor.clone());
+        self.executor
+            .spawn(async move {
+                let mut tick = 0u32;
+                loop {
+                    executor.timer(TICK * 2).await;
+                    let Some(state) = state.upgrade() else { return };
+                    let mut state = lock(&state);
+                    tick += 1;
+                    let mut deployments: Vec<_> = state
+                        .rows
+                        .values()
+                        .filter(|object| object.row.object.kind.is("apps", "deployments"))
+                        .filter(|object| object.row.status.tone != Tone::Error)
+                        .map(|object| object.row.uid.clone())
+                        .collect();
+                    deployments.sort_unstable();
+                    let Some(uid) = deployments.get(hash(&(tick / 2).to_string()) as usize % deployments.len().max(1)).cloned() else {
+                        continue;
+                    };
+                    state.touch(&uid, |object| {
+                        let wanted = object.row.pods.map_or(1, |pods| pods.1);
+                        if tick.is_multiple_of(2) {
+                            object.row.status = Status::new(Tone::Warning, "Updating");
+                            object.row.pods = Some((wanted.saturating_sub(1), wanted));
+                        } else {
+                            object.row.status = Status::new(Tone::Good, "OK");
+                            object.row.pods = Some((wanted, wanted));
+                        }
+                    });
+                }
+            })
+            .detach();
+    }
+
+    fn connection(&self, context: ContextId) -> EventStream {
+        let executor = self.executor.clone();
+        let known = CONTEXTS.iter().find(|known| known.0 == &*context.0);
+        let version = known.map(|known| known.2).unwrap_or_default();
+        let delay = Duration::from_millis(u64::from(300 + hash(&context.0) % 700));
+        stream::once(async move {
+            executor.timer(delay).await;
+            Event::Connection(if version.is_empty() {
+                Connection::Error("dial tcp 192.168.40.12:6443: connect: no route to host".into())
+            } else {
+                Connection::Connected {
+                    version: version.into(),
+                    latency_ms: 9 + hash(&context.0) % 30,
+                }
+            })
+        })
+        .chain(stream::pending())
+        .boxed()
+    }
+
+    fn resources(&self, query: ResourceQuery) -> EventStream {
+        let first = lock(&self.state).matches(&query);
+        let snapshot = Event::Snapshot {
+            columns: columns(&query.kind.plural),
+            rows: first.values().map(|(_, row)| row.clone()).collect(),
+        };
+        let (state, executor) = (self.state.clone(), self.executor.clone());
+        let changes = stream::unfold(first, move |mut seen| {
+            let (state, executor, query) = (state.clone(), executor.clone(), query.clone());
+            async move {
+                loop {
+                    executor.timer(TICK).await;
+                    let current = lock(&state).matches(&query);
+                    let upserted: Vec<_> = current
+                        .iter()
+                        .filter(|(uid, (changed, _))| seen.get(*uid).is_none_or(|old| old.0 != *changed))
+                        .map(|(_, (_, row))| row.clone())
+                        .collect();
+                    let removed: Vec<_> =
+                        seen.keys().filter(|uid| !current.contains_key(*uid)).map(|uid| uid.to_string()).collect();
+                    seen = current;
+                    if !upserted.is_empty() || !removed.is_empty() {
+                        return Some((Event::Changes { upserted, removed }, seen));
+                    }
+                }
+            }
+        });
+        stream::once(async { snapshot }).chain(changes).boxed()
+    }
+
+    fn object(&self, object: ObjectRef) -> EventStream {
+        let (state, executor) = (self.state.clone(), self.executor.clone());
+        stream::unfold(None::<String>, move |seen| {
+            let (state, executor, object) = (state.clone(), executor.clone(), object.clone());
+            async move {
+                loop {
+                    let detail = lock(&state).detail(&object);
+                    match detail {
+                        Ok(detail) if seen.as_ref() != Some(&detail.resource_version) => {
+                            let version = detail.resource_version.clone();
+                            return Some((Event::Object(Box::new(detail)), Some(version)));
+                        }
+                        Err(_) if seen.as_deref() != Some("") => {
+                            return Some((Event::ObjectDeleted, Some(String::new())));
+                        }
+                        _ => executor.timer(TICK).await,
+                    }
+                }
+            }
+        })
+        .boxed()
+    }
+
+    fn logs(&self, query: LogQuery) -> EventStream {
+        let executor = self.executor.clone();
+        let pods = if query.object.kind.is("", "pods") {
+            vec![query.object.name.clone()]
+        } else {
+            lock(&self.state).pods_of(&query.object).into_iter().map(|pod| pod.object.name).collect()
+        };
+        let container: Arc<str> = app_of(&query.object).into();
+        let line = move |index: u32| {
+            let pod = pods.get(index as usize % pods.len().max(1))?.clone();
+            let text = match index % 11 {
+                3 => "level=warn msg=\"slow query\" duration=812ms table=orders".to_string(),
+                7 => "level=error msg=\"upstream timed out\" upstream=ledger attempt=1".into(),
+                _ => format!("level=info msg=\"request completed\" status=200 duration={}ms request_id={}", 4 + index * 7 % 60, suffix(&index.to_string(), 8)),
+            };
+            let time = Some(crate::time::now_ms() - i64::from(200u32.saturating_sub(index)) * 900);
+            Some(LogLine { pod, container: container.clone(), time, text })
+        };
+        let tail = query.tail.min(200);
+        let first = Event::Logs((0..tail).filter_map(&line).collect());
+        if !self.lively {
+            return stream::once(async { first }).chain(stream::pending()).boxed();
+        }
+        stream::once(async { first })
+            .chain(stream::unfold(tail, move |index| {
+                let (executor, line) = (executor.clone(), line.clone());
+                async move {
+                    executor.timer(TICK / 2).await;
+                    Some((Event::Logs(line(index).into_iter().collect()), index + 1))
+                }
+            }))
+            .boxed()
+    }
+
+    fn metrics(&self, object: ObjectRef) -> EventStream {
+        let executor = self.executor.clone();
+        let lively = self.lively;
+        let pods = if object.kind.is("", "pods") {
+            1.
+        } else {
+            lock(&self.state).pods_of(&object).len() as f64
+        };
+        let seed = f64::from(hash(&key(&object)) % 100) / 10.;
+        stream::unfold(true, move |first| {
+            let executor = executor.clone();
+            async move {
+                if !first {
+                    if !lively {
+                        futures::future::pending::<()>().await;
+                    }
+                    executor.timer(Duration::from_secs(15)).await;
+                }
+                let end = now() / 30 * 30;
+                let samples = (0..240)
+                    .map(|index| {
+                        let time = end - (239 - index) * 30;
+                        let at = time as f64 / 600. + seed;
+                        let wave = at.sin() * 0.5 + (at * 2.7).sin() * 0.3 + (at * 9.1).sin() * 0.2;
+                        Sample {
+                            time,
+                            cpu: pods * (0.16 + wave * 0.06),
+                            memory: pods * 1_048_576. * (205. + wave * 14.),
+                        }
+                    })
+                    .collect();
+                let snapshot = MetricsSnapshot {
+                    samples,
+                    cpu_request: Some(pods * 0.25),
+                    cpu_limit: Some(pods),
+                    memory_request: Some(pods * 268_435_456.),
+                    memory_limit: Some(pods * 536_870_912.),
+                    unavailable: (pods == 0.).then(|| "No running pods, so there is no usage to chart.".into()),
+                };
+                Some((Event::Metrics(snapshot), false))
+            }
+        })
+        .boxed()
+    }
+
+    /// Echoes input and answers a couple of commands.
+    fn shell(&self, session: String, pod: String) -> EventStream {
+        let (sender, input) = mpsc::unbounded();
+        lock(&self.state).shells.insert(session, sender);
+        let prompt = format!("\x1b[32m{pod}\x1b[0m:/app$ ");
+        let (mut output, events) = mpsc::channel(16);
+        self.executor
+            .spawn(async move {
+                let mut input = input;
+                let mut line = String::new();
+                output.send(Event::ShellOutput(prompt.clone().into_bytes())).await.ok();
+                while let Some(data) = input.next().await {
+                    let mut reply = String::new();
+                    for character in String::from_utf8_lossy(&data).chars() {
+                        match character {
+                            '\r' => {
+                                let result = match line.trim() {
+                                    "" => String::new(),
+                                    "ls" => "\x1b[34mbin\x1b[0m  \x1b[34mconfig\x1b[0m  server\r\n".into(),
+                                    "whoami" => "app\r\n".into(),
+                                    "exit" => {
+                                        output.send(Event::ShellExited(None)).await.ok();
+                                        return;
+                                    }
+                                    other => format!("sh: {other}: not found\r\n"),
+                                };
+                                reply += &format!("\r\n{result}{prompt}");
+                                line.clear();
+                            }
+                            '\x7f' if line.pop().is_some() => reply += "\x08 \x08",
+                            character if !character.is_control() => {
+                                line.push(character);
+                                reply.push(character);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if output.send(Event::ShellOutput(reply.into_bytes())).await.is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        events.boxed()
+    }
+}
+
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn answer(state: &mut State, request: Request) -> Result<Response, ServiceError> {
+    match request {
+        Request::Capabilities => Ok(Response::Capabilities(Capabilities { edit: true, shell: true })),
+        Request::ListContexts => Ok(Response::Contexts(
+            CONTEXTS
+                .iter()
+                .map(|(name, source, ..)| ContextInfo {
+                    id: (*name).into(),
+                    cluster: (*name).into(),
+                    server: format!("https://{name}.example.com"),
+                    source: (*source).into(),
+                })
+                .collect(),
+        )),
+        Request::Discover { .. } => Ok(Response::Kinds(
+            KINDS
+                .iter()
+                .map(|kind| Kind {
+                    id: kind.id(),
+                    name: kind.name.into(),
+                    namespaced: kind.namespaced,
+                    custom: kind.group.contains('.') && !kind.group.ends_with("k8s.io"),
+                })
+                .collect(),
+        )),
+        Request::GetObject { object } => Ok(Response::Object(Box::new(state.detail(&object)?))),
+        Request::Schema { .. } => Ok(Response::Schema(schema())),
+        Request::Apply { object, manifest, resource_version, dry_run } => {
+            let mut detail = state.detail(&object)?;
+            if detail.resource_version != resource_version {
+                let message = "The object has been modified since you started editing";
+                return Err(ServiceError::new(ErrorKind::Conflict, message));
+            }
+            detail.manifest = manifest.clone();
+            if !dry_run {
+                state.touch(&key(&object), |object| object.manifest = Some(manifest));
+                let replicas = detail.manifest.lines().find_map(|line| line.strip_prefix("  replicas: "));
+                if let Some(replicas) = replicas.and_then(|value| value.trim().parse().ok())
+                    && Some(replicas) != detail.replicas
+                {
+                    state.set_pods(&object, replicas);
+                }
+                detail = state.detail(&object)?;
+            }
+            Ok(Response::Applied(Box::new(detail)))
+        }
+        Request::Delete { object } => {
+            state.detail(&object)?;
+            let pods = state.pods_of(&object);
+            for uid in pods.iter().map(|pod| pod.uid.to_string()).chain([key(&object)]) {
+                state.rows.remove(uid.as_str());
+            }
+            Ok(Response::Done)
+        }
+        Request::Scale { object, replicas } => {
+            state.detail(&object)?;
+            state.set_pods(&object, replicas);
+            Ok(Response::Done)
+        }
+        Request::Restart { object } => {
+            state.detail(&object)?;
+            state.event(&object, "Normal", "Restarted", "Rolling restart requested");
+            Ok(Response::Done)
+        }
+        Request::SetSuspended { object, suspended } | Request::SetCordoned { object, cordoned: suspended } => {
+            state.detail(&object)?;
+            state.touch(&key(&object), |object| object.suspended = suspended);
+            Ok(Response::Done)
+        }
+        Request::ShellInput { session, data } => {
+            if let Some(shell) = state.shells.get(&session) {
+                shell.unbounded_send(data).ok();
+            }
+            Ok(Response::Done)
+        }
+        Request::ShellResize { .. } => Ok(Response::Done),
+    }
+}
+
+impl Services for DemoServices {
+    fn request(&self, request: Request) -> BoxFuture<'static, Result<Response, ServiceError>> {
+        let state = self.state.clone();
+        async move { answer(&mut lock(&state), request) }.boxed()
+    }
+
+    fn subscribe(&self, topic: Topic) -> EventStream {
+        match topic {
+            Topic::Connection { context } => self.connection(context),
+            Topic::Resources(query) => self.resources(query),
+            Topic::Object { object } => self.object(object),
+            Topic::Logs(query) => self.logs(query),
+            Topic::Metrics { object } => self.metrics(object),
+            Topic::Shell { session, pod, .. } => self.shell(session, pod),
+        }
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "groups": [
+    { "id": "prod", "name": "Production" },
+    { "id": "staging", "name": "Staging" },
+    { "id": "local", "name": "Local" }
+  ],
+  "contexts": [
+    { "id": "office-lab", "connect_at_startup": true },
+    { "id": "gke-prod-us-east1", "name": "US East", "group": "prod", "connect_at_startup": true },
+    { "id": "gke-prod-europe-west4", "group": "prod", "connect_at_startup": true },
+    { "id": "gke-staging", "group": "staging", "connect_at_startup": true },
+    { "id": "kind-local", "group": "local" },
+    { "id": "homelab-k3s", "group": "local" }
+  ]
+}
