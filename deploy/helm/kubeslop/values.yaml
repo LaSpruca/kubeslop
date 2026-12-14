@@ -27,7 +27,8 @@ signIn:
   # The host people open, such as kubeslop.example.com.
   host: ""
   issuerUrl: ""
-  # A Secret with the keys client-id, client-secret and cookie-secret.
+  # A Secret with the keys client-id, client-secret, cookie-secret (32 random bytes) and
+  # proxy-secret (any long random text; it is how the server knows the proxy).
   existingSecret: ""
   # Who may sign in at all.
   emailDomains: []
@@ -41,6 +42,8 @@ signIn:
   # Only offered to people who are signed in, and only if their own roles permit it.
   allowEdit: true
   allowShell: true
+  # Which header names the user: x-forwarded-email or x-forwarded-user.
+  userHeader: x-forwarded-email
   proxy:
     image: quay.io/oauth2-proxy/oauth2-proxy:v7.13.0
     extraArgs: []

@@ -836,6 +836,10 @@ fn pod_status(object: &Value) -> Status {
     if statuses.is_empty() {
         let scheduled = condition(object, "PodScheduled");
         return match scheduled.filter(|scheduled| scheduled["status"] == "False") {
+            // Something holds it back on purpose until it has what it needs.
+            Some(scheduled) if scheduled["reason"] == "SchedulingGated" => {
+                Status::new(Tone::Neutral, "Held back")
+            }
             Some(_) => Status::new(Tone::Error, "Can't be scheduled"),
             None => Status::new(Tone::Warning, "Pending"),
         };

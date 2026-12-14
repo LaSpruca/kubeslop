@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::get,
 };
+use base64::{Engine as _, prelude::BASE64_STANDARD as BASE64};
 use parking_lot::Mutex;
 use services::Identity;
 use services_api::{Services, ServicesHandle};
@@ -31,9 +32,11 @@ const LARGEST_MESSAGE: usize = 4 * 1024 * 1024;
 pub enum SignIn {
     /// Everybody shares the server's own permissions.
     None,
-    /// A proxy in front signs people in and names them in headers. Only safe when nothing but
-    /// that proxy can reach the server.
+    /// A proxy in front signs people in and names them in headers.
     Proxy {
+        /// What the proxy sends as its password. Listening on loopback alone isn't enough to
+        /// know it is the proxy: `kubectl port-forward` gets there too.
+        secret: String,
         user: HeaderName,
         groups: HeaderName,
         prefix: String,
@@ -157,8 +160,28 @@ fn check_origin(headers: &HeaderMap, hosts: &[String]) -> Result<(), &'static st
     }
 }
 
+fn is_from_proxy(headers: &HeaderMap, secret: &str) -> bool {
+    let password = || {
+        let sent = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+        let decoded = BASE64.decode(sent.strip_prefix("Basic ")?).ok()?;
+        let colon = decoded.iter().position(|byte| *byte == b':')?;
+        Some(decoded[colon + 1..].to_vec())
+    };
+    // Compared in full, so that the time it takes says nothing about where it differs.
+    password().is_some_and(|password| {
+        !secret.is_empty()
+            && password.len() == secret.len()
+            && password
+                .iter()
+                .zip(secret.bytes())
+                .fold(0, |different, (a, b)| different | (a ^ b))
+                == 0
+    })
+}
+
 fn identify(headers: &HeaderMap, sign_in: &SignIn) -> Result<Option<Identity>, &'static str> {
     let SignIn::Proxy {
+        secret,
         user,
         groups,
         prefix,
@@ -167,6 +190,9 @@ fn identify(headers: &HeaderMap, sign_in: &SignIn) -> Result<Option<Identity>, &
     else {
         return Ok(None);
     };
+    if !is_from_proxy(headers, secret) {
+        return Err("the request did not come through the sign-in proxy");
+    }
     let mut users = headers.get_all(user).iter();
     let name = users
         .next()
@@ -232,10 +258,12 @@ mod tests {
     fn takes_identities_from_the_proxy_only() {
         let claims = headers(&[
             ("x-forwarded-email", "ana@example.com"),
+            ("authorization", "Basic YW5hOm9wZW4gc2VzYW1l"),
             ("x-forwarded-groups", "devs, system:masters,devs,others"),
         ]);
         assert_eq!(identify(&claims, &SignIn::None), Ok(None));
         let proxy = SignIn::Proxy {
+            secret: "open sesame".into(),
             user: HeaderName::from_static("x-forwarded-email"),
             groups: HeaderName::from_static("x-forwarded-groups"),
             prefix: String::new(),
@@ -247,6 +275,20 @@ mod tests {
         };
         assert_eq!(identify(&claims, &proxy), Ok(Some(expected)));
         assert!(identify(&HeaderMap::new(), &proxy).is_err());
-        assert!(identify(&headers(&[("x-forwarded-email", "system:admin")]), &proxy).is_err());
+        for forged in ["Basic YW5hOm9wZW4gc2VzYW1m", "Basic YW5hOg==", "Bearer x"] {
+            let mut claims = claims.clone();
+            claims.insert("authorization", HeaderValue::from_static(forged));
+            assert!(identify(&claims, &proxy).is_err(), "{forged}");
+        }
+        assert!(
+            identify(
+                &headers(&[
+                    ("x-forwarded-email", "system:admin"),
+                    ("authorization", "Basic YW5hOm9wZW4gc2VzYW1l")
+                ]),
+                &proxy
+            )
+            .is_err()
+        );
     }
 }

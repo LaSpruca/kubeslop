@@ -56,6 +56,15 @@ struct Arguments {
     )]
     groups_header: HeaderName,
 
+    /// The password the sign-in proxy proves itself with.
+    #[arg(
+        long,
+        env = "KUBESLOP_PROXY_SECRET",
+        default_value = "",
+        hide_env_values = true
+    )]
+    proxy_secret: String,
+
     /// Put before user and group names, where the cluster's own sign-in does the same.
     #[arg(long, env = "KUBESLOP_IDENTITY_PREFIX", default_value = "")]
     identity_prefix: String,
@@ -89,7 +98,6 @@ async fn main() -> anyhow::Result<()> {
     let sign_in = match arguments.sign_in {
         SignInMode::None => SignIn::None,
         SignInMode::Proxy => {
-            // Anyone else who could reach the port could claim to be anybody.
             ensure!(
                 arguments.listen.ip().is_loopback(),
                 "signing in through a proxy needs a loopback address to listen on"
@@ -98,7 +106,12 @@ async fn main() -> anyhow::Result<()> {
                 arguments.kubeconfig.is_empty(),
                 "signing in works only for the cluster the server runs in"
             );
+            ensure!(
+                arguments.proxy_secret.len() >= 16,
+                "signing in through a proxy needs a proxy secret of at least 16 characters"
+            );
             SignIn::Proxy {
+                secret: arguments.proxy_secret,
                 user: arguments.user_header,
                 groups: arguments.groups_header,
                 prefix: arguments.identity_prefix,
