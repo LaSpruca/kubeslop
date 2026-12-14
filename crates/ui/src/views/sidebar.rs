@@ -12,8 +12,8 @@ use services_api::{Connection, ContextId, Kind, Tone};
 use crate::{
     assets::IconName,
     components::{
-        DragPreview, Icon, IconButton, MenuItem, NoPreview, ScrollbarState, checkbox,
-        connection_dot, scrollbar, tooltip,
+        DragPreview, Icon, IconButton, MenuItem, NoPreview, OneWayScroll as _, ScrollbarState,
+        checkbox, connection_dot, scrollbar, tooltip,
     },
     nav::{self, Destination, Folder},
     overlays, shell,
@@ -1041,6 +1041,7 @@ impl Render for Sidebar {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .track_scroll(&self.contexts_scroll)
                             .py_1p5()
                             .children(contexts),
@@ -1067,6 +1068,7 @@ impl Render for Sidebar {
                     .child(
                         uniform_list("nav", self.nav.len(), cx.processor(Self::render_nav))
                             .track_scroll(&self.nav_scroll)
+                            .one_way_scroll()
                             .size_full()
                             .py_1p5(),
                     )

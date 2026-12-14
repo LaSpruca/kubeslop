@@ -95,6 +95,10 @@ impl Focusable for Clusters {
 }
 
 impl Item for Clusters {
+    fn is_list(&self) -> bool {
+        true
+    }
+
     fn title(&self, _: &App) -> SharedString {
         "Overview".into()
     }
@@ -275,6 +279,7 @@ impl Render for Clusters {
                             .id("cards")
                             .size_full()
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .track_scroll(&self.scroll)
                             .p_4()
                             .flex()

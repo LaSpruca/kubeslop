@@ -675,7 +675,11 @@ impl EditorElement {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     editor.update(cx, |editor, cx| {
                         if editor.mode == Mode::Full {
-                            editor.scroll_by(event.delta.pixel_delta(line_height), cx);
+                            let mut delta = event.delta.pixel_delta(line_height);
+                            if event.delta.precise() {
+                                editor.scroll_gesture.filter(&mut delta, event.touch_phase);
+                            }
+                            editor.scroll_by(delta, cx);
                             cx.stop_propagation();
                         }
                     });

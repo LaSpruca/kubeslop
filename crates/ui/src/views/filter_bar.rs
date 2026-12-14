@@ -411,6 +411,7 @@ impl FilterBar {
             .w(px(400.))
             .max_h(px(340.))
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .p_1();
         let mut heading = "";
         for (index, suggestion) in self.suggestions.iter().enumerate() {

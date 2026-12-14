@@ -658,6 +658,7 @@ impl ObjectView {
                     .id("overview")
                     .size_full()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .track_scroll(&self.scroll)
                     .p_4()
                     .flex()
@@ -735,6 +736,7 @@ impl ObjectView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .children(rows)
             .into_any_element()
     }

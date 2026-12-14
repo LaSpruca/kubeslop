@@ -11,7 +11,7 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::{
     assets::IconName,
-    components::{Button, Icon, ScrollbarState, banner, empty, scrollbar},
+    components::{Button, Icon, OneWayScroll as _, ScrollbarState, banner, empty, scrollbar},
     schema::{Schema, SchemaAssist, structural_problems},
     stores::AppState,
     theme,
@@ -357,6 +357,7 @@ impl YamlView {
                         .collect::<Vec<_>>()
                 })
                 .track_scroll(&self.diff_scroll)
+                .one_way_scroll()
                 .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
                 .size_full(),
             )

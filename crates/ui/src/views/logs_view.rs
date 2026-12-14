@@ -12,7 +12,8 @@ use services_api::{Event, LogLine, LogQuery, ObjectRef, ServiceError, Tone, Topi
 use crate::{
     assets::IconName,
     components::{
-        Button, Icon, IconButton, MenuItem, ScrollbarState, banner, checkbox, empty, scrollbar,
+        Button, Icon, IconButton, MenuItem, OneWayScroll as _, ScrollbarState, banner, checkbox,
+        empty, scrollbar,
     },
     overlays,
     stores::{AppState, contexts::Selected},
@@ -390,6 +391,7 @@ impl Render for LogsView {
                     .child(
                         uniform_list("log", count, cx.processor(Self::render_lines))
                             .track_scroll(&self.scroll)
+                            .one_way_scroll()
                             .with_horizontal_sizing_behavior(
                                 gpui::ListHorizontalSizingBehavior::Unconstrained,
                             )

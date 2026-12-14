@@ -22,6 +22,8 @@ actions!(
 pub struct Workspace {
     tree: Tree<Entity<Pane>>,
     active: Entity<Pane>,
+    /// Every pane that has been active, the latest last.
+    recent: Vec<Entity<Pane>>,
     focus_handle: FocusHandle,
 }
 
@@ -44,6 +46,7 @@ impl Workspace {
         let mut workspace = Self {
             tree: Tree::Leaf(pane.clone()),
             active: pane,
+            recent: Vec::new(),
             focus_handle: cx.focus_handle(),
         };
         workspace.tree_changed(cx);
@@ -99,6 +102,54 @@ impl Workspace {
         }
     }
 
+    /// Opens something picked from a list without covering the list: in the pane without a list
+    /// that was used last, or else in a new one beside it.
+    pub fn open_beside<T: Item>(
+        &mut self,
+        list: EntityId,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<T>,
+    ) {
+        let Some((from, _)) = self.find(|item| item.id() == list, cx) else {
+            return self.open(key, window, cx, build);
+        };
+        let existing = self.find(|item| item.key(cx) == key, cx);
+        if existing.as_ref().is_some_and(|(pane, _)| *pane != from) {
+            self.go_to(key, window, cx);
+            return;
+        }
+        let shows_list = |pane: &Entity<Pane>| {
+            let pane = pane.read(cx);
+            pane.active_item().is_some_and(|item| item.is_list(cx))
+        };
+        let target = self
+            .recent
+            .iter()
+            .rev()
+            .find(|pane| **pane != from && !shows_list(pane))
+            .cloned();
+        let target = target.unwrap_or_else(|| {
+            let new = Self::new_pane(window, cx);
+            self.tree.split(&from, new.clone(), Side::Right);
+            new
+        });
+        if let Some((_, index)) = existing {
+            // It is behind the list. Moving it keeps whatever was being done in it.
+            let id = from.read(cx).items().nth(index).map(|item| item.id());
+            self.move_items(&from, id.into_iter().collect(), &target, None, window, cx);
+        } else {
+            let item = build(window, cx);
+            self.active = target.clone();
+            self.tree_changed(cx);
+            target.update(cx, |pane, cx| {
+                pane.add(Rc::new(item), None, cx);
+                pane.focus_active(window, cx);
+            });
+        }
+    }
+
     pub fn go_to(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((pane, index)) = self.find(|item| item.key(cx) == key, cx) else {
             return false;
@@ -137,6 +188,9 @@ impl Workspace {
     fn tree_changed(&mut self, cx: &mut Context<Self>) {
         let panes = self.panes();
         let only = panes.len() == 1;
+        self.recent
+            .retain(|pane| *pane != self.active && panes.contains(pane));
+        self.recent.push(self.active.clone());
         for pane in panes {
             let active = pane == self.active;
             pane.update(cx, |pane, cx| {

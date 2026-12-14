@@ -4,8 +4,8 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 
 use editor::Editor;
 use gpui::{
-    Entity, EntityInputHandler as _, Modifiers, MouseButton, TestAppContext, VisualTestContext,
-    point,
+    Entity, EntityInputHandler as _, Modifiers, MouseButton, ScrollDelta, ScrollEvent,
+    TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
 use services_api::{ContextId, KindId, ObjectRef, Request, Response, ServicesHandle};
 
@@ -14,7 +14,11 @@ use crate::{
     nav::Destination,
     shell::{self, Shell},
     stores::{AppState, resources::ListKey, settings::Host},
-    views::object_view::{ObjectView, show_tab},
+    views::{
+        object_view::{ObjectView, show_tab},
+        resource_table::ResourceTable,
+    },
+    workspace::{SplitDown, pane::Pane},
 };
 
 struct TestHost;
@@ -133,6 +137,91 @@ fn rows_open_with_the_mouse_and_the_keyboard(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     settle(cx);
     assert_eq!(front(cx), "checkout");
+}
+
+/// The titles of the tabs in each pane.
+fn panes(cx: &mut VisualTestContext) -> Vec<Vec<String>> {
+    cx.update(|_, cx| {
+        let panes = shell::workspace(cx).read(cx).panes();
+        let titles = |pane: &Entity<Pane>| {
+            let items = pane.read(cx).items();
+            items.map(|item| item.title(cx).to_string()).collect()
+        };
+        panes.iter().map(titles).collect()
+    })
+}
+
+fn click_row(name: &'static str, cx: &mut VisualTestContext) {
+    let row = cx.debug_bounds(name).expect("the row is on screen");
+    cx.simulate_click(row.origin + point(px(40.), px(10.)), Modifiers::default());
+    settle(cx);
+}
+
+#[gpui::test]
+fn objects_open_beside_the_list(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    click_row("row checkout", cx);
+    assert_eq!(panes(cx), [vec!["All workloads"], vec!["checkout"]]);
+
+    click_row("row cart", cx);
+    assert_eq!(panes(cx), [vec!["All workloads"], vec!["checkout", "cart"]]);
+    assert_eq!(front(cx), "cart");
+
+    // Going back to one that is open doesn't open it twice.
+    click_row("row checkout", cx);
+    assert_eq!(panes(cx), [vec!["All workloads"], vec!["checkout", "cart"]]);
+    assert_eq!(front(cx), "checkout");
+
+    // With several to choose from, the one used last gets it.
+    cx.dispatch_action(SplitDown);
+    settle(cx);
+    let split = [vec!["All workloads"], vec!["cart"], vec!["checkout"]];
+    assert_eq!(panes(cx), split);
+    click_row("row cart", cx);
+    click_row("row storefront", cx);
+    assert_eq!(panes(cx)[1], ["cart", "storefront"]);
+}
+
+#[gpui::test]
+fn an_object_behind_its_list_moves_beside_it(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    open(checkout(), "YAML", cx);
+    assert_eq!(panes(cx), [["All workloads", "checkout"]]);
+    let list = Destination::List(ListKey::Workloads);
+    cx.update(|window, cx| shell::navigate(list, false, window, cx));
+    settle(cx);
+    click_row("row checkout", cx);
+    assert_eq!(panes(cx), [["All workloads"], ["checkout"]]);
+}
+
+#[gpui::test]
+fn a_gesture_scrolls_one_way(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.simulate_resize(size(px(700.), px(300.)));
+    settle(cx);
+    let table = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view().downcast::<ResourceTable>().unwrap()
+    });
+    let scroll = |x: f32, y: f32, touch_phase, cx: &mut VisualTestContext| {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(500.), px(200.)),
+            delta: ScrollDelta::Pixels(point(px(x), px(y))),
+            touch_phase,
+            ..Default::default()
+        });
+        settle(cx);
+        table.read_with(cx, |table, _| table.scroll_position())
+    };
+    let start = scroll(0., 0., TouchPhase::Started, cx);
+    scroll(-3., -20., TouchPhase::Started, cx);
+    let down = scroll(-3., -20., TouchPhase::Moved, cx);
+    assert_eq!(down.x, start.x);
+    assert_eq!(down.y, start.y - px(40.));
+    scroll(0., 0., TouchPhase::Ended, cx);
+    let across = scroll(-20., -3., TouchPhase::Started, cx);
+    assert_eq!(across.x, down.x - px(20.));
+    assert_eq!(across.y, down.y);
 }
 
 #[gpui::test]

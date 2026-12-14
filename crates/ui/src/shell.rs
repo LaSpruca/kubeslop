@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, Context, DragMoveEvent, Entity, FocusHandle, Focusable, Global, IntoElement,
-    ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds,
+    App, Bounds, Context, DragMoveEvent, Entity, EntityId, FocusHandle, Focusable, Global,
+    IntoElement, ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds,
     WindowControlArea, WindowHandle, WindowOptions, actions, div, point, prelude::*, px, size,
 };
 use services_api::{Kind, ObjectRef, ServicesHandle};
@@ -140,6 +140,18 @@ pub fn show_object(object: ObjectRef, window: &mut Window, cx: &mut App) {
     });
 }
 
+/// Like `show_object`, for something picked from a list, which stays in view.
+pub fn show_object_beside(list: EntityId, object: ObjectRef, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| {
+        let key = object_view::key(&object);
+        workspace(cx).update(cx, |workspace, cx| {
+            workspace.open_beside(list, &key, window, cx, |window, cx| {
+                cx.new(|cx| ObjectView::new(object, window, cx))
+            })
+        });
+    });
+}
+
 /// Goes to a list, replacing its filters when some are given.
 pub fn open_list(key: ListKey, chips: Option<Vec<Filter>>, window: &mut Window, cx: &mut App) {
     navigate(Destination::List(key.clone()), false, window, cx);
@@ -166,20 +178,16 @@ pub fn navigate(to: Destination, new_tab: bool, window: &mut Window, cx: &mut Ap
     if workspace.update(cx, |workspace, cx| workspace.go_to(&key, window, cx)) {
         return;
     }
-    let browsing = |item: &crate::workspace::pane::BoxedItem, cx: &App| {
-        let key = item.key(cx);
-        key == clusters::KEY || key.starts_with("list:")
-    };
     let store = workspace.read(cx);
     let reuse = store
         .active_item(cx)
-        .filter(|item| browsing(item, cx))
+        .filter(|item| item.is_list(cx))
         .or_else(|| {
             store
                 .panes()
                 .iter()
                 .flat_map(|pane| pane.read(cx).items().cloned().collect::<Vec<_>>())
-                .find(|item| browsing(item, cx))
+                .find(|item| item.is_list(cx))
         })
         .filter(|_| !new_tab);
     let filters = reuse

@@ -32,6 +32,11 @@ pub trait Item: Focusable + Render + Sized {
     fn has_unsaved_changes(&self, _cx: &App) -> bool {
         false
     }
+
+    /// Whether this is for finding objects rather than for working on one.
+    fn is_list(&self) -> bool {
+        false
+    }
 }
 
 pub trait ItemHandle {
@@ -42,6 +47,7 @@ pub trait ItemHandle {
     fn tooltip(&self, cx: &App) -> SharedString;
     fn key(&self, cx: &App) -> String;
     fn has_unsaved_changes(&self, cx: &App) -> bool;
+    fn is_list(&self, cx: &App) -> bool;
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     /// Redraws the pane when the item changes, since its title may have too.
     fn observe(&self, cx: &mut Context<Pane>) -> gpui::Subscription;
@@ -74,6 +80,10 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn has_unsaved_changes(&self, cx: &App) -> bool {
         self.read(cx).has_unsaved_changes(cx)
+    }
+
+    fn is_list(&self, cx: &App) -> bool {
+        self.read(cx).is_list()
     }
 
     fn focus_handle(&self, cx: &App) -> FocusHandle {

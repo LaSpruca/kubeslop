@@ -155,6 +155,7 @@ impl Render for Menu {
             .track_focus(&self.focus_handle)
             .track_scroll(&self.scroll)
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .max_h(window.viewport_size().height - px(16.))
             .w(px(220.))
             .p_1()

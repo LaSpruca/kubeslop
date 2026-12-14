@@ -272,3 +272,14 @@ impl Render for NoPreview {
         gpui::Empty
     }
 }
+
+/// For lists, which lack gpui's own `restrict_scroll_to_axis`.
+pub trait OneWayScroll: InteractiveElement + Sized {
+    /// Keeps a scroll gesture to the direction it started in.
+    fn one_way_scroll(mut self) -> Self {
+        self.interactivity().base_style.restrict_scroll_to_axis = Some(true);
+        self
+    }
+}
+
+impl OneWayScroll for gpui::UniformList {}

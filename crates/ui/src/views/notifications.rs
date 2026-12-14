@@ -79,6 +79,7 @@ impl Render for NotificationDrawer {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .children(items.iter().map(|item| {
                         div()
                             .flex()

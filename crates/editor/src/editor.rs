@@ -22,8 +22,8 @@ use std::{ops::Range, rc::Rc, time::Duration};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    ParentElement, Pixels, Point as ScreenPoint, Render, SharedString, Styled, Subscription, Task,
-    Window, div, point, px,
+    OngoingScroll, ParentElement, Pixels, Point as ScreenPoint, Render, SharedString, Styled,
+    Subscription, Task, Window, div, point, px,
 };
 
 pub use actions::*;
@@ -67,6 +67,7 @@ pub struct Editor {
     /// What a mouse drag extends by: characters, words or lines.
     drag: Option<DragGranularity>,
     scroll: ScreenPoint<Pixels>,
+    scroll_gesture: OngoingScroll,
     scroll_drag: Option<Pixels>,
     reveal_caret: bool,
     read_only: bool,
@@ -142,6 +143,7 @@ impl Editor {
             marked: None,
             drag: None,
             scroll: point(px(0.), px(0.)),
+            scroll_gesture: OngoingScroll::default(),
             scroll_drag: None,
             reveal_caret: false,
             read_only: false,

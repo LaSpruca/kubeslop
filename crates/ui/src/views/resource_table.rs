@@ -11,7 +11,8 @@ use super::filter_bar::{FilterBar, Filters, FiltersChanged, Labels, labels, prop
 use crate::{
     assets::IconName,
     components::{
-        Icon, MenuItem, ScrollbarState, banner, empty, pods_bar, scrollbar, spinner, status_label,
+        Icon, MenuItem, OneWayScroll as _, ScrollbarState, banner, empty, pods_bar, scrollbar,
+        spinner, status_label,
     },
     nav, overlays,
     picker::{Picker, PickerItem},
@@ -192,6 +193,13 @@ impl ResourceTable {
         cx.notify();
     }
 
+    /// How far the rows have been moved, across and down.
+    #[cfg(test)]
+    pub(crate) fn scroll_position(&self) -> gpui::Point<Pixels> {
+        let rows = self.scroll.0.borrow().base_handle.offset();
+        point(self.horizontal.offset().x, rows.y)
+    }
+
     fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let entry = self
             .prepared
@@ -199,7 +207,7 @@ impl ResourceTable {
             .iter()
             .find(|entry| Some(&entry.row.uid) == self.selected.as_ref());
         if let Some(entry) = entry {
-            shell::show_object(entry.row.object.clone(), window, cx);
+            shell::show_object_beside(cx.entity_id(), entry.row.object.clone(), window, cx);
         }
     }
 
@@ -248,11 +256,12 @@ impl ResourceTable {
         self.selected = Some(entry.row.uid.clone());
         let object = entry.row.object.clone();
         let name = object.name.clone();
+        let list = cx.entity_id();
         let mut items = vec![
             MenuItem::new("Open", IconName::File, {
                 let object = object.clone();
                 move |window, cx| {
-                    shell::show_object(object.clone(), window, cx);
+                    shell::show_object_beside(list, object.clone(), window, cx);
                 }
             }),
             MenuItem::new("Copy name", IconName::Copy, move |_, cx| {
@@ -364,7 +373,7 @@ impl ResourceTable {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.selected = Some(uid.clone());
                         cx.notify();
-                        shell::show_object(object.clone(), window, cx);
+                        shell::show_object_beside(cx.entity_id(), object.clone(), window, cx);
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -418,6 +427,7 @@ impl ResourceTable {
                     .id("horizontal")
                     .size_full()
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .track_scroll(&self.horizontal)
                     .child(
                         div()
@@ -434,6 +444,7 @@ impl ResourceTable {
                                     cx.processor(Self::render_rows),
                                 )
                                 .track_scroll(&self.scroll)
+                                .one_way_scroll()
                                 .flex_1()
                                 .min_h_0(),
                             ),
@@ -660,6 +671,10 @@ impl Focusable for ResourceTable {
 }
 
 impl Item for ResourceTable {
+    fn is_list(&self) -> bool {
+        true
+    }
+
     fn title(&self, cx: &App) -> SharedString {
         nav::list_label(&self.key, &shell::kinds(cx)).into()
     }
