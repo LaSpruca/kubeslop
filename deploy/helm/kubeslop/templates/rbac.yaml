@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "kubeslop.name" . }}
+  labels: {{- include "kubeslop.labels" . | nindent 4 }}
+{{- if .Values.rbac.create }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "kubeslop.name" . }}-{{ .Release.Namespace }}
+  labels: {{- include "kubeslop.labels" . | nindent 4 }}
+rules:
+  {{- if .Values.signIn.enabled }}
+  # The account itself can do nothing but act as the people who signed in.
+  - apiGroups: [""]
+    resources: [users]
+    verbs: [impersonate]
+    {{- with .Values.signIn.allowedUsers }}
+    resourceNames: {{- toYaml . | nindent 6 }}
+    {{- end }}
+  - apiGroups: [""]
+    resources: [groups]
+    verbs: [impersonate]
+    {{- with .Values.signIn.allowedGroups }}
+    resourceNames: {{- toYaml . | nindent 6 }}
+    {{- end }}
+  {{- else }}
+  # Spelled out because "*" would include secrets.
+  - apiGroups: [""]
+    resources:
+      - configmaps
+      - endpoints
+      - events
+      - limitranges
+      - namespaces
+      - nodes
+      - persistentvolumeclaims
+      - persistentvolumes
+      - pods
+      - pods/log
+      - replicationcontrollers
+      - resourcequotas
+      - serviceaccounts
+      - services
+    verbs: [get, list, watch]
+  - apiGroups:
+      - admissionregistration.k8s.io
+      - apiextensions.k8s.io
+      - apiregistration.k8s.io
+      - apps
+      - autoscaling
+      - batch
+      - coordination.k8s.io
+      - discovery.k8s.io
+      - metrics.k8s.io
+      - networking.k8s.io
+      - node.k8s.io
+      - policy
+      - rbac.authorization.k8s.io
+      - scheduling.k8s.io
+      - storage.k8s.io
+    resources: ["*"]
+    verbs: [get, list, watch]
+  {{- with .Values.rbac.extraRules }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "kubeslop.name" . }}-{{ .Release.Namespace }}
+  labels: {{- include "kubeslop.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "kubeslop.name" . }}-{{ .Release.Namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kubeslop.name" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

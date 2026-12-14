@@ -37,6 +37,9 @@ pub enum SignIn {
         user: HeaderName,
         groups: HeaderName,
         prefix: String,
+        /// The groups the server may act as; all of them when empty. The cluster refuses a request
+        /// outright if it names one that isn't allowed, so the others are left out.
+        allowed_groups: Vec<String>,
     },
 }
 
@@ -159,6 +162,7 @@ fn identify(headers: &HeaderMap, sign_in: &SignIn) -> Result<Option<Identity>, &
         user,
         groups,
         prefix,
+        allowed_groups,
     } = sign_in
     else {
         return Ok(None);
@@ -186,6 +190,7 @@ fn identify(headers: &HeaderMap, sign_in: &SignIn) -> Result<Option<Identity>, &
         .filter(|group| !group.is_empty())
         .map(|group| format!("{prefix}{group}"))
         .filter(|group| !group.starts_with("system:"))
+        .filter(|group| allowed_groups.is_empty() || allowed_groups.contains(group))
         .collect();
     groups.sort();
     groups.dedup();
@@ -227,13 +232,14 @@ mod tests {
     fn takes_identities_from_the_proxy_only() {
         let claims = headers(&[
             ("x-forwarded-email", "ana@example.com"),
-            ("x-forwarded-groups", "devs, system:masters,devs"),
+            ("x-forwarded-groups", "devs, system:masters,devs,others"),
         ]);
         assert_eq!(identify(&claims, &SignIn::None), Ok(None));
         let proxy = SignIn::Proxy {
             user: HeaderName::from_static("x-forwarded-email"),
             groups: HeaderName::from_static("x-forwarded-groups"),
             prefix: String::new(),
+            allowed_groups: vec!["devs".into()],
         };
         let expected = Identity {
             user: "ana@example.com".into(),

@@ -60,6 +60,10 @@ struct Arguments {
     #[arg(long, env = "KUBESLOP_IDENTITY_PREFIX", default_value = "")]
     identity_prefix: String,
 
+    /// The only groups to act as, prefix included. Without any, all of them.
+    #[arg(long, env = "KUBESLOP_ALLOWED_GROUPS", value_delimiter = ',')]
+    allowed_groups: Vec<String>,
+
     /// Offer changes such as editing and scaling. The cluster still has to permit them.
     #[arg(long, env = "KUBESLOP_ALLOW_EDIT")]
     allow_edit: bool,
@@ -98,6 +102,7 @@ async fn main() -> anyhow::Result<()> {
                 user: arguments.user_header,
                 groups: arguments.groups_header,
                 prefix: arguments.identity_prefix,
+                allowed_groups: arguments.allowed_groups,
             }
         }
     };

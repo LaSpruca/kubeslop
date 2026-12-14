@@ -1,0 +1,97 @@
+{{- if and .Values.ingress.enabled (not .Values.signIn.enabled) }}
+{{- fail "ingress.enabled needs signIn.enabled: without it anyone who finds the address can read the cluster" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kubeslop.name" . }}
+  labels: {{- include "kubeslop.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "kubeslop.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "kubeslop.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "kubeslop.name" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: kubeslop
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- include "kubeslop.lockedDown" . | nindent 12 }}
+          env:
+            - { name: KUBESLOP_CLUSTER_NAME, value: {{ .Values.clusterName | quote }} }
+            {{- if .Values.signIn.enabled }}
+            # Only the proxy beside it can reach this, which is what makes its headers trustworthy.
+            - { name: KUBESLOP_LISTEN, value: "127.0.0.1:8080" }
+            - { name: KUBESLOP_SIGN_IN, value: proxy }
+            - { name: KUBESLOP_HOSTS, value: {{ required "signIn.host is needed" .Values.signIn.host | quote }} }
+            - { name: KUBESLOP_IDENTITY_PREFIX, value: {{ .Values.signIn.identityPrefix | quote }} }
+            {{- with .Values.signIn.allowedGroups }}
+            - { name: KUBESLOP_ALLOWED_GROUPS, value: {{ join "," . | quote }} }
+            {{- end }}
+            - { name: KUBESLOP_ALLOW_EDIT, value: {{ .Values.signIn.allowEdit | quote }} }
+            - { name: KUBESLOP_ALLOW_SHELL, value: {{ .Values.signIn.allowShell | quote }} }
+            {{- else }}
+            - { name: KUBESLOP_LISTEN, value: "0.0.0.0:8080" }
+            {{- end }}
+          {{- if not .Values.signIn.enabled }}
+          ports:
+            - { name: http, containerPort: 8080 }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+          {{- end }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+        {{- if .Values.signIn.enabled }}
+        - name: sign-in
+          image: {{ .Values.signIn.proxy.image | quote }}
+          securityContext: {{- include "kubeslop.lockedDown" . | nindent 12 }}
+          args:
+            - --http-address=0.0.0.0:4180
+            - --upstream=http://127.0.0.1:8080
+            - --provider=oidc
+            - --oidc-issuer-url={{ required "signIn.issuerUrl is needed" .Values.signIn.issuerUrl }}
+            - --redirect-url=https://{{ .Values.signIn.host }}/oauth2/callback
+            - --scope={{ .Values.signIn.scope }}
+            - --pass-user-headers=true
+            - --pass-host-header=true
+            - --proxy-websockets=true
+            - --reverse-proxy=true
+            - --cookie-secure=true
+            - --cookie-samesite=lax
+            - --skip-provider-button=true
+            {{- range required "signIn.emailDomains says who may sign in" .Values.signIn.emailDomains }}
+            - --email-domain={{ . }}
+            {{- end }}
+            {{- with .Values.signIn.proxy.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            {{- $secret := required "signIn.existingSecret is needed" .Values.signIn.existingSecret }}
+            {{- range $name, $key := dict "OAUTH2_PROXY_CLIENT_ID" "client-id" "OAUTH2_PROXY_CLIENT_SECRET" "client-secret" "OAUTH2_PROXY_COOKIE_SECRET" "cookie-secret" }}
+            - name: {{ $name }}
+              valueFrom: { secretKeyRef: { name: {{ $secret | quote }}, key: {{ $key }} } }
+            {{- end }}
+          ports:
+            - { name: http, containerPort: 4180 }
+          readinessProbe:
+            httpGet: { path: /ping, port: http }
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}

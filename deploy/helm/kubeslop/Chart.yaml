@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kubeslop
+description: Browse a Kubernetes cluster from the browser
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

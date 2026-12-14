@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kubeslop.name" . }}
+  labels: {{- include "kubeslop.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "kubeslop.selector" . | nindent 4 }}
+  ports:
+    - { name: http, port: {{ .Values.service.port }}, targetPort: http }
+{{- if .Values.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "kubeslop.name" . }}
+  labels: {{- include "kubeslop.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.ingress.tlsSecret }}
+  tls:
+    - { hosts: [{{ $.Values.signIn.host | quote }}], secretName: {{ . | quote }} }
+  {{- end }}
+  rules:
+    - host: {{ .Values.signIn.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: {{ include "kubeslop.name" . }}, port: { name: http } } }
+{{- end }}

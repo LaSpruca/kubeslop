@@ -1,0 +1,63 @@
+image:
+  repository: kubeslop
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# What the cluster is called in the interface.
+clusterName: in-cluster
+
+# Without sign-in, everybody who can reach the pod sees what this service account may read.
+# Keep it behind a port-forward:
+#   kubectl port-forward service/kubeslop 8080:80
+rbac:
+  # Read access to the built-in kinds, except Secrets.
+  create: true
+  # More rules for the same account, for instance to read custom resources.
+  extraRules: []
+  # - apiGroups: [cert-manager.io]
+  #   resources: ["*"]
+  #   verbs: [get, list, watch]
+
+# With sign-in, an oauth2-proxy in the same pod signs people in, and the server acts as each of
+# them. What they may do is then up to the cluster's own role bindings.
+signIn:
+  enabled: false
+  # The host people open, such as kubeslop.example.com.
+  host: ""
+  issuerUrl: ""
+  # A Secret with the keys client-id, client-secret and cookie-secret.
+  existingSecret: ""
+  # Who may sign in at all.
+  emailDomains: []
+  scope: openid email profile groups
+  # Put before user and group names, to match how your role bindings name them.
+  identityPrefix: ""
+  # The server may act only as these. Being allowed to act as anybody is as good as being a
+  # cluster administrator, so name them where you can. Empty allows every user and group.
+  allowedUsers: []
+  allowedGroups: []
+  # Only offered to people who are signed in, and only if their own roles permit it.
+  allowEdit: true
+  allowShell: true
+  proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.13.0
+    extraArgs: []
+
+service:
+  port: 80
+
+# Needs signIn.enabled, so that a cluster is never put on a network without it.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  tlsSecret: ""
+
+resources:
+  requests: { cpu: 10m, memory: 48Mi }
+  limits: { memory: 512Mi }
+nodeSelector: {}
+tolerations: []
+affinity: {}
