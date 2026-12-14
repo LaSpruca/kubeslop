@@ -1,5 +1,7 @@
 //! Talks to the server as a browser would.
 
+#![allow(clippy::unwrap_used)]
+
 use std::sync::{Arc, Mutex};
 
 use futures::{FutureExt as _, SinkExt as _, StreamExt as _, future::BoxFuture};

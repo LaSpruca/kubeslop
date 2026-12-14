@@ -7,6 +7,8 @@
 //! It creates and deletes objects, and therefore only accepts a context called `kubeslop-test`
 //! that has been given `tests/fixture.yaml`.
 
+#![allow(clippy::unwrap_used)]
+
 use std::{collections::HashMap, time::Duration};
 
 use futures::StreamExt as _;
