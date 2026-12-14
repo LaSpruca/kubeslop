@@ -132,6 +132,14 @@ pub fn open_object(
     })
 }
 
+/// Opens an object from within a view. That waits for the view to finish what it is doing,
+/// because opening a tab looks at every open view, and one that is being updated can't be read.
+pub fn show_object(object: ObjectRef, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| {
+        open_object(object, window, cx);
+    });
+}
+
 /// Goes to a list, replacing its filters when some are given.
 pub fn open_list(key: ListKey, chips: Option<Vec<Filter>>, window: &mut Window, cx: &mut App) {
     navigate(Destination::List(key.clone()), false, window, cx);
@@ -517,9 +525,7 @@ fn palette_items(cx: &App) -> Vec<PickerItem> {
                 label: object.name.to_string().into(),
                 detail: format!("{} · {place}", object.kind_name).into(),
                 icon: None,
-                handler: Rc::new(move |window, cx| {
-                    open_object(object.clone(), window, cx);
-                }),
+                handler: Rc::new(move |window, cx| show_object(object.clone(), window, cx)),
             });
         }
     }

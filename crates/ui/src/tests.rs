@@ -3,7 +3,7 @@
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 use editor::Editor;
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point};
 use services_api::{ContextId, KindId, ObjectRef, Request, Response, ServicesHandle};
 
 use crate::{
@@ -102,6 +102,34 @@ fn browsing_reuses_the_list_tab(cx: &mut TestAppContext) {
     assert_eq!(titles(cx), ["Pods", "Overview"]);
     cx.update(|window, cx| shell::navigate(pods, false, window, cx));
     assert_eq!(titles(cx), ["Pods", "Overview"]);
+}
+
+/// The title of the tab in front.
+fn front(cx: &mut VisualTestContext) -> String {
+    cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.title(cx).to_string()
+    })
+}
+
+#[gpui::test]
+fn rows_open_with_the_mouse_and_the_keyboard(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let workloads = Destination::List(ListKey::Workloads);
+    let row = cx
+        .debug_bounds("row checkout")
+        .expect("the row is on screen");
+    cx.simulate_click(row.center(), Modifiers::default());
+    settle(cx);
+    assert_eq!(front(cx), "checkout");
+
+    cx.update(|window, cx| shell::navigate(workloads, false, window, cx));
+    settle(cx);
+    assert_eq!(front(cx), "All workloads");
+    // The row that was clicked is still selected.
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(front(cx), "checkout");
 }
 
 #[gpui::test]
@@ -206,4 +234,59 @@ fn the_palette_opens_what_it_finds(cx: &mut TestAppContext) {
             .map(|item| item.title(cx).to_string())
     });
     assert_eq!(title.as_deref(), Some("ConfigMaps"));
+}
+
+/// Reading a view while it is being updated panics, and only real input finds where that happens.
+#[gpui::test]
+#[ignore = "takes a minute"]
+fn nothing_panics_wherever_one_clicks(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let sweep = |label: &str, cx: &mut VisualTestContext, show: &dyn Fn(&mut VisualTestContext)| {
+        let size = cx.update(|window, _| window.viewport_size());
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            for column in 0..28 {
+                for row in 0..36 {
+                    let at = point(
+                        size.width * ((column as f32 + 0.5) / 28.),
+                        size.height * ((row as f32 + 0.5) / 36.),
+                    );
+                    log::debug!("{label}: {button:?} at {at:?}");
+                    cx.simulate_mouse_down(at, button, Modifiers::default());
+                    cx.simulate_mouse_up(at, button, Modifiers::default());
+                    cx.run_until_parked();
+                    // Whatever opened is clicked too, then put away.
+                    if row % 6 == 5 {
+                        cx.simulate_keystrokes("escape escape");
+                        show(cx);
+                    }
+                }
+            }
+        }
+    };
+    let go = |to: Destination| {
+        move |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| shell::navigate(to.clone(), false, window, cx));
+            cx.run_until_parked();
+        }
+    };
+    for to in [
+        Destination::Clusters,
+        Destination::List(ListKey::Workloads),
+        Destination::List(ListKey::kind("", "events")),
+    ] {
+        let show = go(to);
+        show(cx);
+        settle(cx);
+        sweep("list", cx, &show);
+    }
+    for tab in ["Overview", "YAML", "Events", "Logs", "Shell"] {
+        let show = move |cx: &mut VisualTestContext| {
+            let view = cx.update(|window, cx| shell::open_object(checkout(), window, cx));
+            cx.update(|window, cx| show_tab(&view.unwrap(), tab, window, cx));
+            cx.run_until_parked();
+        };
+        show(cx);
+        settle(cx);
+        sweep(tab, cx, &show);
+    }
 }

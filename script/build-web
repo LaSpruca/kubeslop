@@ -40,7 +40,10 @@ out=$profile
 [[ "$profile" == dev ]] && out=debug
 rm -rf dist
 mkdir -p dist
-"$bindgen" "target/$target/$out/app_browser.wasm" --out-dir dist --target web --no-typescript
+names=()
+[[ "$profile" == web ]] && names=(--remove-name-section --remove-producers-section)
+"$bindgen" "target/$target/$out/app_browser.wasm" --out-dir dist --target web --no-typescript \
+  ${names[@]+"${names[@]}"}
 if [[ "$profile" == web ]] && command -v wasm-opt >/dev/null; then
   wasm-opt -Os --all-features dist/app_browser_bg.wasm -o dist/app_browser_bg.wasm
 fi

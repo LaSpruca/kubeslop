@@ -803,7 +803,7 @@ fn object_link(
         .hover(|this| this.underline())
         .child(text.into())
         .on_click(move |_, window, cx| {
-            shell::open_object(object.clone(), window, cx);
+            shell::show_object(object.clone(), window, cx);
         })
 }
 

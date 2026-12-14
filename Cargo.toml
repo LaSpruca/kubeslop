@@ -59,3 +59,5 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+# wasm-bindgen needs the sections this would drop, and removes the names itself.
+strip = false

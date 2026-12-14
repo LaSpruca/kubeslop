@@ -199,7 +199,7 @@ impl ResourceTable {
             .iter()
             .find(|entry| Some(&entry.row.uid) == self.selected.as_ref());
         if let Some(entry) = entry {
-            shell::open_object(entry.row.object.clone(), window, cx);
+            shell::show_object(entry.row.object.clone(), window, cx);
         }
     }
 
@@ -252,7 +252,7 @@ impl ResourceTable {
             MenuItem::new("Open", IconName::File, {
                 let object = object.clone();
                 move |window, cx| {
-                    shell::open_object(object.clone(), window, cx);
+                    shell::show_object(object.clone(), window, cx);
                 }
             }),
             MenuItem::new("Copy name", IconName::Copy, move |_, cx| {
@@ -357,13 +357,14 @@ impl ResourceTable {
                         })
                     })
                     .cursor_pointer()
+                    .debug_selector(|| format!("row {}", entry.row.object.name))
                     .children(prepared.columns.iter().map(|column| {
                         cell(column).child(render_cell(&entry, column, &prepared.labels))
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.selected = Some(uid.clone());
                         cx.notify();
-                        shell::open_object(object.clone(), window, cx);
+                        shell::show_object(object.clone(), window, cx);
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
