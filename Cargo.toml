@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+services-api = { path = "crates/services-api" }
+services = { path = "crates/services" }
+editor = { path = "crates/editor" }
+ui = { path = "crates/ui" }
+
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+gpui = "=0.3.0"
+# Single-threaded in the browser: the threaded build needs a nightly toolchain and
+# cross-origin isolation headers on every host that serves the page.
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+log = "0.4"
+parking_lot = "0.12"
+ropey = "1.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util"] }
+tree-sitter = "0.27"
+tree-sitter-yaml = "0.7"
+unicode-segmentation = "1"
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"
+
+# Dependencies dominate both build time and disk use, so they carry no debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

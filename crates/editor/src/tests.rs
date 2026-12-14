@@ -1,0 +1,197 @@
+use std::{cell::Cell, rc::Rc};
+
+use gpui::{App, Focusable as _, Modifiers, Task, TestAppContext, VisualTestContext, point, px};
+use ropey::Rope;
+
+use crate::{
+    Editor, Selection,
+    assist::{Assist, Completion, Diagnostic, Hover, Severity},
+    bind_keys,
+};
+
+fn open<'a>(
+    text: &str,
+    cx: &'a mut TestAppContext,
+) -> (gpui::Entity<Editor>, &'a mut VisualTestContext) {
+    cx.update(bind_keys);
+    let text = text.to_string();
+    let (editor, cx) = cx.add_window_view(|window, cx| Editor::yaml(&text, window, cx));
+    cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+    cx.run_until_parked();
+    (editor, cx)
+}
+
+fn text(editor: &gpui::Entity<Editor>, cx: &mut VisualTestContext) -> String {
+    editor.read_with(cx, |editor, _| editor.text())
+}
+
+#[gpui::test]
+fn typing_indents_and_undoes(cx: &mut TestAppContext) {
+    let (editor, cx) = open("", cx);
+    cx.simulate_input("spec:");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("replicas: 3");
+    assert_eq!(text(&editor, cx), "spec:\n  replicas: 3");
+    cx.simulate_keystrokes("backspace backspace backspace");
+    assert_eq!(text(&editor, cx), "spec:\n  replicas");
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::Undo), cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::SelectAll), cx));
+    cx.simulate_input("x");
+    assert_eq!(text(&editor, cx), "x");
+}
+
+#[gpui::test]
+fn lines_indent_comment_and_move(cx: &mut TestAppContext) {
+    let (editor, cx) = open("a: 1\nb: 2\nc: 3", cx);
+    editor.update(cx, |editor, cx| editor.go_to(0..7, cx));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(text(&editor, cx), "  a: 1\n  b: 2\nc: 3");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(text(&editor, cx), "a: 1\nb: 2\nc: 3");
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::ToggleComment), cx));
+    cx.run_until_parked();
+    assert_eq!(text(&editor, cx), "# a: 1\n# b: 2\nc: 3");
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::ToggleComment), cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-down");
+    assert_eq!(text(&editor, cx), "c: 3\na: 1\nb: 2");
+}
+
+#[gpui::test]
+fn caret_skips_folds_and_edits_stay_visible(cx: &mut TestAppContext) {
+    let (editor, cx) = open("a:\n  b: 1\n  c: 2\nd: 3", cx);
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::FoldAll), cx));
+    cx.run_until_parked();
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.display_map.row_count(), 2)
+    });
+    cx.simulate_keystrokes("down");
+    editor.read_with(cx, |editor, _| assert_eq!(editor.caret(), 17));
+    cx.simulate_keystrokes("up end right");
+    editor.read_with(cx, |editor, _| assert_eq!(editor.caret(), 17));
+    editor.update(cx, |editor, cx| editor.go_to(6..6, cx));
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.display_map.row_count(), 4)
+    });
+}
+
+#[gpui::test]
+fn clicking_places_the_caret(cx: &mut TestAppContext) {
+    let (editor, cx) = open("first: 1\nsecond: 2", cx);
+    let (bounds, caret) = editor.read_with(cx, |editor, _| {
+        let positions = editor.positions.as_ref().unwrap();
+        (
+            positions.bounds,
+            positions.caret_bounds(editor, 12).unwrap(),
+        )
+    });
+    assert!(bounds.contains(&caret.center()));
+    cx.simulate_click(caret.center(), Modifiers::none());
+    editor.read_with(cx, |editor, _| assert_eq!(editor.caret(), 12));
+    cx.simulate_click(
+        point(bounds.left() + px(3.), caret.center().y),
+        Modifiers::none(),
+    );
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.selection(), Selection { tail: 9, head: 18 });
+    });
+}
+
+#[gpui::test]
+fn read_only_text_does_not_change(cx: &mut TestAppContext) {
+    let (editor, cx) = open("a: 1", cx);
+    editor.update(cx, |editor, cx| editor.set_read_only(true, cx));
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("backspace enter");
+    assert_eq!(text(&editor, cx), "a: 1");
+}
+
+struct TestAssist(Rc<Cell<usize>>);
+
+impl Assist for TestAssist {
+    fn completions(&self, _: &Rope, offset: usize, _: bool, _: &mut App) -> Task<Vec<Completion>> {
+        self.0.set(self.0.get() + 1);
+        let item = |label: &str| Completion {
+            label: label.to_string().into(),
+            detail: "".into(),
+            documentation: "".into(),
+            replace: 0..offset,
+            insert: format!("{label}: "),
+        };
+        Task::ready(if offset < 3 {
+            vec![item("replicas"), item("revision")]
+        } else {
+            vec![]
+        })
+    }
+
+    fn hover(&self, _: &Rope, _: usize, _: &mut App) -> Option<Hover> {
+        None
+    }
+}
+
+#[gpui::test]
+fn completes_with_the_keyboard(cx: &mut TestAppContext) {
+    let (editor, cx) = open("", cx);
+    let requests = Rc::new(Cell::new(0));
+    editor.update(cx, |editor, _| {
+        editor.set_assist(Rc::new(TestAssist(requests.clone())))
+    });
+    cx.simulate_input("re");
+    assert_eq!(requests.get(), 2);
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(text(&editor, cx), "revision: ");
+    editor.read_with(cx, |editor, _| assert!(editor.completions.is_none()));
+}
+
+#[gpui::test]
+fn diagnostics_follow_the_text(cx: &mut TestAppContext) {
+    let (editor, cx) = open("a: 1\nb: x", cx);
+    editor.update(cx, |editor, cx| {
+        let diagnostic = Diagnostic {
+            range: 8..9,
+            severity: Severity::Error,
+            message: "expected a number".into(),
+        };
+        editor.set_diagnostics(vec![diagnostic], cx);
+    });
+    cx.simulate_input("# top");
+    cx.simulate_keystrokes("enter");
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.diagnostics()[0].range, 14..15)
+    });
+}
+
+#[gpui::test]
+fn composing_text_undoes_as_one_step(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    let (editor, cx) = open("", cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            for step in ["に", "にほ", "日本"] {
+                editor.replace_and_mark_text_in_range(None, step, None, window, cx);
+            }
+            assert_eq!(editor.marked_text_range(window, cx), Some(0..2));
+            editor.replace_text_in_range(None, "日本", window, cx);
+            assert_eq!(editor.text(), "日本");
+        });
+    });
+}
+
+#[gpui::test]
+fn find_steps_through_matches(cx: &mut TestAppContext) {
+    let (editor, cx) = open("name: web\nimage: web\nName: api", cx);
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::Find), cx));
+    cx.run_until_parked();
+    cx.simulate_input("name");
+    cx.run_until_parked();
+    let selected =
+        |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| editor.selection().range());
+    assert_eq!(selected(cx), 0..4);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(selected(cx), 21..25);
+    cx.simulate_keystrokes("enter escape");
+    assert_eq!(selected(cx), 0..4);
+    editor.read_with(cx, |editor, _| assert!(editor.find.is_none()));
+}

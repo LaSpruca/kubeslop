@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Builds the browser app into dist/. Usage: script/build-web [--dev]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+profile=web
+[[ "${1:-}" == "--dev" ]] && profile=dev
+target=wasm32-unknown-unknown
+
+rustup target list --installed | grep -q "$target" || rustup target add "$target"
+
+# The YAML grammar is C. It needs a clang that can target wasm, an archiver that
+# understands wasm objects (the macOS one doesn't), and the small set of libc
+# headers that the tree-sitter-language crate ships for this purpose.
+host=$(rustc -vV | sed -n 's/^host: //p')
+llvm_ar="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-ar"
+[[ -x "$llvm_ar" ]] || llvm_ar=$(command -v llvm-ar || true)
+if [[ -z "$llvm_ar" ]]; then
+  echo "llvm-ar not found: run 'rustup component add llvm-tools'" >&2
+  exit 1
+fi
+manifest=$(cargo metadata --format-version 1 --filter-platform "$target" |
+  python3 -c 'import json,sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "tree-sitter-language"))')
+export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
+export AR_wasm32_unknown_unknown="$llvm_ar"
+export CFLAGS_wasm32_unknown_unknown="-I$(dirname "$manifest")/wasm/include"
+
+# wasm-bindgen's CLI must match the library version exactly.
+version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/version = "\(.*\)"/\1/p;}' Cargo.lock)
+bindgen=target/tools/bin/wasm-bindgen
+if [[ "$($bindgen --version 2>/dev/null || true)" != "wasm-bindgen $version" ]]; then
+  cargo install --quiet wasm-bindgen-cli --version "$version" --root target/tools
+fi
+
+# GPUI's element trees need more than the default 1 MiB stack.
+cargo rustc -p app-browser --lib --crate-type cdylib --target "$target" --profile "$profile" -- \
+  -C link-arg=-zstack-size=8388608
+
+out=$profile
+[[ "$profile" == dev ]] && out=debug
+rm -rf dist
+mkdir -p dist
+"$bindgen" "target/$target/$out/app_browser.wasm" --out-dir dist --target web --no-typescript
+if [[ "$profile" == web ]] && command -v wasm-opt >/dev/null; then
+  wasm-opt -Os --all-features dist/app_browser_bg.wasm -o dist/app_browser_bg.wasm
+fi
+cp crates/app-browser/www/* dist/
+# Servers send the precompressed copy, so the download is a fraction of the module size.
+gzip -9 -k -f dist/app_browser_bg.wasm dist/app_browser.js
+ls -l dist

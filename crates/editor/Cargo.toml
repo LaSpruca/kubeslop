@@ -1,0 +1,25 @@
+[package]
+name = "editor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/editor.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+log.workspace = true
+ropey.workspace = true
+tree-sitter.workspace = true
+tree-sitter-yaml.workspace = true
+unicode-segmentation.workspace = true
+web-time = "1"
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+rand = "0.9"
