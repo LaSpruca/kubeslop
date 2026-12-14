@@ -3,7 +3,10 @@
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 use editor::Editor;
-use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point};
+use gpui::{
+    Entity, EntityInputHandler as _, Modifiers, MouseButton, TestAppContext, VisualTestContext,
+    point,
+};
 use services_api::{ContextId, KindId, ObjectRef, Request, Response, ServicesHandle};
 
 use crate::{
@@ -216,6 +219,20 @@ fn a_shell_echoes_what_is_typed(cx: &mut TestAppContext) {
     settle(cx);
     let screen = view.read_with(cx, |view, cx| view.terminal().unwrap().read(cx).contents());
     assert!(screen.contains("whoami\napp\n"), "{screen}");
+
+    // An accent made of two keys, as a dead key or an input method would send it.
+    let terminal = view.read_with(cx, |view, _| view.terminal().unwrap());
+    terminal.update_in(cx, |terminal, window, cx| {
+        terminal.replace_and_mark_text_in_range(None, "´", None, window, cx)
+    });
+    settle(cx);
+    let contents = |cx: &mut VisualTestContext| terminal.read_with(cx, |view, _| view.contents());
+    assert!(!contents(cx).contains('´'), "unfinished text stays here");
+    terminal.update_in(cx, |terminal, window, cx| {
+        terminal.replace_text_in_range(None, "é", window, cx)
+    });
+    settle(cx);
+    assert!(contents(cx).contains('é'));
 }
 
 #[gpui::test]

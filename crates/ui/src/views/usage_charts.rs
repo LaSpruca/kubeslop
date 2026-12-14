@@ -19,7 +19,7 @@ const PLOT_HEIGHT: f32 = 130.;
 const AXIS_WIDTH: f32 = 58.;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Metric {
+pub enum Metric {
     Cpu,
     Memory,
 }
@@ -341,7 +341,7 @@ impl UsageCharts {
     }
 }
 
-fn amount_text(amount: f64, metric: Metric) -> String {
+pub fn amount_text(amount: f64, metric: Metric) -> String {
     let trimmed = |value: f64, unit: &str| {
         let digits = if value >= 100. || value.fract().abs() < 0.005 {
             0

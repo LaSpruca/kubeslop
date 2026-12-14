@@ -11,7 +11,9 @@ use services_api::{
 };
 
 use super::{
-    logs_view::LogsView, terminal_view::TerminalView, usage_charts::UsageCharts,
+    logs_view::LogsView,
+    terminal_view::TerminalView,
+    usage_charts::{Metric, UsageCharts, amount_text},
     yaml_view::YamlView,
 };
 use crate::{
@@ -571,13 +573,11 @@ impl ObjectView {
         }
         if !detail.containers.is_empty() {
             let rows = detail.containers.iter().map(|container| {
-                let amount = |amount: Option<f64>, memory: bool| match amount {
-                    None => "–".to_string(),
-                    Some(amount) if memory => format!("{:.0} MiB", amount / 1_048_576.),
-                    Some(amount) => format!("{amount}"),
-                };
-                let pair = |request, limit, memory| {
-                    format!("{} / {}", amount(request, memory), amount(limit, memory))
+                let pair = |request: Option<f64>, limit: Option<f64>, metric| {
+                    let text = |amount: Option<f64>| {
+                        amount.map_or("–".into(), |amount| amount_text(amount, metric))
+                    };
+                    format!("{} / {}", text(request), text(limit))
                 };
                 let name = match container.init {
                     true => format!("{} (init)", container.name),
@@ -592,11 +592,15 @@ impl ObjectView {
                             .child(container.image.clone()),
                     )
                     .child(cell(1.).child(container.ports.join(", ")))
-                    .child(cell(1.).child(pair(container.cpu_request, container.cpu_limit, false)))
+                    .child(cell(1.).child(pair(
+                        container.cpu_request,
+                        container.cpu_limit,
+                        Metric::Cpu,
+                    )))
                     .child(cell(1.2).child(pair(
                         container.memory_request,
                         container.memory_limit,
-                        true,
+                        Metric::Memory,
                     )))
                     .child(cell(0.6).when(self.object.kind.is("", "pods"), |this| {
                         this.child(container.restarts.to_string())

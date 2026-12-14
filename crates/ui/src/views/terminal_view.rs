@@ -1,9 +1,12 @@
+use std::ops::Range;
+
 use futures::StreamExt as _;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
-    IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction,
-    ParentElement, Pixels, Point, Render, ScrollEvent, Styled, StyledText, Task, TextRun,
-    UnderlineStyle, Window, actions, canvas, div, prelude::*, px, rgb,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Focusable, Font, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent, Keystroke,
+    MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, ParentElement, Pixels, Point, Render,
+    ScrollEvent, Styled, StyledText, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, canvas, div, point, prelude::*, px, rgb, size,
 };
 use services_api::{Event, ObjectRef, Request, Topic};
 use vt100::{Color, Parser, Screen};
@@ -36,6 +39,8 @@ pub struct TerminalView {
     scroll: f32,
     selection: Option<((u16, u16), (u16, u16))>,
     ended: Option<String>,
+    /// What an input method has composed so far. The shell gets it once it is finished.
+    composing: String,
     focus_handle: FocusHandle,
     stream: Task<()>,
 }
@@ -81,6 +86,7 @@ impl TerminalView {
             scroll: 0.,
             selection: None,
             ended: None,
+            composing: String::new(),
             focus_handle: cx.focus_handle(),
             stream: Task::ready(()),
         };
@@ -199,12 +205,25 @@ impl TerminalView {
         (row as u16, column as u16)
     }
 
+    /// Keys that type text are left alone here and arrive through the input handler, which also
+    /// knows about dead keys and input methods.
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.composing.is_empty() {
+            return;
+        }
         let data = key_bytes(&event.keystroke, self.parser.screen().application_cursor());
         if let Some(data) = data {
             cx.stop_propagation();
             self.send(data, cx);
         }
+    }
+
+    fn cursor_offset(&self) -> Point<Pixels> {
+        let (row, column) = self.parser.screen().cursor_position();
+        point(
+            self.cell_width * f32::from(column),
+            LINE_HEIGHT * f32::from(row),
+        )
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -401,19 +420,11 @@ fn key_bytes(keystroke: &Keystroke, application_cursor: bool) -> Option<Vec<u8>>
                 _ => None,
             };
         }
-        key => {
-            let typed = keystroke.key_char.clone().or_else(|| match key {
-                "space" => Some(" ".into()),
-                key if key.chars().count() == 1 => Some(key.into()),
-                _ => None,
-            })?;
-            // On a Mac the option key types symbols; elsewhere alt is a prefix.
-            if modifiers.alt && !cfg!(target_os = "macos") {
-                format!("\x1b{key}")
-            } else {
-                typed
-            }
+        // On a Mac the option key types symbols; elsewhere alt is a prefix.
+        key if modifiers.alt && !cfg!(target_os = "macos") && key.chars().count() == 1 => {
+            format!("\x1b{key}")
         }
+        _ => return None,
     };
     Some(text.into_bytes())
 }
@@ -428,6 +439,91 @@ fn scroll_lines(screen: &mut Screen, lines: f32) -> f32 {
     }
 }
 
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        // Input methods need a caret to be told where to show themselves.
+        let end = self.composing.encode_utf16().count();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        (!self.composing.is_empty()).then(|| 0..self.composing.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.composing.clear();
+        cx.notify();
+    }
+
+    fn paste(&mut self, _: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
+        self.paste(cx);
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composing.clear();
+        self.send(text.replace('\n', "\r").into_bytes(), cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composing = text.into();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(
+            self.bounds.origin + self.cursor_offset(),
+            size(self.cell_width, LINE_HEIGHT),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -439,6 +535,7 @@ impl Render for TerminalView {
         let focused = self.focus_handle.is_focused(window);
         let (rows, _) = self.parser.screen().size();
         let this = cx.entity();
+        let (focus, input) = (self.focus_handle.clone(), this.clone());
         let measure = canvas(
             move |bounds, window, cx| {
                 // Resizing changes what is being drawn, so it waits for the next frame.
@@ -447,7 +544,9 @@ impl Render for TerminalView {
                     this.update(cx, |this, cx| this.fit(bounds, cx))
                 });
             },
-            |_, _, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, input.clone()), cx)
+            },
         )
         .absolute()
         .size_full();
@@ -531,7 +630,21 @@ impl Render for TerminalView {
                                     .h(LINE_HEIGHT)
                                     .whitespace_nowrap()
                                     .child(self.render_row(row, focused))
-                            })),
+                            }))
+                            .when(!self.composing.is_empty(), |terminal| {
+                                let at = self.cursor_offset();
+                                terminal.child(
+                                    div()
+                                        .absolute()
+                                        .left(at.x)
+                                        .top(at.y)
+                                        .h(LINE_HEIGHT)
+                                        .whitespace_nowrap()
+                                        .underline()
+                                        .bg(theme::background())
+                                        .child(self.composing.clone()),
+                                )
+                            }),
                     ),
             )
             .children(picker.map(|picker| div().absolute().top_2().right_3().child(picker)))
@@ -570,7 +683,7 @@ mod tests {
 
     #[test]
     fn sends_what_terminals_send() {
-        assert_eq!(bytes("a").as_deref(), Some("a"));
+        assert_eq!(bytes("a"), None, "text comes from the input handler");
         assert_eq!(bytes("ctrl-c").as_deref(), Some("\x03"));
         assert_eq!(bytes("enter").as_deref(), Some("\r"));
         assert_eq!(bytes("up").as_deref(), Some("\x1b[A"));

@@ -899,6 +899,17 @@ fn manifest(object: &Value) -> String {
             }
         }
     }
+    // Objects are stored with their fields in order of the alphabet. People look for the name.
+    if let Some(metadata) = shown["metadata"].as_object_mut() {
+        let mut ordered = Map::new();
+        for field in ["name", "namespace", "labels", "annotations"] {
+            if let Some(value) = metadata.shift_remove(field) {
+                ordered.insert(field.into(), value);
+            }
+        }
+        ordered.append(metadata);
+        *metadata = ordered;
+    }
     serde_yaml::to_string(&shown)
         .unwrap_or_else(|error| format!("# Could not be written as YAML: {error}\n"))
 }
