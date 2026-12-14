@@ -102,20 +102,25 @@ impl Scanner {
         }
         match self.frames.last_mut() {
             Some(Frame::Sequence { indent, index }) if *indent == at => *index += 1,
-            _ => self.frames.push(Frame::Sequence { indent: at, index: 0 }),
+            _ => self.frames.push(Frame::Sequence {
+                indent: at,
+                index: 0,
+            }),
         }
     }
 
     fn enter_key(&mut self, at: usize, name: &str) {
         while self.frames.last().is_some_and(|frame| {
-            frame.indent() > at
-                || matches!(frame, Frame::Sequence { indent, .. } if *indent == at)
+            frame.indent() > at || matches!(frame, Frame::Sequence { indent, .. } if *indent == at)
         }) {
             self.frames.pop();
         }
         match self.frames.last_mut() {
             Some(Frame::Mapping { indent, key }) if *indent == at => *key = name.to_string(),
-            _ => self.frames.push(Frame::Mapping { indent: at, key: name.to_string() }),
+            _ => self.frames.push(Frame::Mapping {
+                indent: at,
+                key: name.to_string(),
+            }),
         }
     }
 
@@ -185,7 +190,11 @@ impl Scanner {
             }
         };
         let text = &rest[value];
-        let owner = if is_item && split_key(rest).is_none() { indent } else { start };
+        let owner = if is_item && split_key(rest).is_none() {
+            indent
+        } else {
+            start
+        };
         self.plain = None;
         match text.chars().next() {
             Some('|' | '>') => self.block = Some(owner),
@@ -211,7 +220,10 @@ impl Scanner {
 
 /// Splits `key: value`, returning the key's name and where both are.
 fn split_key(text: &str) -> Option<(&str, Range<usize>, Range<usize>)> {
-    let quote = text.chars().next().filter(|first| matches!(first, '"' | '\''));
+    let quote = text
+        .chars()
+        .next()
+        .filter(|first| matches!(first, '"' | '\''));
     let end = match quote {
         Some(quote) => 1 + text[1..].find(quote)? + 1,
         None => {
@@ -228,7 +240,11 @@ fn split_key(text: &str) -> Option<(&str, Range<usize>, Range<usize>)> {
         return None;
     }
     let colon = text.len() - after.len();
-    let name = if quote.is_some() { &text[1..end - 1] } else { &text[..end] };
+    let name = if quote.is_some() {
+        &text[1..end - 1]
+    } else {
+        &text[..end]
+    };
     let rest = &text[colon + 1..];
     let start = colon + 1 + (rest.len() - rest.trim_start().len());
     Some((name, 0..end, start..text.len().max(start)))
@@ -270,7 +286,9 @@ impl Schema {
     fn resolve<'a>(&'a self, mut schema: &'a Value) -> &'a Value {
         // Bounded, so a schema that refers to itself can't hang the editor.
         for _ in 0..8 {
-            let reference = schema["$ref"].as_str().or_else(|| schema["allOf"][0]["$ref"].as_str());
+            let reference = schema["$ref"]
+                .as_str()
+                .or_else(|| schema["allOf"][0]["$ref"].as_str());
             let Some(target) = reference
                 .and_then(|reference| reference.strip_prefix('#'))
                 .and_then(|pointer| self.root.pointer(pointer))
@@ -395,8 +413,16 @@ impl Schema {
         if let Some(wrong) = wrong {
             return Some(wrong.into());
         }
-        let options: Vec<_> = schema["enum"].as_array()?.iter().filter_map(Value::as_str).collect();
-        let bare = if quoted { value.trim_matches(['"', '\'']) } else { value };
+        let options: Vec<_> = schema["enum"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let bare = if quoted {
+            value.trim_matches(['"', '\''])
+        } else {
+            value
+        };
         (!options.is_empty() && !options.contains(&bare))
             .then(|| format!("Expected one of {}", options.join(", ")))
     }
@@ -414,7 +440,9 @@ impl Schema {
                 None => "any".into(),
             }
         };
-        let text = schema["description"].as_str().or(resolved["description"].as_str());
+        let text = schema["description"]
+            .as_str()
+            .or(resolved["description"].as_str());
         (kind, text.unwrap_or_default().into())
     }
 
@@ -428,7 +456,9 @@ impl Schema {
         }
         let before = &text[line_start..offset];
         let indent = before.len() - before.trim_start_matches(' ').len();
-        let inside = scanner.block.is_some_and(|block| indent > block || before.trim().is_empty());
+        let inside = scanner
+            .block
+            .is_some_and(|block| indent > block || before.trim().is_empty());
         if inside || scanner.open.is_some() || before.trim_start().starts_with('#') {
             return Vec::new();
         }
@@ -453,13 +483,16 @@ impl Schema {
             let lead = if before.ends_with(':') { " " } else { "" };
             for value in values {
                 if let Some(rank) = rank(value, typed).filter(|_| value != typed) {
-                    options.push((rank, Completion {
-                        label: value.to_string().into(),
-                        detail: "value".into(),
-                        documentation: self.describe(schema).1.into(),
-                        replace: replace.clone(),
-                        insert: format!("{lead}{value}"),
-                    }));
+                    options.push((
+                        rank,
+                        Completion {
+                            label: value.to_string().into(),
+                            detail: "value".into(),
+                            documentation: self.describe(schema).1.into(),
+                            replace: replace.clone(),
+                            insert: format!("{lead}{value}"),
+                        },
+                    ));
                 }
             }
             options.sort_by_key(|option| std::cmp::Reverse(option.0));
@@ -479,7 +512,9 @@ impl Schema {
             return Vec::new();
         };
         let outline = Scanner::scan(text);
-        let line_end = text[offset..].find('\n').map_or(text.len(), |index| offset + index);
+        let line_end = text[offset..]
+            .find('\n')
+            .map_or(text.len(), |index| offset + index);
         let taken: Vec<&str> = outline
             .nodes
             .iter()
@@ -506,13 +541,16 @@ impl Schema {
                 Some("array") => format!("{name}:\n{inner}- "),
                 _ => format!("{name}: "),
             };
-            options.push((rank, Completion {
-                label: name.clone().into(),
-                detail: kind.into(),
-                documentation: documentation.into(),
-                replace: offset - typed.len()..offset,
-                insert,
-            }));
+            options.push((
+                rank,
+                Completion {
+                    label: name.clone().into(),
+                    detail: kind.into(),
+                    documentation: documentation.into(),
+                    replace: offset - typed.len()..offset,
+                    insert,
+                },
+            ));
         }
         options.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
         options.into_iter().map(|option| option.1).collect()
@@ -520,7 +558,10 @@ impl Schema {
 
     pub fn hover(&self, text: &str, offset: usize) -> Option<Hover> {
         let scanner = Scanner::scan(text);
-        let node = scanner.nodes.iter().find(|node| node.key.contains(&offset))?;
+        let node = scanner
+            .nodes
+            .iter()
+            .find(|node| node.key.contains(&offset))?;
         let Found::Schema(schema) = self.at(&node.path) else {
             return None;
         };
@@ -592,7 +633,11 @@ mod tests {
     }
 
     fn messages(text: &str) -> Vec<String> {
-        schema().diagnostics(text).into_iter().map(|problem| problem.message.to_string()).collect()
+        schema()
+            .diagnostics(text)
+            .into_iter()
+            .map(|problem| problem.message.to_string())
+            .collect()
     }
 
     #[test]
@@ -603,15 +648,30 @@ mod tests {
 
     #[test]
     fn finds_mistakes() {
-        assert_eq!(messages("spec:\n  replica: 2\n"), ["Unknown field `replica`"]);
-        assert_eq!(messages("spec:\n  replicas: two\n"), ["Expected a whole number"]);
-        assert_eq!(messages("spec:\n  labels:\n    on: true\n"), ["Expected text. Put quotes around it to keep it as text"]);
-        assert_eq!(messages("spec:\n  paused: true\n  paused: false\n"), ["`paused` is already set here"]);
+        assert_eq!(
+            messages("spec:\n  replica: 2\n"),
+            ["Unknown field `replica`"]
+        );
+        assert_eq!(
+            messages("spec:\n  replicas: two\n"),
+            ["Expected a whole number"]
+        );
+        assert_eq!(
+            messages("spec:\n  labels:\n    on: true\n"),
+            ["Expected text. Put quotes around it to keep it as text"]
+        );
+        assert_eq!(
+            messages("spec:\n  paused: true\n  paused: false\n"),
+            ["`paused` is already set here"]
+        );
         assert_eq!(
             messages("spec:\n  containers:\n    - pullPolicy: Sometimes\n"),
             ["`name` is required here", "Expected one of Always, Never"]
         );
-        assert_eq!(messages("spec:\n  oops\n"), ["Expected `key: value` or a list item"]);
+        assert_eq!(
+            messages("spec:\n  oops\n"),
+            ["Expected `key: value` or a list item"]
+        );
     }
 
     fn labels(text: &str) -> Vec<String> {
@@ -626,11 +686,26 @@ mod tests {
     #[test]
     fn completes_keys_and_values() {
         assert_eq!(labels("spec:\n  re^\n"), ["replicas"]);
-        assert_eq!(labels("spec:\n  replicas: 1\n  ^\n"), ["containers", "labels", "paused"]);
-        assert_eq!(labels("spec:\n  containers:\n    - name: a\n      pull^"), ["pullPolicy"]);
-        assert_eq!(labels("spec:\n  containers:\n    - ^\n"), ["args", "name", "pullPolicy"]);
-        assert_eq!(labels("spec:\n  containers:\n    - pullPolicy: ^\n"), ["Always", "Never"]);
-        assert_eq!(labels("spec:\n  containers:\n    - args:\n        - |\n          re^"), Vec::<String>::new());
+        assert_eq!(
+            labels("spec:\n  replicas: 1\n  ^\n"),
+            ["containers", "labels", "paused"]
+        );
+        assert_eq!(
+            labels("spec:\n  containers:\n    - name: a\n      pull^"),
+            ["pullPolicy"]
+        );
+        assert_eq!(
+            labels("spec:\n  containers:\n    - ^\n"),
+            ["args", "name", "pullPolicy"]
+        );
+        assert_eq!(
+            labels("spec:\n  containers:\n    - pullPolicy: ^\n"),
+            ["Always", "Never"]
+        );
+        assert_eq!(
+            labels("spec:\n  containers:\n    - args:\n        - |\n          re^"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -643,6 +718,9 @@ mod tests {
     #[test]
     fn explains_fields() {
         let hover = schema().hover("spec:\n  replicas: 1\n", 1).unwrap();
-        assert_eq!((&*hover.title, &*hover.text), ("spec: object", "What you want."));
+        assert_eq!(
+            (&*hover.title, &*hover.text),
+            ("spec: object", "What you want.")
+        );
     }
 }

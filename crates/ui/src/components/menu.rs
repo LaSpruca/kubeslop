@@ -83,7 +83,13 @@ impl MenuItem {
     }
 
     fn is_selectable(&self) -> bool {
-        matches!(self, Self::Action { disabled: false, .. })
+        matches!(
+            self,
+            Self::Action {
+                disabled: false,
+                ..
+            }
+        )
     }
 }
 
@@ -114,7 +120,9 @@ impl Menu {
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let count = self.items.len();
-        let start = self.selected.unwrap_or(if forward { count.saturating_sub(1) } else { 0 });
+        let start = self
+            .selected
+            .unwrap_or(if forward { count.saturating_sub(1) } else { 0 });
         self.selected = (1..=count)
             .map(|step| if forward { start + step } else { start + count * 2 - step } % count)
             .find(|index| self.items[*index].is_selectable());
@@ -125,8 +133,11 @@ impl Menu {
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(MenuItem::Action { handler, disabled: false, .. }) =
-            self.selected.and_then(|index| self.items.get(index))
+        if let Some(MenuItem::Action {
+            handler,
+            disabled: false,
+            ..
+        }) = self.selected.and_then(|index| self.items.get(index))
         {
             let handler = handler.clone();
             cx.emit(DismissEvent);
@@ -152,79 +163,98 @@ impl Render for Menu {
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(DismissEvent)))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
-            .children(self.items.iter().enumerate().map(|(index, item)| match item {
-                MenuItem::Header(text) => {
-                    section_title(text.clone()).px_2().pt_2().pb_0p5().into_any_element()
-                }
-                MenuItem::Separator => {
-                    div().h(px(1.)).my_1().bg(theme::border()).into_any_element()
-                }
-                MenuItem::Icons { icons, selected, handler } => div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_0p5()
-                    .px_1()
-                    .pb_1()
-                    .children(icons.iter().enumerate().map(|(choice, (name, icon))| {
-                        let handler = handler.clone();
-                        let on = choice == *selected;
-                        div()
-                            .id(("icon", choice))
-                            .p(px(5.))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|this| this.bg(theme::selected()))
-                            .tooltip(tooltip(name.clone()))
-                            .child(Icon::new(*icon).color(if on {
-                                theme::accent()
-                            } else {
-                                theme::muted()
-                            }))
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                cx.emit(DismissEvent);
-                                let handler = handler.clone();
-                                window.defer(cx, move |window, cx| handler(choice, window, cx));
-                            }))
-                    }))
-                    .into_any_element(),
-                MenuItem::Action { label, icon, checked, danger, disabled, .. } => {
-                    let color = match (*danger, *disabled) {
-                        (_, true) => theme::faint(),
-                        (true, _) => theme::error(),
-                        _ => theme::text(),
-                    };
-                    let icon_color = if *danger { color } else { theme::muted() };
-                    div()
-                        .id(index)
-                        .flex()
-                        .items_center()
-                        .gap_2()
+            .children(self.items.iter().enumerate().map(|(index, item)| {
+                match item {
+                    MenuItem::Header(text) => section_title(text.clone())
                         .px_2()
-                        .h(px(27.))
-                        .rounded_sm()
-                        .text_color(color)
-                        .when(self.selected == Some(index), |this| this.bg(theme::selected()))
-                        .children(icon.map(|icon| Icon::new(icon).size(14.).color(icon_color)))
-                        .child(div().flex_1().truncate().child(label.clone()))
-                        .when(*checked, |this| {
-                            this.child(
-                                Icon::new(IconName::Check).size(12.).color(theme::accent()),
-                            )
-                        })
-                        .when(!disabled, |this| {
-                            this.cursor_pointer()
-                                .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                    if this.selected != Some(index) {
+                        .pt_2()
+                        .pb_0p5()
+                        .into_any_element(),
+                    MenuItem::Separator => div()
+                        .h(px(1.))
+                        .my_1()
+                        .bg(theme::border())
+                        .into_any_element(),
+                    MenuItem::Icons {
+                        icons,
+                        selected,
+                        handler,
+                    } => div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_0p5()
+                        .px_1()
+                        .pb_1()
+                        .children(icons.iter().enumerate().map(|(choice, (name, icon))| {
+                            let handler = handler.clone();
+                            let on = choice == *selected;
+                            div()
+                                .id(("icon", choice))
+                                .p(px(5.))
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|this| this.bg(theme::selected()))
+                                .tooltip(tooltip(name.clone()))
+                                .child(Icon::new(*icon).color(if on {
+                                    theme::accent()
+                                } else {
+                                    theme::muted()
+                                }))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    cx.emit(DismissEvent);
+                                    let handler = handler.clone();
+                                    window.defer(cx, move |window, cx| handler(choice, window, cx));
+                                }))
+                        }))
+                        .into_any_element(),
+                    MenuItem::Action {
+                        label,
+                        icon,
+                        checked,
+                        danger,
+                        disabled,
+                        ..
+                    } => {
+                        let color = match (*danger, *disabled) {
+                            (_, true) => theme::faint(),
+                            (true, _) => theme::error(),
+                            _ => theme::text(),
+                        };
+                        let icon_color = if *danger { color } else { theme::muted() };
+                        div()
+                            .id(index)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .h(px(27.))
+                            .rounded_sm()
+                            .text_color(color)
+                            .when(self.selected == Some(index), |this| {
+                                this.bg(theme::selected())
+                            })
+                            .children(icon.map(|icon| Icon::new(icon).size(14.).color(icon_color)))
+                            .child(div().flex_1().truncate().child(label.clone()))
+                            .when(*checked, |this| {
+                                this.child(
+                                    Icon::new(IconName::Check).size(12.).color(theme::accent()),
+                                )
+                            })
+                            .when(!disabled, |this| {
+                                this.cursor_pointer()
+                                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                        if this.selected != Some(index) {
+                                            this.selected = Some(index);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.selected = Some(index);
-                                        cx.notify();
-                                    }
-                                }))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.selected = Some(index);
-                                    this.confirm(window, cx);
-                                }))
-                        })
-                        .into_any_element()
+                                        this.confirm(window, cx);
+                                    }))
+                            })
+                            .into_any_element()
+                    }
                 }
             }))
     }

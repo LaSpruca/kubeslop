@@ -41,12 +41,12 @@ impl AppState {
             let notifications = notifications.clone();
             move |contexts, event, cx| {
                 let ContextEvent::Connection { context, previous } = event;
-                    let store = contexts.read(cx);
-                    let label = store.label(context, cx);
-                    let connection = store.connection(context);
-                    notifications.update(cx, |notifications, cx| {
-                        notifications.connection_changed(&label, previous, &connection, cx)
-                    });
+                let store = contexts.read(cx);
+                let label = store.label(context, cx);
+                let connection = store.connection(context);
+                notifications.update(cx, |notifications, cx| {
+                    notifications.connection_changed(&label, previous, &connection, cx)
+                });
             }
         })
         .detach();

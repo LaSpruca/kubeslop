@@ -3,19 +3,39 @@
 //! The whole application in one process: the interface calls the backend directly, so nothing
 //! listens on a port.
 
-use std::{fs, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use anyhow::Context as _;
-use gpui::App;
-use ui::{demo::DemoServices, shell, stores::settings::Host};
+use gpui::{App, Task};
+use services::KubeServices;
+use services_api::{ServiceError, ServicesHandle};
+use ui::{
+    demo::DemoServices,
+    shell,
+    stores::settings::{Host, Settings},
+};
 
 struct Desktop {
     settings: Option<PathBuf>,
+    services: Option<KubeServices>,
 }
 
 impl Host for Desktop {
     fn load_settings(&self) -> Option<String> {
-        fs::read_to_string(self.settings.as_ref()?).ok()
+        let path = self.settings.as_ref()?;
+        match fs::read_to_string(path) {
+            Ok(settings) => Some(settings),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                log::error!("reading {}: {error}", path.display());
+                None
+            }
+        }
     }
 
     fn save_settings(&self, settings: &str) -> anyhow::Result<()> {
@@ -31,20 +51,109 @@ impl Host for Desktop {
         fs::rename(&temporary, path).context("replacing settings")
     }
 
+    fn add_kubeconfigs(
+        &self,
+        paths: Vec<PathBuf>,
+        cx: &mut App,
+    ) -> Option<Task<Result<(), ServiceError>>> {
+        let services = self.services.clone()?;
+        Some(
+            cx.background_executor()
+                .spawn(async move { services.add_kubeconfigs(paths) }),
+        )
+    }
+
     fn draws_title_bar(&self) -> bool {
         true
     }
 
     fn has_files(&self) -> bool {
-        true
+        self.services.is_some()
     }
 }
 
-fn main() {
-    env_logger::init();
-    gpui_platform::application().with_assets(ui::assets::Assets).run(|cx: &mut App| {
-        let services = Arc::new(DemoServices::new(cx.background_executor().clone(), true));
-        shell::init(services, Rc::new(Desktop { settings: None }), cx);
-        shell::run(cx);
-    });
+/// Where each system keeps the settings of its applications.
+fn settings_path() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("KUBESLOP_SETTINGS") {
+        return Some(path.into());
+    }
+    let home = env::home_dir();
+    let directory = if cfg!(target_os = "macos") {
+        home?.join("Library/Application Support")
+    } else if cfg!(windows) {
+        env::var_os("APPDATA")?.into()
+    } else {
+        match env::var_os("XDG_CONFIG_HOME") {
+            Some(directory) => directory.into(),
+            None => home?.join(".config"),
+        }
+    };
+    Some(directory.join("kubeslop/settings.json"))
+}
+
+/// The files kubectl would read, then the ones added in kubeslop.
+fn kubeconfigs(settings: Option<&Path>) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = match env::var_os("KUBECONFIG").filter(|value| !value.is_empty())
+    {
+        Some(paths) => env::split_paths(&paths)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect(),
+        None => env::home_dir()
+            .map(|home| home.join(".kube/config"))
+            .into_iter()
+            .collect(),
+    };
+    let added = settings
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+        .map(|settings| settings.kubeconfigs)
+        .unwrap_or_default();
+    for path in added {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    files
+}
+
+fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let demo = env::args().skip(1).any(|argument| argument == "--demo");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("kubernetes")
+        .enable_all()
+        .build()
+        .context("starting the Kubernetes backend")?;
+    let handle = runtime.handle().clone();
+
+    gpui_platform::application()
+        .with_assets(ui::assets::Assets)
+        .run(move |cx: &mut App| {
+            let (services, desktop): (ServicesHandle, _) = if demo {
+                let services = DemoServices::new(cx.background_executor().clone(), true);
+                (
+                    Arc::new(services),
+                    Desktop {
+                        settings: None,
+                        services: None,
+                    },
+                )
+            } else {
+                let settings = settings_path();
+                let files = kubeconfigs(settings.as_deref());
+                let services = KubeServices::from_kubeconfig(files, handle);
+                (
+                    Arc::new(services.clone()),
+                    Desktop {
+                        settings,
+                        services: Some(services),
+                    },
+                )
+            };
+            shell::init(services, Rc::new(desktop), cx);
+            shell::run(cx);
+        });
+    runtime.shutdown_background();
+    Ok(())
 }

@@ -7,8 +7,8 @@ use std::{
 use futures::StreamExt as _;
 use gpui::{AppContext as _, Context, Entity, Task, WeakEntity};
 use services_api::{
-    Column, Connection, ContextId, Event, KindId, ResourceQuery, Row, ServiceError,
-    ServicesHandle, Topic,
+    Column, Connection, ContextId, Event, KindId, ResourceQuery, Row, ServiceError, ServicesHandle,
+    Topic,
 };
 use web_time::Instant;
 
@@ -297,9 +297,7 @@ impl ResourceList {
     /// Every column any cluster has, in the order first seen.
     pub fn columns(&self) -> Vec<Column> {
         let mut queries: Vec<_> = self.feeds.iter().collect();
-        queries.sort_by(|(a, _), (b, _)| {
-            (&a.kind, &a.context).cmp(&(&b.kind, &b.context))
-        });
+        queries.sort_by(|(a, _), (b, _)| (&a.kind, &a.context).cmp(&(&b.kind, &b.context)));
         let mut columns: Vec<Column> = Vec::new();
         for (_, feed) in queries {
             for column in feed.columns.iter() {

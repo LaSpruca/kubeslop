@@ -69,9 +69,7 @@ impl RenderOnce for Icon {
                 Transformation::default(),
             ))
         } else if self.open {
-            icon.with_transformation(Transformation::rotate(radians(
-                std::f32::consts::FRAC_PI_2,
-            )))
+            icon.with_transformation(Transformation::rotate(radians(std::f32::consts::FRAC_PI_2)))
         } else {
             icon
         }
@@ -81,7 +79,9 @@ impl RenderOnce for Icon {
 pub fn spinner(size: f32) -> Icon {
     Icon {
         spin: true,
-        ..Icon::new(IconName::Spinner).size(size).color(theme::accent())
+        ..Icon::new(IconName::Spinner)
+            .size(size)
+            .color(theme::accent())
     }
 }
 
@@ -108,13 +108,20 @@ pub fn status_label(status: &Status) -> Div {
         .min_w_0()
         .text_color(color)
         .when(!status.text.is_empty(), |this| {
-            this.child(dot(color))
-                .child(div().truncate().child(SharedString::from(status.text.clone())))
+            this.child(dot(color)).child(
+                div()
+                    .truncate()
+                    .child(SharedString::from(status.text.clone())),
+            )
         })
 }
 
 pub fn pods_bar(ready: u32, wanted: u32) -> Div {
-    let fraction = if wanted == 0 { 0. } else { (ready as f32 / wanted as f32).min(1.) };
+    let fraction = if wanted == 0 {
+        0.
+    } else {
+        (ready as f32 / wanted as f32).min(1.)
+    };
     let color = match (ready, wanted) {
         (_, 0) => theme::faint(),
         (0, _) => theme::error(),
@@ -126,9 +133,13 @@ pub fn pods_bar(ready: u32, wanted: u32) -> Div {
         .items_center()
         .gap_2()
         .child(
-            div().w(px(54.)).h(px(5.)).flex_none().rounded_sm().bg(theme::track()).child(
-                div().h_full().w(relative(fraction)).rounded_sm().bg(color),
-            ),
+            div()
+                .w(px(54.))
+                .h(px(5.))
+                .flex_none()
+                .rounded_sm()
+                .bg(theme::track())
+                .child(div().h_full().w(relative(fraction)).rounded_sm().bg(color)),
         )
         .child(format!("{ready}/{wanted}"))
 }
@@ -145,10 +156,18 @@ pub fn checkbox(id: impl Into<ElementId>, state: Selected) -> Stateful<Div> {
         .rounded(px(3.))
         .border_1()
         .border_color(if on { theme::accent() } else { theme::faint() })
-        .bg(if on { theme::accent() } else { theme::background() })
+        .bg(if on {
+            theme::accent()
+        } else {
+            theme::background()
+        })
         .hover(|this| this.border_color(theme::muted()))
         .when(on, |this| {
-            let icon = if state == Selected::All { IconName::Check } else { IconName::Dash };
+            let icon = if state == Selected::All {
+                IconName::Check
+            } else {
+                IconName::Dash
+            };
             this.child(Icon::new(icon).size(11.).color(theme::on_accent()))
         })
 }

@@ -49,8 +49,18 @@ enum Target {
 }
 
 enum NavRow {
-    Folder { id: String, label: Arc<str>, icon: IconName, open: bool, depth: usize },
-    Entry { label: Arc<str>, destination: Destination, depth: usize },
+    Folder {
+        id: String,
+        label: Arc<str>,
+        icon: IconName,
+        open: bool,
+        depth: usize,
+    },
+    Entry {
+        label: Arc<str>,
+        destination: Destination,
+        depth: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -65,9 +75,11 @@ struct DividerDrag;
 impl Sidebar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let state = AppState::get(cx).clone();
-        cx.observe(&state.contexts, |this, _, cx| this.rebuild(cx)).detach();
+        cx.observe(&state.contexts, |this, _, cx| this.rebuild(cx))
+            .detach();
         // For the counts next to the lists that are open.
-        cx.observe(&state.resources, |_, _, cx| cx.notify()).detach();
+        cx.observe(&state.resources, |_, _, cx| cx.notify())
+            .detach();
         let mut sidebar = Self {
             nav: Vec::new(),
             kinds: Vec::new(),
@@ -102,18 +114,26 @@ impl Sidebar {
     }
 
     fn toggle_folder(&mut self, id: &str, cx: &mut Context<Self>) {
-        AppState::get(cx).settings.clone().update(cx, |settings, cx| {
-            settings.update(cx, |settings| {
-                if !settings.toggled_folders.remove(id) {
-                    settings.toggled_folders.insert(id.to_string());
-                }
-            })
-        });
+        AppState::get(cx)
+            .settings
+            .clone()
+            .update(cx, |settings, cx| {
+                settings.update(cx, |settings| {
+                    if !settings.toggled_folders.remove(id) {
+                        settings.toggled_folders.insert(id.to_string());
+                    }
+                })
+            });
         self.rebuild(cx);
     }
 
     fn is_open(&self, id: &str, cx: &App) -> bool {
-        !AppState::get(cx).settings.read(cx).get().toggled_folders.contains(id)
+        !AppState::get(cx)
+            .settings
+            .read(cx)
+            .get()
+            .toggled_folders
+            .contains(id)
     }
 
     fn rename(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
@@ -152,17 +172,25 @@ impl Sidebar {
             return;
         }
         let name = input.read(cx).text();
-        AppState::get(cx).contexts.clone().update(cx, |contexts, cx| match target {
-            Target::Context(id) => contexts.rename(&id, &name, cx),
-            Target::Group(id) => {
-                if !name.trim().is_empty() {
-                    contexts.edit_group(&id, cx, |group| group.name = name.trim().to_string());
+        AppState::get(cx)
+            .contexts
+            .clone()
+            .update(cx, |contexts, cx| match target {
+                Target::Context(id) => contexts.rename(&id, &name, cx),
+                Target::Group(id) => {
+                    if !name.trim().is_empty() {
+                        contexts.edit_group(&id, cx, |group| group.name = name.trim().to_string());
+                    }
                 }
-            }
-        });
+            });
     }
 
-    fn new_group(&mut self, context: Option<ContextId>, window: &mut Window, cx: &mut Context<Self>) {
+    fn new_group(
+        &mut self,
+        context: Option<ContextId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let contexts = AppState::get(cx).contexts.clone();
         let group = contexts.update(cx, |contexts, cx| {
             let group = contexts.add_group("New group", cx);
@@ -205,7 +233,9 @@ impl Sidebar {
                             }
                         })
                     });
-                    state.contexts.update(cx, |contexts, cx| contexts.reload(cx));
+                    state
+                        .contexts
+                        .update(cx, |contexts, cx| contexts.reload(cx));
                 }
                 Err(error) => state.notifications.update(cx, |notifications, cx| {
                     let title = "Could not read that kubeconfig";
@@ -243,9 +273,13 @@ impl Sidebar {
             items.push(MenuItem::Header("Hidden contexts".into()));
             for (id, label) in hidden {
                 let contexts = contexts.clone();
-                items.push(MenuItem::new(format!("Show {label}"), IconName::Eye, move |_, cx| {
-                    contexts.update(cx, |contexts, cx| contexts.set_hidden(&id, false, cx))
-                }));
+                items.push(MenuItem::new(
+                    format!("Show {label}"),
+                    IconName::Eye,
+                    move |_, cx| {
+                        contexts.update(cx, |contexts, cx| contexts.set_hidden(&id, false, cx))
+                    },
+                ));
             }
         }
         overlays::show_menu(items, event.position() + point(px(0.), px(12.)), window, cx);
@@ -268,7 +302,9 @@ impl Sidebar {
         let mut items = vec![MenuItem::new("Rename", IconName::Edit, {
             let (this, id) = (this.clone(), id.clone());
             move |window, cx| {
-                this.update(cx, |this, cx| this.rename(Target::Context(id.clone()), window, cx))
+                this.update(cx, |this, cx| {
+                    this.rename(Target::Context(id.clone()), window, cx)
+                })
             }
         })];
         if context.name.is_some() {
@@ -284,13 +320,18 @@ impl Sidebar {
             MenuItem::new("Connect at startup", IconName::Power, startup)
                 .checked(context.connect_at_startup),
         );
-        let source = store.read(cx).info(&id).map(|info| PathBuf::from(&info.source));
+        let source = store
+            .read(cx)
+            .info(&id)
+            .map(|info| PathBuf::from(&info.source));
         if let Some(source) =
             source.filter(|path| AppState::get(cx).host.has_files() && path.is_absolute())
         {
-            items.push(MenuItem::new("Open kubeconfig", IconName::File, move |_, cx| {
-                cx.open_with_system(&source)
-            }));
+            items.push(MenuItem::new(
+                "Open kubeconfig",
+                IconName::File,
+                move |_, cx| cx.open_with_system(&source),
+            ));
         }
         let hide = update(|store, id, cx| store.set_hidden(id, true, cx));
         items.push(MenuItem::new("Hide", IconName::EyeOff, hide));
@@ -314,9 +355,13 @@ impl Sidebar {
             });
             items.push(item.checked(here).disabled(here));
         }
-        items.push(MenuItem::new("New group", IconName::Plus, move |window, cx| {
-            this.update(cx, |this, cx| this.new_group(Some(id.clone()), window, cx))
-        }));
+        items.push(MenuItem::new(
+            "New group",
+            IconName::Plus,
+            move |window, cx| {
+                this.update(cx, |this, cx| this.new_group(Some(id.clone()), window, cx))
+            },
+        ));
         overlays::show_menu(items, position, window, cx);
     }
 
@@ -328,13 +373,20 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let store = AppState::get(cx).contexts.clone();
-        let Some(group) = store.read(cx).groups(cx).iter().find(|group| group.id == id).cloned()
+        let Some(group) = store
+            .read(cx)
+            .groups(cx)
+            .iter()
+            .find(|group| group.id == id)
+            .cloned()
         else {
             return;
         };
         let this = cx.entity();
         let shown = group.shown_icon();
-        let selected = nav::GROUP_ICONS.iter().position(|(icon, ..)| *icon == shown);
+        let selected = nav::GROUP_ICONS
+            .iter()
+            .position(|(icon, ..)| *icon == shown);
         let target = Target::Group(group.id.clone());
         let items = vec![
             MenuItem::new("Rename", IconName::Edit, move |window, cx| {
@@ -376,8 +428,12 @@ impl Sidebar {
                 .border_1()
                 .border_color(theme::accent())
                 .bg(theme::background())
-                .on_action(cx.listener(|this, _: &editor::Newline, _, cx| this.finish_rename(true, cx)))
-                .on_action(cx.listener(|this, _: &editor::Escape, _, cx| this.finish_rename(false, cx)))
+                .on_action(
+                    cx.listener(|this, _: &editor::Newline, _, cx| this.finish_rename(true, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &editor::Escape, _, cx| this.finish_rename(false, cx)),
+                )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(input.clone())
                 .into_any_element()
@@ -399,9 +455,10 @@ impl Sidebar {
         let (note, description) = match &connection {
             Connection::Disconnected => (String::new(), "Not connected".to_string()),
             Connection::Connecting => ("connecting".into(), "Connecting…".into()),
-            Connection::Connected { version, latency_ms } => {
-                (format!("{latency_ms}ms"), format!("Connected, {version}"))
-            }
+            Connection::Connected {
+                version,
+                latency_ms,
+            } => (format!("{latency_ms}ms"), format!("Connected, {version}")),
             Connection::Error(message) => ("unreachable".into(), message.clone()),
         };
         let mut help = format!("{id}\n{description}");
@@ -431,7 +488,11 @@ impl Sidebar {
                 cx.stop_propagation();
             }
         };
-        let state = if selected { Selected::All } else { Selected::None };
+        let state = if selected {
+            Selected::All
+        } else {
+            Selected::None
+        };
         let (menu_context, button_context) = (context.clone(), context.clone());
         let drop = {
             let (store, id, group) = (store.clone(), id.clone(), group.cloned());
@@ -444,7 +505,11 @@ impl Sidebar {
         row(SharedString::from(format!("context:{id}")), 1)
             .group("row")
             .gap_2()
-            .text_color(if selected { theme::text() } else { theme::muted() })
+            .text_color(if selected {
+                theme::text()
+            } else {
+                theme::muted()
+            })
             .child(checkbox("select", state).on_click(toggle))
             .child(connection_dot(&connection))
             .child(name)
@@ -461,18 +526,34 @@ impl Sidebar {
                             div()
                                 .font_family(theme::MONO)
                                 .text_size(px(11.))
-                                .text_color(if failed { theme::error() } else { theme::faint() })
+                                .text_color(if failed {
+                                    theme::error()
+                                } else {
+                                    theme::faint()
+                                })
                                 .group_hover("row", |this| this.invisible())
                                 .child(note),
                         )
                         .child(
-                            div().absolute().right_0().invisible().group_hover("row", |this| this.visible()).child(
-                                IconButton::new("more", IconName::More, "Context options")
-                                    .size(12.)
-                                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                                        this.context_menu(&button_context, event.position(), window, cx)
-                                    })),
-                            ),
+                            div()
+                                .absolute()
+                                .right_0()
+                                .invisible()
+                                .group_hover("row", |this| this.visible())
+                                .child(
+                                    IconButton::new("more", IconName::More, "Context options")
+                                        .size(12.)
+                                        .on_click(cx.listener(
+                                            move |this, event: &gpui::ClickEvent, window, cx| {
+                                                this.context_menu(
+                                                    &button_context,
+                                                    event.position(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        )),
+                                ),
                         ),
                 )
                 .tooltip(tooltip(help))
@@ -494,15 +575,26 @@ impl Sidebar {
     fn render_contexts(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let store = AppState::get(cx).contexts.clone();
         let contexts = store.read(cx);
-        let visible: Vec<_> =
-            contexts.list(cx).filter(|context| !context.hidden).cloned().collect();
-        let selected = visible.iter().filter(|context| contexts.is_selected(&context.id)).count();
+        let visible: Vec<_> = contexts
+            .list(cx)
+            .filter(|context| !context.hidden)
+            .cloned()
+            .collect();
+        let selected = visible
+            .iter()
+            .filter(|context| contexts.is_selected(&context.id))
+            .count();
         let open = self.is_open(CONTEXTS_FOLDER, cx);
         let all = selected == visible.len() && selected > 0;
 
         let header = row("contexts", 0)
             .gap_1p5()
-            .child(Icon::new(IconName::Chevron).size(10.).color(theme::faint()).open(open))
+            .child(
+                Icon::new(IconName::Chevron)
+                    .size(10.)
+                    .color(theme::faint())
+                    .open(open),
+            )
             .child(Icon::new(IconName::Contexts).color(theme::folder()))
             .child(div().flex_1().child("Contexts"))
             .child(count(format!("{selected}/{}", visible.len())))
@@ -514,7 +606,11 @@ impl Sidebar {
                     .text_color(theme::accent())
                     .hover(|this| this.underline())
                     .child(if all { "None" } else { "All" })
-                    .tooltip(tooltip(if all { "Disconnect from every context" } else { "Connect to every context" }))
+                    .tooltip(tooltip(if all {
+                        "Disconnect from every context"
+                    } else {
+                        "Connect to every context"
+                    }))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         store.update(cx, |store, cx| store.select_all(!all, cx))
@@ -557,14 +653,22 @@ impl Sidebar {
             );
         }
         if !open {
-            let summary = visible.iter().filter(|context| contexts.is_selected(&context.id)).map(|context| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(connection_dot(&contexts.connection(&context.id)))
-                    .child(div().max_w(px(180.)).truncate().child(contexts.label(&context.id, cx)))
-            });
+            let summary = visible
+                .iter()
+                .filter(|context| contexts.is_selected(&context.id))
+                .map(|context| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(connection_dot(&contexts.connection(&context.id)))
+                        .child(
+                            div()
+                                .max_w(px(180.))
+                                .truncate()
+                                .child(contexts.label(&context.id, cx)),
+                        )
+                });
             rows.push(
                 div()
                     .id("summary")
@@ -586,9 +690,14 @@ impl Sidebar {
         }
 
         let groups = contexts.groups(cx).to_vec();
-        let (loose, grouped): (Vec<_>, Vec<_>) =
-            visible.into_iter().partition(|context| contexts.group_of(context, cx).is_none());
-        rows.extend(loose.iter().map(|context| self.render_context(context, None, cx)));
+        let (loose, grouped): (Vec<_>, Vec<_>) = visible
+            .into_iter()
+            .partition(|context| contexts.group_of(context, cx).is_none());
+        rows.extend(
+            loose
+                .iter()
+                .map(|context| self.render_context(context, None, cx)),
+        );
         for group in groups {
             let members: Vec<_> = grouped
                 .iter()
@@ -601,7 +710,9 @@ impl Sidebar {
             let trouble = members
                 .iter()
                 .map(|context| store.read(cx).connection(&context.id))
-                .filter(|connection| matches!(connection, Connection::Error(_) | Connection::Connecting))
+                .filter(|connection| {
+                    matches!(connection, Connection::Error(_) | Connection::Connecting)
+                })
                 .max_by_key(|connection| matches!(connection, Connection::Error(_)))
                 .filter(|_| !open);
             let on = members
@@ -712,16 +823,39 @@ impl Sidebar {
         range
             .filter_map(|index| {
                 let element = match self.nav.get(index)? {
-                    NavRow::Folder { id, label, icon, open, depth } => {
+                    NavRow::Folder {
+                        id,
+                        label,
+                        icon,
+                        open,
+                        depth,
+                    } => {
                         let id = id.clone();
                         row(index, *depth)
                             .gap_1p5()
-                            .child(Icon::new(IconName::Chevron).size(10.).color(theme::faint()).open(*open))
+                            .child(
+                                Icon::new(IconName::Chevron)
+                                    .size(10.)
+                                    .color(theme::faint())
+                                    .open(*open),
+                            )
                             .child(Icon::new(*icon).color(theme::folder()))
-                            .child(div().flex_1().min_w_0().truncate().child(SharedString::from(label.clone())))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&id, cx)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(SharedString::from(label.clone())),
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_folder(&id, cx)),
+                            )
                     }
-                    NavRow::Entry { label, destination, depth } => {
+                    NavRow::Entry {
+                        label,
+                        destination,
+                        depth,
+                    } => {
                         let on = self.current.as_ref() == Some(destination);
                         let total = match destination {
                             Destination::List(key) => {
@@ -734,7 +868,13 @@ impl Sidebar {
                             .pl(px(INDENT * *depth as f32 + 24.))
                             .text_color(if on { gpui::white() } else { theme::muted() })
                             .when(on, |this| this.bg(theme::selected()))
-                            .child(div().flex_1().min_w_0().truncate().child(SharedString::from(label.clone())))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(SharedString::from(label.clone())),
+                            )
                             .children(total.map(|total| count(total.to_string())))
                             .on_click(move |event, window, cx| {
                                 let new_tab = event.modifiers().secondary(cx);
@@ -754,10 +894,18 @@ impl Sidebar {
 
     fn resize(&mut self, event: &DragMoveEvent<DividerDrag>, cx: &mut Context<Self>) {
         let height = event.event.position.y - event.bounds.top();
-        let height = height.clamp(px(60.), (event.bounds.size.height - MIN_NAV_HEIGHT).max(px(60.)));
-        AppState::get(cx).settings.clone().update(cx, |settings, cx| {
-            settings.update(cx, |settings| settings.contexts_height = Some(height.as_f32()))
-        });
+        let height = height.clamp(
+            px(60.),
+            (event.bounds.size.height - MIN_NAV_HEIGHT).max(px(60.)),
+        );
+        AppState::get(cx)
+            .settings
+            .clone()
+            .update(cx, |settings, cx| {
+                settings.update(cx, |settings| {
+                    settings.contexts_height = Some(height.as_f32())
+                })
+            });
     }
 }
 
@@ -800,7 +948,9 @@ fn row(id: impl Into<gpui::ElementId>, depth: usize) -> Stateful<Div> {
         .flex_none()
         .flex()
         .items_center()
-        .pl(px(8. + INDENT * depth as f32 + if depth > 0 { 14. } else { 0. }))
+        .pl(px(8.
+            + INDENT * depth as f32
+            + if depth > 0 { 14. } else { 0. }))
         .pr_3()
         .border_t_1()
         .border_color(gpui::transparent_black())
@@ -832,9 +982,8 @@ impl Render for Sidebar {
         let saved = AppState::get(cx).settings.read(cx).get().contexts_height;
         let open = self.is_open(CONTEXTS_FOLDER, cx);
         // Up to most of the window, but never so much that the objects below disappear.
-        let most = (window.viewport_size().height * 0.8).min(
-            (self.height - MIN_NAV_HEIGHT).max(px(60.)),
-        );
+        let most =
+            (window.viewport_size().height * 0.8).min((self.height - MIN_NAV_HEIGHT).max(px(60.)));
         let this = cx.entity();
         let divider = div()
             .id("contexts-divider")
@@ -848,9 +997,12 @@ impl Render for Sidebar {
             .on_drag(DividerDrag, |_, _, _, cx| cx.new(|_| NoPreview))
             .on_click(|event, _, cx| {
                 if event.click_count() == 2 {
-                    AppState::get(cx).settings.clone().update(cx, |settings, cx| {
-                        settings.update(cx, |settings| settings.contexts_height = None)
-                    });
+                    AppState::get(cx)
+                        .settings
+                        .clone()
+                        .update(cx, |settings, cx| {
+                            settings.update(cx, |settings| settings.contexts_height = None)
+                        });
                 }
             });
         div()
@@ -893,7 +1045,11 @@ impl Render for Sidebar {
                             .py_1p5()
                             .children(contexts),
                     )
-                    .child(scrollbar(&self.contexts_scroll, &self.contexts_bar, Axis::Vertical)),
+                    .child(scrollbar(
+                        &self.contexts_scroll,
+                        &self.contexts_bar,
+                        Axis::Vertical,
+                    )),
             )
             .child(
                 div()

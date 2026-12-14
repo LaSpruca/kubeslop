@@ -102,7 +102,10 @@ pub(crate) fn load_fonts(cx: &App) {
         include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
         include_bytes!("../assets/fonts/Lilex-Regular.ttf"),
     ];
-    if let Err(error) = cx.text_system().add_fonts(fonts.map(Cow::Borrowed).to_vec()) {
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(fonts.map(Cow::Borrowed).to_vec())
+    {
         log::error!("could not load fonts: {error:#}");
     }
 }

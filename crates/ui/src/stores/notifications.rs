@@ -77,7 +77,12 @@ impl NotificationStore {
                 self.push(Tone::Error, title, message.clone(), cx);
             }
             (Connection::Error(_), Connection::Connected { version, .. }) => {
-                self.push(Tone::Good, format!("Connected to {label}"), version.clone(), cx);
+                self.push(
+                    Tone::Good,
+                    format!("Connected to {label}"),
+                    version.clone(),
+                    cx,
+                );
             }
             _ => {}
         }

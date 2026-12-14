@@ -1,0 +1,152 @@
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+use anyhow::{Context as _, ensure};
+use axum::http::HeaderName;
+use clap::{Parser, ValueEnum};
+use services::KubeServices;
+use services_api::Capabilities;
+use services_server::{Options, SignIn, router};
+use tokio::{net::TcpListener, runtime::Handle, signal};
+
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum SignInMode {
+    /// Everybody who can reach the server gets the server's own permissions.
+    None,
+    /// A proxy on the same host signs people in, and the server acts as each of them.
+    Proxy,
+}
+
+/// Serves kubeslop to browsers.
+#[derive(Parser)]
+#[command(version)]
+struct Arguments {
+    #[arg(long, env = "KUBESLOP_LISTEN", default_value = "127.0.0.1:8080")]
+    listen: SocketAddr,
+
+    /// The directory made by script/build-web.
+    #[arg(long, env = "KUBESLOP_WEB", default_value = "dist")]
+    web: PathBuf,
+
+    /// A host name the page is opened under, besides localhost. May be repeated.
+    #[arg(long = "host", env = "KUBESLOP_HOSTS", value_delimiter = ',')]
+    hosts: Vec<String>,
+
+    /// Use the contexts of this file instead of the cluster the server runs in.
+    #[arg(long)]
+    kubeconfig: Vec<PathBuf>,
+
+    /// What to call the cluster the server runs in.
+    #[arg(long, env = "KUBESLOP_CLUSTER_NAME", default_value = "in-cluster")]
+    cluster_name: String,
+
+    #[arg(long, env = "KUBESLOP_SIGN_IN", value_enum, default_value = "none")]
+    sign_in: SignInMode,
+
+    #[arg(
+        long,
+        env = "KUBESLOP_USER_HEADER",
+        default_value = "x-forwarded-email"
+    )]
+    user_header: HeaderName,
+
+    #[arg(
+        long,
+        env = "KUBESLOP_GROUPS_HEADER",
+        default_value = "x-forwarded-groups"
+    )]
+    groups_header: HeaderName,
+
+    /// Put before user and group names, where the cluster's own sign-in does the same.
+    #[arg(long, env = "KUBESLOP_IDENTITY_PREFIX", default_value = "")]
+    identity_prefix: String,
+
+    /// Offer changes such as editing and scaling. The cluster still has to permit them.
+    #[arg(long, env = "KUBESLOP_ALLOW_EDIT")]
+    allow_edit: bool,
+
+    /// Offer shells in containers. The cluster still has to permit them.
+    #[arg(long, env = "KUBESLOP_ALLOW_SHELL")]
+    allow_shell: bool,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let arguments = Arguments::parse();
+    ensure!(
+        arguments.web.join("index.html").is_file(),
+        "{} holds no web page; run script/build-web",
+        arguments.web.display()
+    );
+    let capabilities = Capabilities {
+        edit: arguments.allow_edit,
+        shell: arguments.allow_shell,
+    };
+    let sign_in = match arguments.sign_in {
+        SignInMode::None => SignIn::None,
+        SignInMode::Proxy => {
+            // Anyone else who could reach the port could claim to be anybody.
+            ensure!(
+                arguments.listen.ip().is_loopback(),
+                "signing in through a proxy needs a loopback address to listen on"
+            );
+            ensure!(
+                arguments.kubeconfig.is_empty(),
+                "signing in works only for the cluster the server runs in"
+            );
+            SignIn::Proxy {
+                user: arguments.user_header,
+                groups: arguments.groups_header,
+                prefix: arguments.identity_prefix,
+            }
+        }
+    };
+    let mut hosts = arguments.hosts;
+    hosts.extend(["localhost", "127.0.0.1", "::1"].map(String::from));
+
+    let runtime = Handle::current();
+    let (kubeconfig, cluster_name) = (arguments.kubeconfig, arguments.cluster_name);
+    let options = Options {
+        web: arguments.web,
+        hosts,
+        sign_in,
+        connect: Box::new(move |identity| {
+            Arc::new(if kubeconfig.is_empty() {
+                KubeServices::in_cluster(&cluster_name, identity, capabilities, runtime.clone())
+            } else {
+                KubeServices::from_kubeconfig(kubeconfig.clone(), runtime.clone())
+                    .with_capabilities(capabilities)
+            })
+        }),
+    };
+    let listener = TcpListener::bind(arguments.listen)
+        .await
+        .with_context(|| format!("listening on {}", arguments.listen))?;
+    log::info!("listening on http://{}", listener.local_addr()?);
+    tokio::select! {
+        served = axum::serve(listener, router(options)).into_future() => served.context("serving"),
+        // Browsers reconnect by themselves, so there is nothing to wait for.
+        () = stopped() => Ok(()),
+    }
+}
+
+async fn stopped() {
+    #[cfg(unix)]
+    let terminated = async {
+        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                terminate.recv().await;
+            }
+            Err(error) => {
+                log::error!("can't listen for the signal to stop: {error}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminated = std::future::pending::<()>();
+    tokio::select! {
+        _ = signal::ctrl_c() => {}
+        () = terminated => {}
+    }
+}

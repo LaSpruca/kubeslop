@@ -65,14 +65,25 @@ pub struct ObjectView {
 }
 
 pub fn key(object: &ObjectRef) -> String {
-    let ObjectRef { context, kind, namespace, name, .. } = object;
-    format!("object:{context}/{}/{}/{namespace}/{name}", kind.group, kind.plural)
+    let ObjectRef {
+        context,
+        kind,
+        namespace,
+        name,
+        ..
+    } = object;
+    format!(
+        "object:{context}/{}/{}/{namespace}/{name}",
+        kind.group, kind.plural
+    )
 }
 
 impl ObjectView {
     pub fn new(object: ObjectRef, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = AppState::get(cx).clone();
-        let mut events = state.services.subscribe(Topic::Object { object: object.clone() });
+        let mut events = state.services.subscribe(Topic::Object {
+            object: object.clone(),
+        });
         let updates = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 if this.update(cx, |this, cx| this.receive(event, cx)).is_err() {
@@ -80,11 +91,14 @@ impl ObjectView {
                 }
             }
         });
-        let charts =
-            object.kind.runs_pods().then(|| cx.new(|cx| UsageCharts::new(object.clone(), cx)));
+        let charts = object
+            .kind
+            .runs_pods()
+            .then(|| cx.new(|cx| UsageCharts::new(object.clone(), cx)));
         // For the cluster's display name, and for what the backend allows.
         cx.observe(&state.contexts, |_, _, cx| cx.notify()).detach();
-        cx.observe(&state.capabilities, |_, _, cx| cx.notify()).detach();
+        cx.observe(&state.capabilities, |_, _, cx| cx.notify())
+            .detach();
         Self {
             object,
             detail: None,
@@ -141,24 +155,39 @@ impl ObjectView {
         let resources = AppState::get(cx).resources.clone();
         let query = |group: &str, plural: &str| ResourceQuery {
             namespace: Some(self.object.namespace.to_string()).filter(|name| !name.is_empty()),
-            ..ResourceQuery::all(self.object.context.clone(), KindId::new(group, "v1", plural))
+            ..ResourceQuery::all(
+                self.object.context.clone(),
+                KindId::new(group, "v1", plural),
+            )
         };
         let pods = if kind.is("", "nodes") {
             let fields = Some(format!("spec.nodeName={}", self.object.name));
-            Some(ResourceQuery { fields, ..query("", "pods") })
+            Some(ResourceQuery {
+                fields,
+                ..query("", "pods")
+            })
         } else {
             let labels = detail.pod_selector.clone();
-            labels.map(|labels| ResourceQuery { labels: Some(labels), ..query("", "pods") })
+            labels.map(|labels| ResourceQuery {
+                labels: Some(labels),
+                ..query("", "pods")
+            })
         };
         if let Some(pods) = pods
-            && self.pods.as_ref().is_none_or(|(current, _)| *current != pods)
+            && self
+                .pods
+                .as_ref()
+                .is_none_or(|(current, _)| *current != pods)
         {
             let list = resources.update(cx, |resources, cx| resources.query(pods.clone(), cx));
             cx.observe(&list, |_, _, cx| cx.notify()).detach();
             self.pods = Some((pods, list));
             if kind.is("apps", "deployments") {
                 let labels = detail.pod_selector.clone();
-                let sets = ResourceQuery { labels, ..query("apps", "replicasets") };
+                let sets = ResourceQuery {
+                    labels,
+                    ..query("apps", "replicasets")
+                };
                 let list = resources.update(cx, |resources, cx| resources.query(sets, cx));
                 cx.observe(&list, |_, _, cx| cx.notify()).detach();
                 self.revisions = Some(list);
@@ -184,10 +213,16 @@ impl ObjectView {
             return;
         };
         let containers = |init: bool| -> Vec<String> {
-            let mut containers: Vec<_> =
-                detail.containers.iter().filter(|container| init || !container.init).collect();
+            let mut containers: Vec<_> = detail
+                .containers
+                .iter()
+                .filter(|container| init || !container.init)
+                .collect();
             containers.sort_by_key(|container| container.init);
-            containers.into_iter().map(|container| container.name.clone()).collect()
+            containers
+                .into_iter()
+                .map(|container| container.name.clone())
+                .collect()
         };
         match self.tab {
             Tab::Overview => {}
@@ -198,7 +233,13 @@ impl ObjectView {
                 self.yaml = Some(yaml);
             }
             Tab::Events if self.events.is_none() => {
-                let ObjectRef { context, namespace, name, kind_name, .. } = &self.object;
+                let ObjectRef {
+                    context,
+                    namespace,
+                    name,
+                    kind_name,
+                    ..
+                } = &self.object;
                 let query = ResourceQuery {
                     namespace: Some(namespace.to_string()).filter(|name| !name.is_empty()),
                     fields: Some(format!(
@@ -253,14 +294,20 @@ impl ObjectView {
 
     fn render_actions(&self, detail: &ObjectDetail, cx: &mut Context<Self>) -> Vec<Button> {
         let kind = &self.object.kind;
-        let label = AppState::get(cx).contexts.read(cx).label(&self.object.context, cx);
+        let label = AppState::get(cx)
+            .contexts
+            .read(cx)
+            .label(&self.object.context, cx);
         let place = match &*self.object.namespace {
             "" => label,
             namespace => format!("{namespace} on {label}"),
         };
         let busy = self.action.as_ref().map(|(name, _)| *name);
         let button = |name: &'static str, icon: IconName| {
-            Button::new(name, name).icon(icon).busy(busy == Some(name)).disabled(busy.is_some())
+            Button::new(name, name)
+                .icon(icon)
+                .busy(busy == Some(name))
+                .disabled(busy.is_some())
         };
         let mut buttons = Vec::new();
         let name = self.object.name.clone();
@@ -319,40 +366,60 @@ impl ObjectView {
                 true => ("Resume", IconName::Power),
                 false => ("Suspend", IconName::Pause),
             };
-            buttons.push(button(name, icon).on_click(cx.listener(move |this, _, _, cx| {
-                let object = this.object.clone();
-                this.perform(name, Request::SetSuspended { object, suspended: !suspended }, cx)
-            })));
+            buttons.push(
+                button(name, icon).on_click(cx.listener(move |this, _, _, cx| {
+                    let object = this.object.clone();
+                    this.perform(
+                        name,
+                        Request::SetSuspended {
+                            object,
+                            suspended: !suspended,
+                        },
+                        cx,
+                    )
+                })),
+            );
         }
         if let Some(cordoned) = detail.unschedulable {
             let (name, icon) = match cordoned {
                 true => ("Uncordon", IconName::Power),
                 false => ("Cordon", IconName::Pause),
             };
-            buttons.push(button(name, icon).on_click(cx.listener(move |this, _, _, cx| {
-                let object = this.object.clone();
-                this.perform(name, Request::SetCordoned { object, cordoned: !cordoned }, cx)
-            })));
+            buttons.push(
+                button(name, icon).on_click(cx.listener(move |this, _, _, cx| {
+                    let object = this.object.clone();
+                    this.perform(
+                        name,
+                        Request::SetCordoned {
+                            object,
+                            cordoned: !cordoned,
+                        },
+                        cx,
+                    )
+                })),
+            );
         }
         let kind_name = self.object.kind_name.clone();
-        buttons.push(button("Delete", IconName::Trash).danger().on_click(cx.listener(
-            move |_, _, window, cx| {
-                let this = cx.entity();
-                overlays::confirm(
-                    format!("Delete {name}?"),
-                    format!("This removes the {kind_name} from {place}. It can't be undone."),
-                    "Delete",
-                    window,
-                    cx,
-                    move |_, cx| {
-                        this.update(cx, |this, cx| {
-                            let object = this.object.clone();
-                            this.perform("Delete", Request::Delete { object }, cx)
-                        })
-                    },
-                );
-            },
-        )));
+        buttons.push(
+            button("Delete", IconName::Trash)
+                .danger()
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    let this = cx.entity();
+                    overlays::confirm(
+                        format!("Delete {name}?"),
+                        format!("This removes the {kind_name} from {place}. It can't be undone."),
+                        "Delete",
+                        window,
+                        cx,
+                        move |_, cx| {
+                            this.update(cx, |this, cx| {
+                                let object = this.object.clone();
+                                this.perform("Delete", Request::Delete { object }, cx)
+                            })
+                        },
+                    );
+                })),
+        );
         buttons
     }
 
@@ -363,20 +430,36 @@ impl ObjectView {
                 .flex()
                 .gap_3()
                 .py_0p5()
-                .child(div().flex_none().w(px(130.)).text_color(theme::muted()).child(label.to_string()))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(130.))
+                        .text_color(theme::muted())
+                        .child(label.to_string()),
+                )
                 .child(div().flex_1().min_w_0().child(value))
         };
         let text = |value: String| div().child(value).into_any_element();
-        let label = AppState::get(cx).contexts.read(cx).label(&self.object.context, cx);
+        let label = AppState::get(cx)
+            .contexts
+            .read(cx)
+            .label(&self.object.context, cx);
 
         let mut facts = vec![fact("Cluster", text(label))];
         if !self.object.namespace.is_empty() {
             facts.push(fact("Namespace", text(self.object.namespace.to_string())));
         }
-        let created = format!("{} ({} ago)", format(row.created, "%e %b %Y, %H:%M"), age(row.created));
+        let created = format!(
+            "{} ({} ago)",
+            format(row.created, "%e %b %Y, %H:%M"),
+            age(row.created)
+        );
         facts.push(fact("Created", text(created.trim_start().to_string())));
         if let Some((ready, wanted)) = row.pods {
-            facts.push(fact("Pods ready", pods_bar(ready, wanted).into_any_element()));
+            facts.push(fact(
+                "Pods ready",
+                pods_bar(ready, wanted).into_any_element(),
+            ));
         }
         for (column, cell) in detail.columns.iter().zip(&row.cells) {
             if !cell.is_empty() {
@@ -388,35 +471,62 @@ impl ObjectView {
         }
         if !detail.owners.is_empty() {
             let owners = detail.owners.iter().enumerate().map(|(index, owner)| {
-                object_link(index, owner.clone(), format!("{} {}", owner.kind_name, owner.name))
+                object_link(
+                    index,
+                    owner.clone(),
+                    format!("{} {}", owner.kind_name, owner.name),
+                )
             });
-            facts.push(fact("Owned by", div().flex().flex_wrap().gap_2().children(owners).into_any_element()));
+            facts.push(fact(
+                "Owned by",
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(owners)
+                    .into_any_element(),
+            ));
         }
         let tags = |values: Vec<String>| {
-            div().flex().flex_wrap().gap_1().children(values.into_iter().map(|value| {
-                tag(value).max_w_full().truncate()
-            }))
+            div().flex().flex_wrap().gap_1().children(
+                values
+                    .into_iter()
+                    .map(|value| tag(value).max_w_full().truncate()),
+            )
         };
         if !detail.labels.is_empty() {
-            let labels = detail.labels.iter().map(|(key, value)| format!("{key}={value}"));
+            let labels = detail
+                .labels
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"));
             facts.push(fact("Labels", tags(labels.collect()).into_any_element()));
         }
         if !detail.annotations.is_empty() {
-            let annotations = detail.annotations.iter().enumerate().map(|(index, (key, value))| {
-                let line = format!("{key}={value}");
-                div()
-                    .id(index)
-                    .truncate()
-                    .font_family(theme::MONO)
-                    .text_size(px(11.))
-                    .text_color(theme::muted())
-                    .child(line.replace('\n', " "))
-                    .tooltip(tooltip(line.chars().take(1500).collect::<String>()))
-            });
-            facts.push(fact("Annotations", div().children(annotations).into_any_element()));
+            let annotations = detail
+                .annotations
+                .iter()
+                .enumerate()
+                .map(|(index, (key, value))| {
+                    let line = format!("{key}={value}");
+                    div()
+                        .id(index)
+                        .truncate()
+                        .font_family(theme::MONO)
+                        .text_size(px(11.))
+                        .text_color(theme::muted())
+                        .child(line.replace('\n', " "))
+                        .tooltip(tooltip(line.chars().take(1500).collect::<String>()))
+                });
+            facts.push(fact(
+                "Annotations",
+                div().children(annotations).into_any_element(),
+            ));
         }
         if !detail.data_keys.is_empty() {
-            facts.push(fact("Keys", tags(detail.data_keys.clone()).into_any_element()));
+            facts.push(fact(
+                "Keys",
+                tags(detail.data_keys.clone()).into_any_element(),
+            ));
         }
 
         let mut sections = vec![div().children(facts)];
@@ -428,7 +538,8 @@ impl ObjectView {
             let mut entries = pods.entries();
             // Trouble first.
             entries.sort_by(|a, b| {
-                (a.row.status.tone, &a.row.object.name).cmp(&(b.row.status.tone, &b.row.object.name))
+                (a.row.status.tone, &a.row.object.name)
+                    .cmp(&(b.row.status.tone, &b.row.object.name))
             });
             let title = format!("Pods ({})", entries.len());
             sections.push(section(title).child(if pods.is_loading() {
@@ -450,10 +561,12 @@ impl ObjectView {
                 .collect();
             entries.sort_by_key(|entry| std::cmp::Reverse(number(entry)));
             if !entries.is_empty() {
-                sections.push(
-                    section("Active revisions")
-                        .child(rows_table("revisions", &entries, &revisions.columns(), true)),
-                );
+                sections.push(section("Active revisions").child(rows_table(
+                    "revisions",
+                    &entries,
+                    &revisions.columns(),
+                    true,
+                )));
             }
         }
         if !detail.containers.is_empty() {
@@ -473,10 +586,18 @@ impl ObjectView {
                 table_row()
                     .child(cell(1.2).child(name))
                     .child(cell(1.).children(container.status.as_ref().map(status_label)))
-                    .child(cell(3.).font_family(theme::MONO).child(container.image.clone()))
+                    .child(
+                        cell(3.)
+                            .font_family(theme::MONO)
+                            .child(container.image.clone()),
+                    )
                     .child(cell(1.).child(container.ports.join(", ")))
                     .child(cell(1.).child(pair(container.cpu_request, container.cpu_limit, false)))
-                    .child(cell(1.2).child(pair(container.memory_request, container.memory_limit, true)))
+                    .child(cell(1.2).child(pair(
+                        container.memory_request,
+                        container.memory_limit,
+                        true,
+                    )))
                     .child(cell(0.6).when(self.object.kind.is("", "pods"), |this| {
                         this.child(container.restarts.to_string())
                     }))
@@ -540,7 +661,11 @@ impl ObjectView {
                     .gap_6()
                     .children(sections.into_iter().map(|section| section.flex_none())),
             )
-            .child(scrollbar(&self.scroll, &self.scrollbar, gpui::Axis::Vertical))
+            .child(scrollbar(
+                &self.scroll,
+                &self.scrollbar,
+                gpui::Axis::Vertical,
+            ))
             .into_any_element()
     }
 
@@ -569,23 +694,45 @@ impl ObjectView {
                 .py_2()
                 .border_b_1()
                 .border_color(theme::row_border())
-                .child(div().flex_none().w(px(50.)).text_color(theme::muted()).child(age(entry.row.created)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(50.))
+                        .text_color(theme::muted())
+                        .child(age(entry.row.created)),
+                )
                 .child(
                     div()
                         .flex_none()
                         .w(px(160.))
-                        .text_color(if tone == Tone::Warning { theme::warning() } else { theme::text() })
+                        .text_color(if tone == Tone::Warning {
+                            theme::warning()
+                        } else {
+                            theme::text()
+                        })
                         .child(entry.cell("Reason").to_string()),
                 )
-                .child(div().flex_1().min_w_0().child(entry.cell("Message").to_string()))
                 .child(
                     div()
-                        .flex_none()
-                        .text_color(theme::faint())
-                        .children(Some(entry.cell("Count")).filter(|count| !matches!(*count, "" | "0" | "1")).map(|count| format!("×{count}"))),
+                        .flex_1()
+                        .min_w_0()
+                        .child(entry.cell("Message").to_string()),
+                )
+                .child(
+                    div().flex_none().text_color(theme::faint()).children(
+                        Some(entry.cell("Count"))
+                            .filter(|count| !matches!(*count, "" | "0" | "1"))
+                            .map(|count| format!("×{count}")),
+                    ),
                 )
         });
-        div().id("events").flex_1().min_h_0().overflow_y_scroll().children(rows).into_any_element()
+        div()
+            .id("events")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .children(rows)
+            .into_any_element()
     }
 }
 
@@ -604,7 +751,12 @@ fn loading() -> Div {
 }
 
 fn table() -> Div {
-    div().border_1().border_color(theme::border()).rounded_lg().overflow_hidden().text_size(px(12.))
+    div()
+        .border_1()
+        .border_color(theme::border())
+        .rounded_lg()
+        .overflow_hidden()
+        .text_size(px(12.))
 }
 
 fn table_row() -> Div {
@@ -623,11 +775,19 @@ fn table_header(columns: &[(&'static str, f32)]) -> Div {
         .border_t_0()
         .bg(theme::panel())
         .text_color(theme::muted())
-        .children(columns.iter().map(|(name, width)| cell(*width).child(*name)))
+        .children(
+            columns
+                .iter()
+                .map(|(name, width)| cell(*width).child(*name)),
+        )
 }
 
 fn cell(width: f32) -> Div {
-    div().flex_basis(relative(0.)).flex_grow(width).min_w_0().truncate()
+    div()
+        .flex_basis(relative(0.))
+        .flex_grow(width)
+        .min_w_0()
+        .truncate()
 }
 
 fn object_link(
@@ -655,24 +815,40 @@ fn rows_table(id: &'static str, entries: &[Entry], columns: &[Column], show_stat
         .text_color(theme::muted())
         .child(cell(2.2).child("Name"))
         .when(show_status, |this| this.child(cell(1.).child("Status")))
-        .children(columns.iter().map(|column| cell(width(column)).child(column.name.clone())))
+        .children(
+            columns
+                .iter()
+                .map(|column| cell(width(column)).child(column.name.clone())),
+        )
         .child(cell(0.5).child("Age"));
     let hidden = entries.len().saturating_sub(ROWS_SHOWN);
     table()
         .child(header)
-        .children(entries.iter().take(ROWS_SHOWN).enumerate().map(|(index, entry)| {
-            let object = entry.row.object.clone();
-            let name = object.name.to_string();
-            table_row()
-                .child(cell(2.2).child(object_link((id, index), object, name)))
-                .when(show_status, |this| this.child(cell(1.).child(status_label(&entry.row.status))))
-                .children(
-                    columns.iter().map(|column| cell(width(column)).child(entry.cell(&column.name).to_string())),
-                )
-                .child(cell(0.5).child(age(entry.row.created)))
-        }))
+        .children(
+            entries
+                .iter()
+                .take(ROWS_SHOWN)
+                .enumerate()
+                .map(|(index, entry)| {
+                    let object = entry.row.object.clone();
+                    let name = object.name.to_string();
+                    table_row()
+                        .child(cell(2.2).child(object_link((id, index), object, name)))
+                        .when(show_status, |this| {
+                            this.child(cell(1.).child(status_label(&entry.row.status)))
+                        })
+                        .children(columns.iter().map(|column| {
+                            cell(width(column)).child(entry.cell(&column.name).to_string())
+                        }))
+                        .child(cell(0.5).child(age(entry.row.created)))
+                }),
+        )
         .when(hidden > 0, |this| {
-            this.child(table_row().text_color(theme::muted()).child(format!("and {hidden} more")))
+            this.child(
+                table_row()
+                    .text_color(theme::muted())
+                    .child(format!("and {hidden} more")),
+            )
         })
 }
 
@@ -692,7 +868,13 @@ impl Item for ObjectView {
     }
 
     fn tooltip(&self, cx: &App) -> SharedString {
-        let ObjectRef { context, kind_name, namespace, name, .. } = &self.object;
+        let ObjectRef {
+            context,
+            kind_name,
+            namespace,
+            name,
+            ..
+        } = &self.object;
         let label = AppState::get(cx).contexts.read(cx).label(context, cx);
         match &**namespace {
             "" => format!("{kind_name} {name}\n{label}"),
@@ -706,14 +888,20 @@ impl Item for ObjectView {
     }
 
     fn has_unsaved_changes(&self, cx: &App) -> bool {
-        self.yaml.as_ref().is_some_and(|yaml| yaml.read(cx).has_unsaved_changes(cx))
+        self.yaml
+            .as_ref()
+            .is_some_and(|yaml| yaml.read(cx).has_unsaved_changes(cx))
     }
 }
 
 impl Render for ObjectView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.create_tab(window, cx);
-        let page = div().size_full().flex().flex_col().track_focus(&self.focus_handle);
+        let page = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus_handle);
         let Some(detail) = self.detail.clone() else {
             return page.child(match (&self.error, self.deleted) {
                 (Some(error), _) => empty(error.message.clone()),
@@ -723,7 +911,11 @@ impl Render for ObjectView {
         };
         let capabilities = *AppState::get(cx).capabilities.read(cx);
         let kind = &self.object.kind;
-        let mut tabs = vec![(Tab::Overview, "Overview"), (Tab::Yaml, "YAML"), (Tab::Events, "Events")];
+        let mut tabs = vec![
+            (Tab::Overview, "Overview"),
+            (Tab::Yaml, "YAML"),
+            (Tab::Events, "Events"),
+        ];
         if kind.runs_pods() {
             tabs.push((Tab::Logs, "Logs"));
         }
@@ -771,7 +963,11 @@ impl Render for ObjectView {
                     .gap_1p5()
                     .py_1p5()
                     .border_b_2()
-                    .border_color(if on { theme::accent() } else { gpui::transparent_black() })
+                    .border_color(if on {
+                        theme::accent()
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .text_color(if on { theme::text() } else { theme::muted() })
                     .cursor_pointer()
                     .hover(|this| this.text_color(theme::text()))
@@ -784,17 +980,40 @@ impl Render for ObjectView {
         let body = match self.tab {
             Tab::Overview => self.render_overview(&detail, cx),
             Tab::Events => self.render_events(cx),
-            Tab::Yaml => div().flex_1().min_h_0().children(self.yaml.clone()).into_any_element(),
-            Tab::Logs => div().flex_1().min_h_0().children(self.logs.clone()).into_any_element(),
-            Tab::Shell => div().flex_1().min_h_0().children(self.terminal.clone()).into_any_element(),
+            Tab::Yaml => div()
+                .flex_1()
+                .min_h_0()
+                .children(self.yaml.clone())
+                .into_any_element(),
+            Tab::Logs => div()
+                .flex_1()
+                .min_h_0()
+                .children(self.logs.clone())
+                .into_any_element(),
+            Tab::Shell => div()
+                .flex_1()
+                .min_h_0()
+                .children(self.terminal.clone())
+                .into_any_element(),
         };
         page.child(header)
             .child(bar)
             .when(self.deleted, |this| {
-                this.child(banner(Tone::Warning, "This object was deleted. This is its last known state."))
+                this.child(banner(
+                    Tone::Warning,
+                    "This object was deleted. This is its last known state.",
+                ))
             })
-            .children(self.error.as_ref().map(|error| banner(Tone::Error, error.message.clone())))
-            .children(self.action_error.clone().map(|error| banner(Tone::Error, error)))
+            .children(
+                self.error
+                    .as_ref()
+                    .map(|error| banner(Tone::Error, error.message.clone())),
+            )
+            .children(
+                self.action_error
+                    .clone()
+                    .map(|error| banner(Tone::Error, error)),
+            )
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
     }
 }

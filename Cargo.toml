@@ -14,7 +14,6 @@ editor = { path = "crates/editor" }
 ui = { path = "crates/ui" }
 
 anyhow = "1"
-async-trait = "0.1"
 futures = "0.3"
 gpui = "=0.3.0"
 # Single-threaded in the browser: the threaded build needs a nightly toolchain and
@@ -39,6 +38,8 @@ unused_must_use = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unwrap_used = "deny"
+# Handlers are closures everywhere in GPUI; naming each shape hides more than it tells.
+type_complexity = "allow"
 
 # Dependencies dominate both build time and disk use, so they carry no debug info.
 [profile.dev]

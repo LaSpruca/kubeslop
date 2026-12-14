@@ -8,7 +8,11 @@ use services_api::{ContextId, KindId, ObjectRef};
 use ui::{
     demo::DemoServices,
     shell::{self, Shell},
-    stores::{AppState, resources::{ListKey, ResourceList}, settings::Host},
+    stores::{
+        AppState,
+        resources::{ListKey, ResourceList},
+        settings::Host,
+    },
 };
 
 struct DemoHost;
@@ -32,7 +36,8 @@ struct Screens {
 
 impl Screens {
     fn act(&mut self, action: impl FnOnce(&mut Window, &mut App)) -> anyhow::Result<()> {
-        self.cx.update_window(self.window, |_, window, cx| action(window, cx))?;
+        self.cx
+            .update_window(self.window, |_, window, cx| action(window, cx))?;
         self.settle(5);
         Ok(())
     }
@@ -46,13 +51,15 @@ impl Screens {
     }
 
     fn first_pod(&mut self, app: &str) -> anyhow::Result<ObjectRef> {
-        self.cx
-            .update(|cx| {
-                let list = AppState::get(cx).resources.clone().update(cx, |resources, cx| {
+        self.cx.update(|cx| {
+            let list = AppState::get(cx)
+                .resources
+                .clone()
+                .update(cx, |resources, cx| {
                     resources.list(&ListKey::kind("", "pods"), cx)
                 });
-                self.pods = Some(list);
-            });
+            self.pods = Some(list);
+        });
         self.settle(3);
         let pods = self.pods.clone();
         self.cx
@@ -75,7 +82,8 @@ impl Screens {
     }
 
     fn save(&mut self, name: &str) -> anyhow::Result<()> {
-        self.cx.update_window(self.window, |_, window, _| window.refresh())?;
+        self.cx
+            .update_window(self.window, |_, window, _| window.refresh())?;
         self.cx.run_until_parked();
         let image = self.cx.capture_screenshot(self.window)?;
         image.save(self.directory.join(format!("{name}.png")))?;
@@ -108,7 +116,12 @@ fn main() -> anyhow::Result<()> {
     let window = cx.open_window(size(px(1360.), px(860.)), |window, cx| {
         cx.new(|cx| Shell::new(window, cx))
     })?;
-    let mut screens = Screens { cx, window: window.into(), directory, pods: None };
+    let mut screens = Screens {
+        cx,
+        window: window.into(),
+        directory,
+        pods: None,
+    };
     screens.settle(5);
     screens.save("workloads")?;
 
@@ -118,7 +131,11 @@ fn main() -> anyhow::Result<()> {
     screens.save("clusters")?;
 
     screens.act(|window, cx| {
-        shell::open_object(object("deployments", "apps", "Deployment", "checkout"), window, cx);
+        shell::open_object(
+            object("deployments", "apps", "Deployment", "checkout"),
+            window,
+            cx,
+        );
     })?;
     screens.save("object")?;
     for tab in ["YAML", "Events", "Logs"] {

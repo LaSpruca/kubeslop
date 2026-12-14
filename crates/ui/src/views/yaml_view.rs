@@ -41,7 +41,10 @@ pub struct YamlView {
 
 enum Step {
     Editing,
-    Reviewing { manifest: String, diff: Rc<Vec<DiffLine>> },
+    Reviewing {
+        manifest: String,
+        diff: Rc<Vec<DiffLine>>,
+    },
 }
 
 struct DiffLine {
@@ -52,7 +55,11 @@ struct DiffLine {
 }
 
 pub fn bind_keys(cx: &mut App) {
-    editor::bind(cx, Some("YamlView"), vec![("secondary-s", Box::new(Review))]);
+    editor::bind(
+        cx,
+        Some("YamlView"),
+        vec![("secondary-s", Box::new(Review))],
+    );
 }
 
 impl YamlView {
@@ -82,7 +89,9 @@ impl YamlView {
             };
             this.update(cx, |this, cx| {
                 this.schema = Some(schema.clone());
-                this.editor.update(cx, |editor, _| editor.set_assist(Rc::new(SchemaAssist(schema))));
+                this.editor.update(cx, |editor, _| {
+                    editor.set_assist(Rc::new(SchemaAssist(schema)))
+                });
                 this.check_soon(cx);
             })
             .ok();
@@ -134,7 +143,8 @@ impl YamlView {
             self.latest = Some(detail);
         } else {
             self.rebase(&detail);
-            self.editor.update(cx, |editor, cx| editor.set_text(&detail.manifest, cx));
+            self.editor
+                .update(cx, |editor, cx| editor.set_text(&detail.manifest, cx));
         }
         cx.notify();
     }
@@ -147,14 +157,17 @@ impl YamlView {
 
     fn check_soon(&mut self, cx: &mut Context<Self>) {
         self.check = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(200)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
             this.update(cx, |this, cx| {
                 let text = this.editor.read(cx).text();
                 let problems = match &this.schema {
                     Some(schema) => schema.diagnostics(&text),
                     None => structural_problems(&text),
                 };
-                this.editor.update(cx, |editor, cx| editor.set_diagnostics(problems, cx));
+                this.editor
+                    .update(cx, |editor, cx| editor.set_diagnostics(problems, cx));
                 cx.notify();
             })
             .ok();
@@ -168,7 +181,8 @@ impl YamlView {
         self.error = None;
         self.step = Step::Editing;
         let base = self.base.clone();
-        self.editor.update(cx, |editor, cx| editor.set_text(&base, cx));
+        self.editor
+            .update(cx, |editor, cx| editor.set_text(&base, cx));
         cx.notify();
     }
 
@@ -201,23 +215,39 @@ impl YamlView {
     fn send(&mut self, manifest: String, dry_run: bool, cx: &mut Context<Self>) {
         self.error = None;
         let services = AppState::get(cx).services.clone();
-        let request = services.request(Request::Apply {
-            object: self.object.clone(),
-            manifest: manifest.clone(),
-            resource_version: self.base_version.clone(),
-            dry_run,
-        });
         let object = self.object.clone();
+        let base = self.base.clone();
+        let mut resource_version = self.base_version.clone();
         self.working = Some(cx.spawn(async move |this, cx| {
-            let mut result = request.await;
-            let mut latest = None;
-            if matches!(&result, Err(error) if error.kind == ErrorKind::Conflict) {
-                match services.request(Request::GetObject { object }).await {
-                    Ok(Response::Object(detail)) => latest = Some(Arc::from(detail)),
-                    Ok(_) => {}
-                    Err(error) => result = Err(error),
+            let mut retries = 3;
+            let (result, latest) = loop {
+                let result = services
+                    .request(Request::Apply {
+                        object: object.clone(),
+                        manifest: manifest.clone(),
+                        resource_version: resource_version.clone(),
+                        dry_run,
+                    })
+                    .await;
+                if !matches!(&result, Err(error) if error.kind == ErrorKind::Conflict) {
+                    break (result, None);
                 }
-            }
+                match services
+                    .request(Request::GetObject {
+                        object: object.clone(),
+                    })
+                    .await
+                {
+                    // Only its status moved on, which happens all the time on a busy object.
+                    Ok(Response::Object(detail)) if detail.manifest == base && retries > 0 => {
+                        retries -= 1;
+                        resource_version = detail.resource_version;
+                    }
+                    Ok(Response::Object(detail)) => break (result, Some(Arc::from(detail))),
+                    Ok(_) => break (result, None),
+                    Err(error) => break (Err(error), None),
+                }
+            };
             this.update(cx, |this, cx| {
                 this.working = None;
                 this.finish(result, latest, manifest, dry_run, cx);
@@ -250,13 +280,17 @@ impl YamlView {
                 let untouched = self.editor.read(cx).text() == manifest;
                 self.rebase(&detail);
                 if untouched {
-                    self.editor.update(cx, |editor, cx| editor.set_text(&detail.manifest, cx));
+                    self.editor
+                        .update(cx, |editor, cx| editor.set_text(&detail.manifest, cx));
                 }
                 let title = format!("Saved {}", self.object.name);
                 let body = self.object.kind_name.to_string();
-                AppState::get(cx).notifications.clone().update(cx, |notifications, cx| {
-                    notifications.push(Tone::Good, title, body, cx)
-                });
+                AppState::get(cx)
+                    .notifications
+                    .clone()
+                    .update(cx, |notifications, cx| {
+                        notifications.push(Tone::Good, title, body, cx)
+                    });
             }
             Ok(_) => {
                 let message = "The backend gave an unexpected answer";
@@ -341,9 +375,17 @@ fn diff(old: &str, new: &str) -> Vec<DiffLine> {
     let mut lines = Vec::new();
     for (index, group) in diff.grouped_ops(3).iter().enumerate() {
         if index > 0 {
-            lines.push(DiffLine { tag: None, old: None, new: None, text: "…".into() });
+            lines.push(DiffLine {
+                tag: None,
+                old: None,
+                new: None,
+                text: "…".into(),
+            });
         }
-        for change in group.iter().flat_map(|operation| diff.iter_changes(operation)) {
+        for change in group
+            .iter()
+            .flat_map(|operation| diff.iter_changes(operation))
+        {
             lines.push(DiffLine {
                 tag: Some(change.tag()),
                 old: change.old_index().map(|index| index + 1),
@@ -367,12 +409,14 @@ impl Render for YamlView {
             return empty("The values in this Secret are hidden.")
                 .flex_col()
                 .gap_3()
-                .child(Button::new("reveal", "Reveal").icon(IconName::Eye).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.secret_hidden = false;
-                        cx.notify();
-                    }),
-                ))
+                .child(
+                    Button::new("reveal", "Reveal")
+                        .icon(IconName::Eye)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.secret_hidden = false;
+                            cx.notify();
+                        })),
+                )
                 .into_any_element();
         }
         let can_edit = AppState::get(cx).capabilities.read(cx).edit;
@@ -396,15 +440,19 @@ impl Render for YamlView {
                 let summary = match (count(ChangeTag::Insert), count(ChangeTag::Delete)) {
                     (0, 0) => "The cluster accepts this, but it changes nothing.".to_string(),
                     (added, removed) => {
-                        format!("The cluster accepts this change: {added} added, {removed} removed.")
+                        format!(
+                            "The cluster accepts this change: {added} added, {removed} removed."
+                        )
                     }
                 };
                 let bar = bar
                     .child(div().flex_1().child(summary))
-                    .child(Button::new("back", "Keep editing").on_click(cx.listener(|this, _, _, cx| {
-                        this.step = Step::Editing;
-                        cx.notify();
-                    })))
+                    .child(Button::new("back", "Keep editing").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.step = Step::Editing;
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         Button::new("apply", "Apply")
                             .primary()
@@ -423,8 +471,11 @@ impl Render for YamlView {
                     1 => Some("1 problem".to_string()),
                     count => Some(format!("{count} problems")),
                 };
-                let color =
-                    if worst == Some(Severity::Error) { theme::error() } else { theme::warning() };
+                let color = if worst == Some(Severity::Error) {
+                    theme::error()
+                } else {
+                    theme::warning()
+                };
                 let bar = bar
                     .children(note.map(|note| {
                         div()
@@ -473,18 +524,25 @@ impl Render for YamlView {
             .flex()
             .flex_col()
             .child(bar)
-            .children(self.error.as_ref().map(|error| banner(Tone::Error, error.message.clone())))
+            .children(
+                self.error
+                    .as_ref()
+                    .map(|error| banner(Tone::Error, error.message.clone())),
+            )
             .children(self.latest.as_ref().map(|_| {
-                banner(Tone::Warning, "This object changed in the cluster while you were editing.")
-                    .child(
-                        Button::new("take", "Discard mine")
-                            .on_click(cx.listener(|this, _, _, cx| this.revert(cx))),
-                    )
-                    .child(
-                        Button::new("compare", "Compare with mine")
-                            .busy(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.compare_with_latest(cx))),
-                    )
+                banner(
+                    Tone::Warning,
+                    "This object changed in the cluster while you were editing.",
+                )
+                .child(
+                    Button::new("take", "Discard mine")
+                        .on_click(cx.listener(|this, _, _, cx| this.revert(cx))),
+                )
+                .child(
+                    Button::new("compare", "Compare with mine")
+                        .busy(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.compare_with_latest(cx))),
+                )
             }))
             .child(body)
             .into_any_element()

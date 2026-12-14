@@ -97,8 +97,14 @@ impl ContextStore {
         self.settings.update(cx, |settings, cx| {
             settings.update(cx, |settings| {
                 for info in &contexts {
-                    if !settings.contexts.iter().any(|context| context.id == info.id) {
-                        settings.contexts.push(ContextSettings::new(info.id.clone()));
+                    if !settings
+                        .contexts
+                        .iter()
+                        .any(|context| context.id == info.id)
+                    {
+                        settings
+                            .contexts
+                            .push(ContextSettings::new(info.id.clone()));
                     }
                 }
             })

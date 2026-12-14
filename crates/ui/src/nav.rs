@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use services_api::Kind;
 
-use crate::{assets::IconName, stores::{resources::ListKey, settings::GroupIcon}};
+use crate::{
+    assets::IconName,
+    stores::{resources::ListKey, settings::GroupIcon},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
@@ -28,51 +31,87 @@ pub struct Folder {
     pub folders: Vec<Folder>,
 }
 
-type Section = (&'static str, IconName, &'static [(&'static str, &'static str, &'static str)]);
+type Section = (
+    &'static str,
+    IconName,
+    &'static [(&'static str, &'static str, &'static str)],
+);
 
 const SECTIONS: &[Section] = &[
-    ("Cluster", IconName::Cluster, &[
-        ("Nodes", "", "nodes"),
-        ("Namespaces", "", "namespaces"),
-        ("Events", "", "events"),
-    ]),
-    ("Workloads", IconName::Workloads, &[
-        ("Pods", "", "pods"),
-        ("Deployments", "apps", "deployments"),
-        ("StatefulSets", "apps", "statefulsets"),
-        ("DaemonSets", "apps", "daemonsets"),
-        ("ReplicaSets", "apps", "replicasets"),
-        ("Jobs", "batch", "jobs"),
-        ("CronJobs", "batch", "cronjobs"),
-    ]),
-    ("Network", IconName::Network, &[
-        ("Services", "", "services"),
-        ("Ingresses", "networking.k8s.io", "ingresses"),
-        ("Gateways", "gateway.networking.k8s.io", "gateways"),
-        ("HTTPRoutes", "gateway.networking.k8s.io", "httproutes"),
-        ("NetworkPolicies", "networking.k8s.io", "networkpolicies"),
-        ("EndpointSlices", "discovery.k8s.io", "endpointslices"),
-    ]),
-    ("Config", IconName::Config, &[
-        ("ConfigMaps", "", "configmaps"),
-        ("Secrets", "", "secrets"),
-        ("HorizontalPodAutoscalers", "autoscaling", "horizontalpodautoscalers"),
-        ("PodDisruptionBudgets", "policy", "poddisruptionbudgets"),
-        ("ResourceQuotas", "", "resourcequotas"),
-        ("LimitRanges", "", "limitranges"),
-    ]),
-    ("Storage", IconName::Storage, &[
-        ("PersistentVolumeClaims", "", "persistentvolumeclaims"),
-        ("PersistentVolumes", "", "persistentvolumes"),
-        ("StorageClasses", "storage.k8s.io", "storageclasses"),
-    ]),
-    ("Access control", IconName::AccessControl, &[
-        ("ServiceAccounts", "", "serviceaccounts"),
-        ("Roles", "rbac.authorization.k8s.io", "roles"),
-        ("RoleBindings", "rbac.authorization.k8s.io", "rolebindings"),
-        ("ClusterRoles", "rbac.authorization.k8s.io", "clusterroles"),
-        ("ClusterRoleBindings", "rbac.authorization.k8s.io", "clusterrolebindings"),
-    ]),
+    (
+        "Cluster",
+        IconName::Cluster,
+        &[
+            ("Nodes", "", "nodes"),
+            ("Namespaces", "", "namespaces"),
+            ("Events", "", "events"),
+        ],
+    ),
+    (
+        "Workloads",
+        IconName::Workloads,
+        &[
+            ("Pods", "", "pods"),
+            ("Deployments", "apps", "deployments"),
+            ("StatefulSets", "apps", "statefulsets"),
+            ("DaemonSets", "apps", "daemonsets"),
+            ("ReplicaSets", "apps", "replicasets"),
+            ("Jobs", "batch", "jobs"),
+            ("CronJobs", "batch", "cronjobs"),
+        ],
+    ),
+    (
+        "Network",
+        IconName::Network,
+        &[
+            ("Services", "", "services"),
+            ("Ingresses", "networking.k8s.io", "ingresses"),
+            ("Gateways", "gateway.networking.k8s.io", "gateways"),
+            ("HTTPRoutes", "gateway.networking.k8s.io", "httproutes"),
+            ("NetworkPolicies", "networking.k8s.io", "networkpolicies"),
+            ("EndpointSlices", "discovery.k8s.io", "endpointslices"),
+        ],
+    ),
+    (
+        "Config",
+        IconName::Config,
+        &[
+            ("ConfigMaps", "", "configmaps"),
+            ("Secrets", "", "secrets"),
+            (
+                "HorizontalPodAutoscalers",
+                "autoscaling",
+                "horizontalpodautoscalers",
+            ),
+            ("PodDisruptionBudgets", "policy", "poddisruptionbudgets"),
+            ("ResourceQuotas", "", "resourcequotas"),
+            ("LimitRanges", "", "limitranges"),
+        ],
+    ),
+    (
+        "Storage",
+        IconName::Storage,
+        &[
+            ("PersistentVolumeClaims", "", "persistentvolumeclaims"),
+            ("PersistentVolumes", "", "persistentvolumes"),
+            ("StorageClasses", "storage.k8s.io", "storageclasses"),
+        ],
+    ),
+    (
+        "Access control",
+        IconName::AccessControl,
+        &[
+            ("ServiceAccounts", "", "serviceaccounts"),
+            ("Roles", "rbac.authorization.k8s.io", "roles"),
+            ("RoleBindings", "rbac.authorization.k8s.io", "rolebindings"),
+            ("ClusterRoles", "rbac.authorization.k8s.io", "clusterroles"),
+            (
+                "ClusterRoleBindings",
+                "rbac.authorization.k8s.io",
+                "clusterrolebindings",
+            ),
+        ],
+    ),
 ];
 
 /// The folders for a set of served kinds. Kinds nobody serves are left out, except that the
@@ -99,7 +138,13 @@ pub fn folders(kinds: &[Kind]) -> Vec<Folder> {
                 _ => None,
             };
             if let Some((label, destination)) = first {
-                entries.insert(0, Entry { label: label.into(), destination });
+                entries.insert(
+                    0,
+                    Entry {
+                        label: label.into(),
+                        destination,
+                    },
+                );
             }
             Folder {
                 label: (*label).into(),
@@ -223,7 +268,9 @@ pub fn group_icon(group: &str) -> IconName {
     KNOWN
         .iter()
         .find(|(domain, _)| {
-            group.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+            group
+                .strip_suffix(domain)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
         })
         .map_or(IconName::Folder, |(_, icon)| *icon)
 }
@@ -255,8 +302,14 @@ mod tests {
 
     #[test]
     fn makes_readable_plurals() {
-        assert_eq!(plural_label("NetworkPolicy", "networkpolicies"), "NetworkPolicies");
-        assert_eq!(plural_label("ScaledObject", "scaledobjects"), "ScaledObjects");
+        assert_eq!(
+            plural_label("NetworkPolicy", "networkpolicies"),
+            "NetworkPolicies"
+        );
+        assert_eq!(
+            plural_label("ScaledObject", "scaledobjects"),
+            "ScaledObjects"
+        );
         assert_eq!(plural_label("Kafka", "kafkas"), "Kafkas");
         assert_eq!(plural_label("Foo", "xyz"), "Foo");
     }
@@ -282,7 +335,10 @@ mod tests {
             kind("cert-manager.io", "issuers", "Issuer", true),
         ]);
         let labels: Vec<_> = folders.iter().map(|folder| &*folder.label).collect();
-        assert_eq!(labels, ["Cluster", "Workloads", "Custom resources", "Other"]);
+        assert_eq!(
+            labels,
+            ["Cluster", "Workloads", "Custom resources", "Other"]
+        );
         assert_eq!(folders[1].entries.len(), 2);
         assert_eq!(folders[2].folders[0].entries.len(), 1);
     }

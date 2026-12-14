@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement, Render,
-    ScrollHandle, SharedString, Styled, Window, div, prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement, Render, ScrollHandle,
+    SharedString, Styled, Window, div, prelude::*, px,
 };
 use services_api::{Connection, ContextId, Tone};
 
@@ -45,7 +45,10 @@ impl Clusters {
         let state = AppState::get(cx).clone();
         let (workloads, nodes) = state.resources.update(cx, |resources, cx| {
             let nodes = ListKey::kind("", "nodes");
-            (resources.list(&ListKey::Workloads, cx), resources.list(&nodes, cx))
+            (
+                resources.list(&ListKey::Workloads, cx),
+                resources.list(&nodes, cx),
+            )
         });
         cx.observe(&workloads, |_, _, cx| cx.notify()).detach();
         cx.observe(&nodes, |_, _, cx| cx.notify()).detach();
@@ -62,7 +65,9 @@ impl Clusters {
     fn summaries(&self, cx: &App) -> HashMap<ContextId, Summary> {
         let mut summaries: HashMap<ContextId, Summary> = HashMap::new();
         for entry in self.workloads.read(cx).entries() {
-            let summary = summaries.entry(entry.row.object.context.clone()).or_default();
+            let summary = summaries
+                .entry(entry.row.object.context.clone())
+                .or_default();
             match entry.row.status.tone {
                 Tone::Error => summary.failing += 1,
                 Tone::Warning => summary.updating += 1,
@@ -71,7 +76,9 @@ impl Clusters {
             summary.pods += entry.row.pods.map_or(0, |pods| pods.0);
         }
         for entry in self.nodes.read(cx).entries() {
-            let summary = summaries.entry(entry.row.object.context.clone()).or_default();
+            let summary = summaries
+                .entry(entry.row.object.context.clone())
+                .or_default();
             summary.nodes += 1;
             if entry.row.status.tone == Tone::Error {
                 summary.nodes_unready += 1;
@@ -114,24 +121,30 @@ impl Render for Clusters {
                     Connection::Error(message) => message.clone(),
                     Connection::Disconnected => "Disconnected".into(),
                 };
-                let count = |id: &'static str, count: usize, text: &str, tone: Tone, label: &str| {
-                    let filters = vec![Filter::new("Cluster", label)];
-                    (count > 0).then(|| {
-                        div()
-                            .id(id)
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .cursor_pointer()
-                            .text_color(theme::tone(tone))
-                            .hover(|this| this.underline())
-                            .child(dot(theme::tone(tone)))
-                            .child(format!("{count} {text}"))
-                            .on_click(move |_, window, cx| {
-                                shell::open_list(ListKey::Workloads, Some(filters.clone()), window, cx)
-                            })
-                    })
-                };
+                let count =
+                    |id: &'static str, count: usize, text: &str, tone: Tone, label: &str| {
+                        let filters = vec![Filter::new("Cluster", label)];
+                        (count > 0).then(|| {
+                            div()
+                                .id(id)
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .cursor_pointer()
+                                .text_color(theme::tone(tone))
+                                .hover(|this| this.underline())
+                                .child(dot(theme::tone(tone)))
+                                .child(format!("{count} {text}"))
+                                .on_click(move |_, window, cx| {
+                                    shell::open_list(
+                                        ListKey::Workloads,
+                                        Some(filters.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                })
+                        })
+                    };
                 let fact = |label: &str, value: String| {
                     div()
                         .flex()
@@ -140,7 +153,10 @@ impl Render for Clusters {
                         .text_color(theme::muted())
                         .child(label.to_string())
                         .child(
-                            div().font_family(theme::MONO).text_color(theme::text()).child(value),
+                            div()
+                                .font_family(theme::MONO)
+                                .text_color(theme::text())
+                                .child(value),
                         )
                 };
                 div()
@@ -168,7 +184,12 @@ impl Render for Clusters {
                                     .child(label.clone()),
                             ),
                     )
-                    .child(div().text_size(px(12.)).text_color(theme::muted()).child(note))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::muted())
+                            .child(note),
+                    )
                     .children(summary.map(|summary| {
                         let nodes = match summary.nodes_unready {
                             0 => summary.nodes.to_string(),
@@ -190,9 +211,27 @@ impl Render for Clusters {
                                     .border_t_1()
                                     .border_color(theme::border())
                                     .text_size(px(12.))
-                                    .children(count("healthy", summary.healthy, "healthy", Tone::Good, &label))
-                                    .children(count("updating", summary.updating, "updating", Tone::Warning, &label))
-                                    .children(count("failing", summary.failing, "failing", Tone::Error, &label)),
+                                    .children(count(
+                                        "healthy",
+                                        summary.healthy,
+                                        "healthy",
+                                        Tone::Good,
+                                        &label,
+                                    ))
+                                    .children(count(
+                                        "updating",
+                                        summary.updating,
+                                        "updating",
+                                        Tone::Warning,
+                                        &label,
+                                    ))
+                                    .children(count(
+                                        "failing",
+                                        summary.failing,
+                                        "failing",
+                                        Tone::Error,
+                                        &label,
+                                    )),
                             )
                     }))
             })
@@ -212,7 +251,11 @@ impl Render for Clusters {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(Icon::new(IconName::Cluster).size(18.).color(theme::folder()))
+                    .child(
+                        Icon::new(IconName::Cluster)
+                            .size(18.)
+                            .color(theme::folder()),
+                    )
                     .child(
                         div()
                             .text_size(px(18.))
@@ -241,7 +284,11 @@ impl Render for Clusters {
                             .gap_3()
                             .children(cards),
                     )
-                    .child(scrollbar(&self.scroll, &self.scrollbar, gpui::Axis::Vertical))
+                    .child(scrollbar(
+                        &self.scroll,
+                        &self.scrollbar,
+                        gpui::Axis::Vertical,
+                    ))
                     .into_any_element()
             })
     }

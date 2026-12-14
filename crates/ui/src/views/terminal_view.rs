@@ -2,7 +2,7 @@ use futures::StreamExt as _;
 use gpui::{
     App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
     IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction,
-    ParentElement, Pixels, Point, Render, Rgba, ScrollEvent, Styled, StyledText, Task, TextRun,
+    ParentElement, Pixels, Point, Render, ScrollEvent, Styled, StyledText, Task, TextRun,
     UnderlineStyle, Window, actions, canvas, div, prelude::*, px, rgb,
 };
 use services_api::{Event, ObjectRef, Request, Topic};
@@ -44,7 +44,10 @@ pub fn bind_keys(cx: &mut App) {
     let mut bindings: Vec<(&str, Box<dyn gpui::Action>)> = if cfg!(target_os = "macos") {
         vec![("cmd-c", Box::new(Copy)), ("cmd-v", Box::new(Paste))]
     } else {
-        vec![("ctrl-shift-c", Box::new(Copy)), ("ctrl-shift-v", Box::new(Paste))]
+        vec![
+            ("ctrl-shift-c", Box::new(Copy)),
+            ("ctrl-shift-v", Box::new(Paste)),
+        ]
     };
     // Shells have their own uses for these.
     if !cfg!(target_os = "macos") {
@@ -148,19 +151,34 @@ impl TerminalView {
         self.scroll = 0.;
         self.parser.screen_mut().set_scrollback(0);
         self.selection = None;
-        self.request(Request::ShellInput { session: self.session.clone(), data }, cx);
+        self.request(
+            Request::ShellInput {
+                session: self.session.clone(),
+                data,
+            },
+            cx,
+        );
         cx.notify();
     }
 
     fn send_size(&self, cx: &mut Context<Self>) {
         let (rows, columns) = self.parser.screen().size();
-        self.request(Request::ShellResize { session: self.session.clone(), columns, rows }, cx);
+        self.request(
+            Request::ShellResize {
+                session: self.session.clone(),
+                columns,
+                rows,
+            },
+            cx,
+        );
     }
 
     fn fit(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         self.bounds = bounds;
         let rows = (bounds.size.height / LINE_HEIGHT).floor().clamp(2., 500.) as u16;
-        let columns = (bounds.size.width / self.cell_width).floor().clamp(10., 1000.) as u16;
+        let columns = (bounds.size.width / self.cell_width)
+            .floor()
+            .clamp(10., 1000.) as u16;
         if (rows, columns) != self.parser.screen().size() {
             self.parser.screen_mut().set_size(rows, columns);
             self.selection = None;
@@ -172,8 +190,12 @@ impl TerminalView {
     fn cell_at(&self, position: Point<Pixels>) -> (u16, u16) {
         let (rows, columns) = self.parser.screen().size();
         let offset = position - self.bounds.origin;
-        let row = (offset.y / LINE_HEIGHT).floor().clamp(0., f32::from(rows - 1));
-        let column = (offset.x / self.cell_width).round().clamp(0., f32::from(columns));
+        let row = (offset.y / LINE_HEIGHT)
+            .floor()
+            .clamp(0., f32::from(rows - 1));
+        let column = (offset.x / self.cell_width)
+            .round()
+            .clamp(0., f32::from(columns));
         (row as u16, column as u16)
     }
 
@@ -186,8 +208,15 @@ impl TerminalView {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Some((start, end)) = self.selection.map(ordered).filter(|(start, end)| start != end) {
-            let text = self.parser.screen().contents_between(start.0, start.1, end.0, end.1);
+        if let Some((start, end)) = self
+            .selection
+            .map(ordered)
+            .filter(|(start, end)| start != end)
+        {
+            let text = self
+                .parser
+                .screen()
+                .contents_between(start.0, start.1, end.0, end.1);
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -221,7 +250,11 @@ impl TerminalView {
             if cell.is_wide_continuation() {
                 continue;
             }
-            let contents = if cell.has_contents() { cell.contents() } else { " " };
+            let contents = if cell.has_contents() {
+                cell.contents()
+            } else {
+                " "
+            };
             let mut color = resolve(cell.fgcolor()).unwrap_or_else(theme::text);
             let mut background = resolve(cell.bgcolor());
             if cell.inverse() {
@@ -245,8 +278,16 @@ impl TerminalView {
             let run = TextRun {
                 len: contents.len(),
                 font: Font {
-                    weight: if cell.bold() { FontWeight::BOLD } else { FontWeight::NORMAL },
-                    style: if cell.italic() { FontStyle::Italic } else { FontStyle::Normal },
+                    weight: if cell.bold() {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    },
+                    style: if cell.italic() {
+                        FontStyle::Italic
+                    } else {
+                        FontStyle::Normal
+                    },
                     ..gpui::font(theme::MONO)
                 },
                 color,
@@ -282,8 +323,8 @@ fn ordered(selection: ((u16, u16), (u16, u16))) -> ((u16, u16), (u16, u16)) {
 /// The standard 256-colour palette, with the first sixteen matched to the theme.
 fn resolve(color: Color) -> Option<Hsla> {
     const BASE: [u32; 16] = [
-        0x30353f, 0xec6a6a, 0x56c288, 0xe5b45a, 0x5aa9f7, 0xc58af0, 0x56c5c9, 0xc3c8d1,
-        0x646c7a, 0xff8f8f, 0x7fdca9, 0xf3cd85, 0x8cc4ff, 0xdaaef8, 0x86dde0, 0xf2f4f8,
+        0x30353f, 0xec6a6a, 0x56c288, 0xe5b45a, 0x5aa9f7, 0xc58af0, 0x56c5c9, 0xc3c8d1, 0x646c7a,
+        0xff8f8f, 0x7fdca9, 0xf3cd85, 0x8cc4ff, 0xdaaef8, 0x86dde0, 0xf2f4f8,
     ];
     let value = match color {
         Color::Default => return None,
@@ -298,7 +339,7 @@ fn resolve(color: Color) -> Option<Hsla> {
         }
         Color::Idx(index) => (8 + (u32::from(index) - 232) * 10) * 0x01_01_01,
     };
-    Some(Hsla::from(Rgba::from(rgb(value))))
+    Some(Hsla::from(rgb(value)))
 }
 
 /// What a real terminal would send for a key.
@@ -367,7 +408,11 @@ fn key_bytes(keystroke: &Keystroke, application_cursor: bool) -> Option<Vec<u8>>
                 _ => None,
             })?;
             // On a Mac the option key types symbols; elsewhere alt is a prefix.
-            if modifiers.alt && !cfg!(target_os = "macos") { format!("\x1b{key}") } else { typed }
+            if modifiers.alt && !cfg!(target_os = "macos") {
+                format!("\x1b{key}")
+            } else {
+                typed
+            }
         }
     };
     Some(text.into_bytes())
@@ -376,7 +421,11 @@ fn key_bytes(keystroke: &Keystroke, application_cursor: bool) -> Option<Vec<u8>>
 fn scroll_lines(screen: &mut Screen, lines: f32) -> f32 {
     screen.set_scrollback(lines.max(0.) as usize);
     // It stops at the oldest line it has.
-    if screen.scrollback() < lines as usize { screen.scrollback() as f32 } else { lines.max(0.) }
+    if screen.scrollback() < lines as usize {
+        screen.scrollback() as f32
+    } else {
+        lines.max(0.)
+    }
 }
 
 impl Focusable for TerminalView {
@@ -394,7 +443,9 @@ impl Render for TerminalView {
             move |bounds, window, cx| {
                 // Resizing changes what is being drawn, so it waits for the next frame.
                 let this = this.clone();
-                window.defer(cx, move |_, cx| this.update(cx, |this, cx| this.fit(bounds, cx)));
+                window.defer(cx, move |_, cx| {
+                    this.update(cx, |this, cx| this.fit(bounds, cx))
+                });
             },
             |_, _, _, _| {},
         )
@@ -465,19 +516,23 @@ impl Render for TerminalView {
                     }))
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                         let lines = event.delta.pixel_delta(LINE_HEIGHT).y / LINE_HEIGHT;
-                        this.scroll =
-                            scroll_lines(this.parser.screen_mut(), this.scroll + lines);
+                        this.scroll = scroll_lines(this.parser.screen_mut(), this.scroll + lines);
                         this.selection = None;
                         cx.notify();
                     }))
-                    .child(div().relative().size_full().overflow_hidden().child(measure).children(
-                        (0..rows).map(|row| {
-                            div()
-                                .h(LINE_HEIGHT)
-                                .whitespace_nowrap()
-                                .child(self.render_row(row, focused))
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(measure)
+                            .children((0..rows).map(|row| {
+                                div()
+                                    .h(LINE_HEIGHT)
+                                    .whitespace_nowrap()
+                                    .child(self.render_row(row, focused))
+                            })),
+                    ),
             )
             .children(picker.map(|picker| div().absolute().top_2().right_3().child(picker)))
             .children(self.ended.clone().map(|reason| {
@@ -492,12 +547,14 @@ impl Render for TerminalView {
                     .border_color(theme::border())
                     .text_color(theme::muted())
                     .child(div().flex_1().child(reason))
-                    .child(Button::new("again", "Start again").icon(IconName::Restart).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.start(cx);
-                            window.focus(&this.focus_handle, cx);
-                        }),
-                    ))
+                    .child(
+                        Button::new("again", "Start again")
+                            .icon(IconName::Restart)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start(cx);
+                                window.focus(&this.focus_handle, cx);
+                            })),
+                    )
             }))
     }
 }

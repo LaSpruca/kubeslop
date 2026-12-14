@@ -72,10 +72,11 @@ pub fn show_popover<V: ManagedView>(
     let overlays = cx.global::<Handle>().0.clone();
     overlays.update(cx, |overlays, cx| {
         overlays.take_focus(&view.focus_handle(cx), window, cx);
-        let subscription = cx.subscribe_in(&view, window, |this, _, _: &DismissEvent, window, cx| {
-            this.menu = None;
-            this.closed(window, cx);
-        });
+        let subscription =
+            cx.subscribe_in(&view, window, |this, _, _: &DismissEvent, window, cx| {
+                this.menu = None;
+                this.closed(window, cx);
+            });
         overlays.menu = Some((view.into(), position, subscription));
         cx.notify();
     });
@@ -85,10 +86,11 @@ pub fn show_dialog<V: ManagedView>(view: Entity<V>, window: &mut Window, cx: &mu
     let overlays = cx.global::<Handle>().0.clone();
     overlays.update(cx, |overlays, cx| {
         overlays.take_focus(&view.focus_handle(cx), window, cx);
-        let subscription = cx.subscribe_in(&view, window, |this, _, _: &DismissEvent, window, cx| {
-            this.dialog = None;
-            this.closed(window, cx);
-        });
+        let subscription =
+            cx.subscribe_in(&view, window, |this, _, _: &DismissEvent, window, cx| {
+                this.dialog = None;
+                this.closed(window, cx);
+            });
         overlays.dialog = Some((view.into(), subscription));
         cx.notify();
     });
@@ -203,7 +205,11 @@ pub fn prompt(
 impl Confirmation {
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handler = self.handler.clone();
-        let value = self.input.as_ref().map(|input| input.read(cx).text()).unwrap_or_default();
+        let value = self
+            .input
+            .as_ref()
+            .map(|input| input.read(cx).text())
+            .unwrap_or_default();
         cx.emit(DismissEvent);
         window.defer(cx, move |window, cx| handler(&value, window, cx));
     }
@@ -251,7 +257,11 @@ impl Render for Confirmation {
                         Button::new("cancel", "Cancel")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
                     )
-                    .child(if self.danger { action.danger() } else { action.primary() }),
+                    .child(if self.danger {
+                        action.danger()
+                    } else {
+                        action.primary()
+                    }),
             )
     }
 }

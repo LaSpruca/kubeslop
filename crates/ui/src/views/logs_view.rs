@@ -86,7 +86,9 @@ impl LogsView {
         self.matching.clear();
         self.dropped = 0;
         self.error = None;
-        let mut events = AppState::get(cx).services.subscribe(Topic::Logs(self.query.clone()));
+        let mut events = AppState::get(cx)
+            .services
+            .subscribe(Topic::Logs(self.query.clone()));
         self.stream = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 if this.update(cx, |this, cx| this.receive(event, cx)).is_err() {
@@ -111,7 +113,11 @@ impl LogsView {
                     self.lines.pop_front();
                     self.dropped += 1;
                 }
-                while self.matching.front().is_some_and(|index| *index < self.dropped) {
+                while self
+                    .matching
+                    .front()
+                    .is_some_and(|index| *index < self.dropped)
+                {
                     self.matching.pop_front();
                 }
                 if self.follow {
@@ -174,10 +180,17 @@ impl LogsView {
                         }))
                         .when(many_pods, |this| {
                             this.child(
-                                div().flex_none().text_color(theme::folder()).child(line.pod.to_string()),
+                                div()
+                                    .flex_none()
+                                    .text_color(theme::folder())
+                                    .child(line.pod.to_string()),
                             )
                         })
-                        .child(div().text_color(level_color(&line.text)).child(line.text.clone())),
+                        .child(
+                            div()
+                                .text_color(level_color(&line.text))
+                                .child(line.text.clone()),
+                        ),
                 )
             })
             .collect()
@@ -196,11 +209,15 @@ fn level_color(text: &str) -> Hsla {
     for field in ["level", "severity", "lvl"] {
         if let Some((_, rest)) = start.split_once(field) {
             let rest = rest.trim_start_matches(['"', '=', ':', ' ']);
-            let word = rest.split(|character: char| !character.is_alphanumeric()).next();
+            let word = rest
+                .split(|character: char| !character.is_alphanumeric())
+                .next();
             return word.and_then(classify).unwrap_or_else(theme::text);
         }
     }
-    let klog = start.get(1..5).is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()));
+    let klog = start
+        .get(1..5)
+        .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()));
     match start.chars().next() {
         Some('E' | 'F') if klog => return theme::error(),
         Some('W') if klog => return theme::warning(),
@@ -240,26 +257,29 @@ impl Render for LogsView {
             let this = cx.entity();
             let names = self.containers.clone();
             let current = self.query.container.clone();
-            Button::new("container", current.clone().unwrap_or_else(|| "All containers".into()))
-                .icon(IconName::ChevronDown)
-                .on_click(move |event, window, cx| {
-                    let items = std::iter::once(None)
-                        .chain(names.iter().cloned().map(Some))
-                        .map(|name| {
-                            let this = this.clone();
-                            let label = name.clone().unwrap_or_else(|| "All containers".into());
-                            let on = name == current;
-                            MenuItem::new(label, IconName::Workloads, move |_, cx| {
-                                this.update(cx, |this, cx| {
-                                    this.query.container = name.clone();
-                                    this.restart(cx);
-                                })
+            Button::new(
+                "container",
+                current.clone().unwrap_or_else(|| "All containers".into()),
+            )
+            .icon(IconName::ChevronDown)
+            .on_click(move |event, window, cx| {
+                let items = std::iter::once(None)
+                    .chain(names.iter().cloned().map(Some))
+                    .map(|name| {
+                        let this = this.clone();
+                        let label = name.clone().unwrap_or_else(|| "All containers".into());
+                        let on = name == current;
+                        MenuItem::new(label, IconName::Workloads, move |_, cx| {
+                            this.update(cx, |this, cx| {
+                                this.query.container = name.clone();
+                                this.restart(cx);
                             })
-                            .checked(on)
                         })
-                        .collect();
-                    overlays::show_menu(items, event.position(), window, cx);
-                })
+                        .checked(on)
+                    })
+                    .collect();
+                overlays::show_menu(items, event.position(), window, cx);
+            })
         });
         let count = self.matching.len();
         let bar = div()
@@ -292,47 +312,59 @@ impl Render for LogsView {
                     .child(div().flex_1().min_w_0().child(self.filter.clone())),
             )
             .children(container)
-            .child(toggle("follow", "Follow", self.follow).on_click(cx.listener(|this, _, _, cx| {
-                this.follow = !this.follow;
-                if this.follow {
-                    this.scroll_to_end();
-                }
-                cx.notify();
-            })))
-            .child(toggle("times", "Timestamps", self.timestamps).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.timestamps = !this.timestamps;
+            .child(
+                toggle("follow", "Follow", self.follow).on_click(cx.listener(|this, _, _, cx| {
+                    this.follow = !this.follow;
+                    if this.follow {
+                        this.scroll_to_end();
+                    }
                     cx.notify();
-                },
-            )))
-            .child(toggle("previous", "Previous run", self.query.previous).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.query.previous = !this.query.previous;
-                    this.restart(cx);
-                },
-            )))
+                })),
+            )
+            .child(
+                toggle("times", "Timestamps", self.timestamps).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.timestamps = !this.timestamps;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                toggle("previous", "Previous run", self.query.previous).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.query.previous = !this.query.previous;
+                        this.restart(cx);
+                    },
+                )),
+            )
             .child(div().flex_1())
             .child(match self.needle.is_empty() {
                 true => format!("{count} lines"),
                 false => format!("{count} of {} lines", self.lines.len()),
             })
-            .child(IconButton::new("copy", IconName::Copy, "Copy these lines").on_click(cx.listener(
-                |this, _, _, cx| {
-                    let text: Vec<_> = this
-                        .matching
-                        .iter()
-                        .filter_map(|index| this.lines.get(index - this.dropped))
-                        .map(|line| line.text.as_str())
-                        .collect();
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.join("\n")));
-                },
-            )));
+            .child(
+                IconButton::new("copy", IconName::Copy, "Copy these lines").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let text: Vec<_> = this
+                            .matching
+                            .iter()
+                            .filter_map(|index| this.lines.get(index - this.dropped))
+                            .map(|line| line.text.as_str())
+                            .collect();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.join("\n")));
+                    },
+                )),
+            );
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(bar)
-            .children(self.error.as_ref().map(|error| banner(Tone::Error, error.message.clone())))
+            .children(
+                self.error
+                    .as_ref()
+                    .map(|error| banner(Tone::Error, error.message.clone())),
+            )
             .child(if count == 0 {
                 empty(match (self.lines.is_empty(), self.query.previous) {
                     (false, _) => "No lines match the filter.",
@@ -393,7 +425,12 @@ mod tests {
         ] {
             assert_eq!(level_color(line), theme::error(), "{line}");
         }
-        for line in ["level=info errors=0", "Everything is fine", "level=info error=\"\"", "{\"level\":\"info\",\"error\":null}"] {
+        for line in [
+            "level=info errors=0",
+            "Everything is fine",
+            "level=info error=\"\"",
+            "{\"level\":\"info\",\"error\":null}",
+        ] {
             assert_eq!(level_color(line), theme::text(), "{line}");
         }
         assert_eq!(level_color("WARN disk"), theme::warning());

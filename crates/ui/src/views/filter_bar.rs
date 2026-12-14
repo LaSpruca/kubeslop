@@ -1,9 +1,13 @@
-use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, HashMap}, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use editor::{Editor, EditorEvent};
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement,
-    Render, SharedString, Styled, Window, deferred, div, prelude::*, px,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement, Render,
+    SharedString, Styled, Window, deferred, div, prelude::*, px,
 };
 use services_api::ContextId;
 
@@ -105,7 +109,11 @@ impl Filters {
 enum Suggestion {
     Name(SharedString),
     Property(SharedString),
-    Value { property: SharedString, value: SharedString, count: usize },
+    Value {
+        property: SharedString,
+        value: SharedString,
+        count: usize,
+    },
 }
 
 impl Suggestion {
@@ -202,7 +210,11 @@ impl FilterBar {
     fn properties(&self, cx: &App) -> Vec<SharedString> {
         let list = self.list.read(cx);
         let mut properties: Vec<SharedString> = vec!["Status".into(), "Type".into()];
-        properties.extend(list.columns().into_iter().map(|column| SharedString::from(column.name)));
+        properties.extend(
+            list.columns()
+                .into_iter()
+                .map(|column| SharedString::from(column.name)),
+        );
         properties.extend(["Namespace", "Cluster", SYSTEM].map(SharedString::from));
         let mut seen = BTreeSet::new();
         properties.retain(|property| seen.insert(property.clone()));
@@ -212,7 +224,11 @@ impl FilterBar {
     fn edited(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text();
         self.open = true;
-        let name = if self.typed_property(&text, cx).is_some() { String::new() } else { text };
+        let name = if self.typed_property(&text, cx).is_some() {
+            String::new()
+        } else {
+            text
+        };
         if name != self.filters.text {
             self.filters.text = name;
             self.changed(cx);
@@ -260,7 +276,11 @@ impl FilterBar {
                 .properties(cx)
                 .into_iter()
                 .filter(|property| property.to_lowercase().contains(&text))
-                .filter(|name| entries.iter().any(|entry| !property(entry, name, &labels).is_empty()))
+                .filter(|name| {
+                    entries
+                        .iter()
+                        .any(|entry| !property(entry, name, &labels).is_empty())
+                })
                 .map(Suggestion::Property);
             names.chain(properties).collect()
         };
@@ -291,12 +311,19 @@ impl FilterBar {
                 self.open = false;
             }
             Some(Suggestion::Property(property)) => {
-                self.input.update(cx, |input, cx| input.set_text(&format!("{property}: "), cx));
+                self.input
+                    .update(cx, |input, cx| input.set_text(&format!("{property}: "), cx));
             }
-            Some(Suggestion::Value { property, value, .. }) => {
+            Some(Suggestion::Value {
+                property, value, ..
+            }) => {
                 // One value per property; another one would match nothing.
                 self.filters.chips.retain(|chip| chip.property != property);
-                self.filters.chips.push(Filter { property, value, enabled: true });
+                self.filters.chips.push(Filter {
+                    property,
+                    value,
+                    enabled: true,
+                });
                 self.input.update(cx, |input, cx| input.set_text("", cx));
                 self.changed(cx);
             }
@@ -326,7 +353,12 @@ impl FilterBar {
         }
     }
 
-    fn render_chip(&self, index: usize, chip: &Filter, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_chip(
+        &self,
+        index: usize,
+        chip: &Filter,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         div()
             .id(("chip", index))
             .flex_none()
@@ -343,7 +375,11 @@ impl FilterBar {
             .text_size(px(12.))
             .cursor_pointer()
             .when(!chip.enabled, |this| this.opacity(0.5).line_through())
-            .tooltip(tooltip(if chip.enabled { "Click to switch off" } else { "Click to switch on" }))
+            .tooltip(tooltip(if chip.enabled {
+                "Click to switch off"
+            } else {
+                "Click to switch on"
+            }))
             .child(format!("{}:", chip.property))
             .child(div().text_color(theme::accent()).child(chip.value.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -388,13 +424,20 @@ impl FilterBar {
                     div().text_color(theme::accent()).child(format!("{name}:")),
                     "property".into(),
                 ),
-                Suggestion::Value { property, value, count } => (
+                Suggestion::Value {
+                    property,
+                    value,
+                    count,
+                } => (
                     div()
                         .min_w_0()
                         .flex()
                         .gap_1p5()
                         .child(
-                            div().flex_none().text_color(theme::accent()).child(format!("{property}:")),
+                            div()
+                                .flex_none()
+                                .text_color(theme::accent())
+                                .child(format!("{property}:")),
                         )
                         .child(div().truncate().child(value.clone())),
                     count.to_string(),
@@ -410,7 +453,9 @@ impl FilterBar {
                     .h(px(26.))
                     .rounded_sm()
                     .cursor_pointer()
-                    .when(self.selected == Some(index), |this| this.bg(theme::selected()))
+                    .when(self.selected == Some(index), |this| {
+                        this.bg(theme::selected())
+                    })
                     .hover(|this| this.bg(theme::selected()))
                     .child(text)
                     .child(
@@ -473,7 +518,11 @@ impl Render for FilterBar {
             .min_h(px(30.))
             .rounded_md()
             .border_1()
-            .border_color(if focused { theme::accent() } else { theme::border() })
+            .border_color(if focused {
+                theme::accent()
+            } else {
+                theme::border()
+            })
             .bg(theme::panel())
             .on_action(cx.listener(|this, _: &editor::MoveDown, _, cx| this.step(true, cx)))
             .on_action(cx.listener(|this, _: &editor::MoveUp, _, cx| this.step(false, cx)))

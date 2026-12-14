@@ -55,13 +55,21 @@ impl<T: Clone + PartialEq> Tree<T> {
                 let new = Self::Leaf(new);
                 *self = Self::Split {
                     axis: side.axis(),
-                    children: if side.before() { vec![new, old] } else { vec![old, new] },
+                    children: if side.before() {
+                        vec![new, old]
+                    } else {
+                        vec![old, new]
+                    },
                     shares: vec![0.5, 0.5],
                 };
                 true
             }
             Self::Leaf(_) => false,
-            Self::Split { axis, children, shares } => {
+            Self::Split {
+                axis,
+                children,
+                shares,
+            } => {
                 let position = children
                     .iter()
                     .position(|child| matches!(child, Self::Leaf(leaf) if leaf == target));
@@ -73,14 +81,19 @@ impl<T: Clone + PartialEq> Tree<T> {
                     children.insert(at, Self::Leaf(new));
                     return true;
                 }
-                children.iter_mut().any(|child| child.split(target, new.clone(), side))
+                children
+                    .iter_mut()
+                    .any(|child| child.split(target, new.clone(), side))
             }
         }
     }
 
     /// Removes a leaf and gives its space to its siblings. The last leaf can't be removed.
     pub fn remove(&mut self, target: &T) -> bool {
-        let Self::Split { children, shares, .. } = self else {
+        let Self::Split {
+            children, shares, ..
+        } = self
+        else {
             return false;
         };
         let position = children
@@ -105,7 +118,12 @@ impl<T: Clone + PartialEq> Tree<T> {
 
     /// Collapses a split of one, and merges a row directly inside a row.
     fn flatten(&mut self) {
-        let Self::Split { axis, children, shares } = self else {
+        let Self::Split {
+            axis,
+            children,
+            shares,
+        } = self
+        else {
             return;
         };
         if children.len() == 1 {
@@ -114,10 +132,14 @@ impl<T: Clone + PartialEq> Tree<T> {
         }
         let mut index = 0;
         while index < children.len() {
-            let nested = matches!(&children[index], Self::Split { axis: inner, .. } if inner == axis);
+            let nested =
+                matches!(&children[index], Self::Split { axis: inner, .. } if inner == axis);
             if nested
-                && let Self::Split { children: inner, shares: inner_shares, .. } =
-                    children.remove(index)
+                && let Self::Split {
+                    children: inner,
+                    shares: inner_shares,
+                    ..
+                } = children.remove(index)
             {
                 let share = shares.remove(index);
                 let count = inner.len();
@@ -133,7 +155,9 @@ impl<T: Clone + PartialEq> Tree<T> {
     fn at(&mut self, path: &[usize]) -> Option<&mut Self> {
         match (path, self) {
             ([], tree) => Some(tree),
-            ([first, rest @ ..], Self::Split { children, .. }) => children.get_mut(*first)?.at(rest),
+            ([first, rest @ ..], Self::Split { children, .. }) => {
+                children.get_mut(*first)?.at(rest)
+            }
             _ => None,
         }
     }

@@ -43,13 +43,24 @@ pub fn start() {
     console_log::init_with_level(log::Level::Warn).ok();
     gpui_platform::web_init();
     let location = web_sys::window().map(|window| window.location());
-    let query = location.as_ref().and_then(|location| location.search().ok()).unwrap_or_default();
-    if query.trim_start_matches('?').split('&').any(|part| part == "demo") {
+    let query = location
+        .as_ref()
+        .and_then(|location| location.search().ok())
+        .unwrap_or_default();
+    if query
+        .trim_start_matches('?')
+        .split('&')
+        .any(|part| part == "demo")
+    {
         run(|cx| Arc::new(DemoServices::new(cx.background_executor().clone(), true)));
         return;
     }
     let Some(url) = location.and_then(|location| {
-        let scheme = if location.protocol().ok()? == "https:" { "wss" } else { "ws" };
+        let scheme = if location.protocol().ok()? == "https:" {
+            "wss"
+        } else {
+            "ws"
+        };
         Some(format!("{scheme}://{}/api/connect", location.host().ok()?))
     }) else {
         return show_status("This page has no address to connect to");
@@ -61,11 +72,13 @@ fn run(services: impl FnOnce(&mut App) -> ServicesHandle + 'static) {
     if let Some(status) = status_element() {
         status.remove();
     }
-    gpui_platform::single_threaded_web().with_assets(ui::assets::Assets).run(|cx: &mut App| {
-        let services = services(cx);
-        shell::init(services, Rc::new(Browser), cx);
-        shell::run(cx);
-    });
+    gpui_platform::single_threaded_web()
+        .with_assets(ui::assets::Assets)
+        .run(|cx: &mut App| {
+            let services = services(cx);
+            shell::init(services, Rc::new(Browser), cx);
+            shell::run(cx);
+        });
 }
 
 fn status_element() -> Option<web_sys::Element> {

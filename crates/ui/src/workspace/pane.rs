@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyView, App, Axis, Context, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, IntoElement, ParentElement, Render, ScrollHandle, SharedString, Styled, Window,
-    div, point, prelude::*, px, relative,
+    Focusable, IntoElement, ParentElement, Render, ScrollHandle, SharedString, Styled, Window, div,
+    point, prelude::*, px, relative,
 };
 
 use super::tree::Side;
@@ -111,7 +111,10 @@ pub enum PaneEvent {
     Focused,
     /// The last tab closed.
     Empty,
-    Dropped { tabs: DraggedTabs, at: Drop },
+    Dropped {
+        tabs: DraggedTabs,
+        at: Drop,
+    },
     /// Moves the active tab into a new pane.
     Split(Side),
     /// Puts this pane's tabs into its neighbour.
@@ -141,8 +144,10 @@ impl Focusable for Pane {
 impl Pane {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        cx.on_focus_in(&focus_handle, window, |_, _, cx| cx.emit(PaneEvent::Focused))
-            .detach();
+        cx.on_focus_in(&focus_handle, window, |_, _, cx| {
+            cx.emit(PaneEvent::Focused)
+        })
+        .detach();
         Self {
             items: Vec::new(),
             active: 0,
@@ -277,17 +282,18 @@ impl Pane {
         }
     }
 
-    fn drag_over(
-        &mut self,
-        event: &DragMoveEvent<DraggedTabs>,
-        cx: &mut Context<Self>,
-    ) {
+    fn drag_over(&mut self, event: &DragMoveEvent<DraggedTabs>, cx: &mut Context<Self>) {
         let position = event.event.position;
         let drop = event.bounds.contains(&position).then(|| {
             let size = event.bounds.size;
             let offset = position - event.bounds.origin;
             let (x, y) = (offset.x / size.width, offset.y / size.height);
-            let edges = [(x, Side::Left), (1. - x, Side::Right), (y, Side::Up), (1. - y, Side::Down)];
+            let edges = [
+                (x, Side::Left),
+                (1. - x, Side::Right),
+                (y, Side::Up),
+                (1. - y, Side::Down),
+            ];
             let nearest = edges.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
             match nearest {
                 Some((distance, side)) if distance < 0.25 => Drop::Beside(side),
@@ -333,9 +339,11 @@ impl Pane {
         if let Some(active) = self.active_item().map(|item| item.id()) {
             items.push(MenuItem::Separator);
             let this = pane.clone();
-            items.push(MenuItem::new("Close tab", IconName::Close, move |window, cx| {
-                this.update(cx, |pane, cx| pane.close(active, window, cx))
-            }));
+            items.push(MenuItem::new(
+                "Close tab",
+                IconName::Close,
+                move |window, cx| this.update(cx, |pane, cx| pane.close(active, window, cx)),
+            ));
             let this = pane.clone();
             let others = MenuItem::plain("Close other tabs", move |window, cx| {
                 this.update(cx, |pane, cx| pane.close_others(active, window, cx))
@@ -357,12 +365,20 @@ impl Pane {
         overlays::show_menu(items, position, window, cx);
     }
 
-    fn render_tab(&self, index: usize, item: &BoxedItem, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_tab(
+        &self,
+        index: usize,
+        item: &BoxedItem,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let id = item.id();
         let on = index == self.active;
         let title = item.title(cx);
         let unsaved = item.has_unsaved_changes(cx);
-        let drag = DraggedTabs { from: cx.entity(), item: Some(id) };
+        let drag = DraggedTabs {
+            from: cx.entity(),
+            item: Some(id),
+        };
         let underline = match (on, self.is_active) {
             (true, true) => theme::accent(),
             (true, false) => theme::faint(),
@@ -386,7 +402,10 @@ impl Pane {
             .hover(|this| this.text_color(theme::text()))
             .cursor_pointer()
             .children(item.tag(cx).map(|tag| {
-                div().text_size(px(11.)).text_color(theme::faint()).child(tag)
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme::faint())
+                    .child(tag)
             }))
             .child(div().max_w(px(260.)).truncate().child(title.clone()))
             .child(
@@ -404,21 +423,34 @@ impl Pane {
                             .child(div().size(px(7.)).rounded_full().bg(theme::accent()))
                             .into_any_element()
                     } else {
-                        Icon::new(IconName::Close).size(11.).color(theme::faint()).into_any_element()
+                        Icon::new(IconName::Close)
+                            .size(11.)
+                            .color(theme::faint())
+                            .into_any_element()
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.close(id, window, cx);
                     })),
             )
-            .child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(underline))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.))
+                    .bg(underline),
+            )
             .tooltip(tooltip(item.tooltip(cx)))
             .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx)))
-            .on_aux_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                if event.is_middle_click() {
-                    this.close(id, window, cx);
-                }
-            }))
+            .on_aux_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if event.is_middle_click() {
+                        this.close(id, window, cx);
+                    }
+                }),
+            )
             .on_drag(drag, move |_, _, _, cx| {
                 cx.stop_propagation();
                 cx.new(|_| DragPreview(title.clone()))
@@ -440,7 +472,10 @@ impl Pane {
             .enumerate()
             .map(|(index, (item, _))| self.render_tab(index, item, cx))
             .collect();
-        let drag = DraggedTabs { from: cx.entity(), item: None };
+        let drag = DraggedTabs {
+            from: cx.entity(),
+            item: None,
+        };
         let count = self.items.len();
         div()
             .flex_none()
@@ -472,10 +507,12 @@ impl Pane {
                                     .drag_over::<DraggedTabs>(|this, _, _, _| {
                                         this.border_l_2().border_color(theme::accent())
                                     })
-                                    .on_drop(cx.listener(move |this, tabs: &DraggedTabs, _, cx| {
-                                        let at = Drop::Into { index: Some(count) };
-                                        this.dropped(tabs, Some(at), cx);
-                                    })),
+                                    .on_drop(cx.listener(
+                                        move |this, tabs: &DraggedTabs, _, cx| {
+                                            let at = Drop::Into { index: Some(count) };
+                                            this.dropped(tabs, Some(at), cx);
+                                        },
+                                    )),
                             ),
                     )
                     .child(

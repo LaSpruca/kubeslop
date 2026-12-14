@@ -36,7 +36,9 @@ pub struct UsageCharts {
 
 impl UsageCharts {
     pub fn new(object: ObjectRef, cx: &mut Context<Self>) -> Self {
-        let mut events = AppState::get(cx).services.subscribe(Topic::Metrics { object });
+        let mut events = AppState::get(cx)
+            .services
+            .subscribe(Topic::Metrics { object });
         let task = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 let updated = this.update(cx, |this, cx| {
@@ -83,8 +85,12 @@ impl UsageCharts {
             Metric::Cpu => sample.cpu,
             Metric::Memory => sample.memory,
         };
-        let samples: Vec<Sample> =
-            metrics.samples.iter().filter(|sample| sample.time >= start).copied().collect();
+        let samples: Vec<Sample> = metrics
+            .samples
+            .iter()
+            .filter(|sample| sample.time >= start)
+            .copied()
+            .collect();
         let highest = samples
             .iter()
             .map(value)
@@ -98,7 +104,9 @@ impl UsageCharts {
             samples
                 .iter()
                 .min_by(|a, b| {
-                    (a.time as f64 - time).abs().total_cmp(&(b.time as f64 - time).abs())
+                    (a.time as f64 - time)
+                        .abs()
+                        .total_cmp(&(b.time as f64 - time).abs())
                 })
                 .copied()
         });
@@ -116,7 +124,9 @@ impl UsageCharts {
                     div()
                         .font_family(theme::MONO)
                         .text_color(theme::text())
-                        .child(amount.map_or("not set".into(), |amount| amount_text(amount, metric))),
+                        .child(
+                            amount.map_or("not set".into(), |amount| amount_text(amount, metric)),
+                        ),
                 )
         };
 
@@ -135,12 +145,14 @@ impl UsageCharts {
                     };
                     for step in 0..=2 {
                         let y = at(0., step as f32 / 2.).y;
-                        let line = Bounds::new(point(area.left(), y), size(area.size.width, px(1.)));
+                        let line =
+                            Bounds::new(point(area.left(), y), size(area.size.width, px(1.)));
                         window.paint_quad(fill(line, theme::border()));
                     }
-                    for (amount, color) in
-                        [(request, theme::chart_requested()), (limit, theme::chart_limit())]
-                    {
+                    for (amount, color) in [
+                        (request, theme::chart_requested()),
+                        (limit, theme::chart_limit()),
+                    ] {
                         if let Some(amount) = amount {
                             let y = at(0., (amount / top) as f32).y - px(1.);
                             let line =
@@ -154,7 +166,8 @@ impl UsageCharts {
                         let points: Vec<_> = run
                             .iter()
                             .map(|sample| {
-                                let x = ((sample.time - (end - range)) as f64 / range as f64) as f32;
+                                let x =
+                                    ((sample.time - (end - range)) as f64 / range as f64) as f32;
                                 at(x, (value(sample) / top) as f32)
                             })
                             .collect();
@@ -162,7 +175,8 @@ impl UsageCharts {
                             continue;
                         };
                         if points.len() == 1 {
-                            let dot = Bounds::new(*first - point(px(1.), px(1.)), size(px(3.), px(3.)));
+                            let dot =
+                                Bounds::new(*first - point(px(1.), px(1.)), size(px(3.), px(3.)));
                             window.paint_quad(fill(dot, theme::chart_used()));
                             continue;
                         }
@@ -209,9 +223,8 @@ impl UsageCharts {
             .map(|sample| {
                 let at = x(sample.time);
                 let share = |of: Option<f64>, label: &str| {
-                    of.filter(|of| *of > 0.).map(|of| {
-                        format!("{:.0}% of {label}", value(&sample) / of * 100.)
-                    })
+                    of.filter(|of| *of > 0.)
+                        .map(|of| format!("{:.0}% of {label}", value(&sample) / of * 100.))
                 };
                 popover()
                     .absolute()
@@ -224,7 +237,11 @@ impl UsageCharts {
                     .px_2()
                     .py_1()
                     .text_size(px(12.))
-                    .child(div().text_color(theme::muted()).child(format(sample.time, "%H:%M:%S")))
+                    .child(
+                        div()
+                            .text_color(theme::muted())
+                            .child(format(sample.time, "%H:%M:%S")),
+                    )
                     .child(format!("{} used", amount_text(value(&sample), metric)))
                     .children(share(request, "requested"))
                     .children(share(limit, "the limit"))
@@ -254,7 +271,11 @@ impl UsageCharts {
                             .child(title),
                     )
                     .child(div().flex_1())
-                    .child(legend(theme::chart_used(), "Used", shown.as_ref().map(value)))
+                    .child(legend(
+                        theme::chart_used(),
+                        "Used",
+                        shown.as_ref().map(value),
+                    ))
                     .child(legend(theme::chart_requested(), "Requested", request))
                     .child(legend(theme::chart_limit(), "Limit", limit)),
             )
@@ -271,13 +292,15 @@ impl UsageCharts {
                             .cursor_crosshair()
                             .child(plot)
                             .children(tip)
-                            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                                let plot = this.plots[metric as usize].get();
-                                let fraction =
-                                    (event.position.x - plot.left()) / plot.size.width;
-                                this.hover = Some((metric, fraction.clamp(0., 1.)));
-                                cx.notify();
-                            }))
+                            .on_mouse_move(cx.listener(
+                                move |this, event: &MouseMoveEvent, _, cx| {
+                                    let plot = this.plots[metric as usize].get();
+                                    let fraction =
+                                        (event.position.x - plot.left()) / plot.size.width;
+                                    this.hover = Some((metric, fraction.clamp(0., 1.)));
+                                    cx.notify();
+                                },
+                            ))
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                 if !hovered {
                                     this.hover = None;
@@ -311,7 +334,8 @@ impl UsageCharts {
                     .text_size(px(10.))
                     .text_color(theme::faint())
                     .children(
-                        [start, start + self.range / 2, end].map(|time| div().child(format(time, "%H:%M"))),
+                        [start, start + self.range / 2, end]
+                            .map(|time| div().child(format(time, "%H:%M"))),
                     ),
             )
     }
@@ -319,7 +343,13 @@ impl UsageCharts {
 
 fn amount_text(amount: f64, metric: Metric) -> String {
     let trimmed = |value: f64, unit: &str| {
-        let digits = if value >= 100. || value.fract().abs() < 0.005 { 0 } else if value >= 10. { 1 } else { 2 };
+        let digits = if value >= 100. || value.fract().abs() < 0.005 {
+            0
+        } else if value >= 10. {
+            1
+        } else {
+            2
+        };
         let number = format!("{value:.digits$}");
         let number = match number.contains('.') {
             true => number.trim_end_matches('0').trim_end_matches('.'),
@@ -353,9 +383,12 @@ fn nice_ceiling(value: f64, metric: Metric) -> f64 {
     }
     let (base, steps): (f64, &[f64]) = match metric {
         Metric::Cpu => (10., &[1., 2., 3., 4., 5., 6., 8., 10.]),
-        Metric::Memory => {
-            (1024., &[1., 2., 4., 8., 16., 32., 64., 128., 192., 256., 384., 512., 768., 1024.])
-        }
+        Metric::Memory => (
+            1024.,
+            &[
+                1., 2., 4., 8., 16., 32., 64., 128., 192., 256., 384., 512., 768., 1024.,
+            ],
+        ),
     };
     let unit = base.powf(value.log(base).floor());
     steps
@@ -378,9 +411,15 @@ impl Render for UsageCharts {
                 .child("Reading usage…");
         };
         if let Some(reason) = &metrics.unavailable {
-            return div().py_2().text_color(theme::muted()).child(reason.clone());
+            return div()
+                .py_2()
+                .text_color(theme::muted())
+                .child(reason.clone());
         }
-        let recorded = metrics.samples.first().map_or(0, |first| now() - first.time);
+        let recorded = metrics
+            .samples
+            .first()
+            .map_or(0, |first| now() - first.time);
         let ranges = RANGES.iter().enumerate().map(|(index, (label, length))| {
             // A longer range is only worth offering once there is something in it.
             let useful = index == 0 || recorded > RANGES[index - 1].1;
@@ -393,12 +432,12 @@ impl Render for UsageCharts {
                 .when(on, |this| this.bg(theme::raised()))
                 .when(!useful && !on, |this| this.opacity(0.4))
                 .when(useful, |this| {
-                    this.cursor_pointer().hover(|this| this.text_color(theme::text())).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    this.cursor_pointer()
+                        .hover(|this| this.text_color(theme::text()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.range = *length;
                             cx.notify();
-                        }),
-                    )
+                        }))
                 })
                 .child(*label)
         });
@@ -410,7 +449,10 @@ impl Render for UsageCharts {
             .text_size(px(12.))
             .children(ranges)
             .when(recorded < self.range, |this| {
-                let note = format!("Recorded while you watch: {} so far", duration(recorded.max(0)));
+                let note = format!(
+                    "Recorded while you watch: {} so far",
+                    duration(recorded.max(0))
+                );
                 this.child(div().ml_2().text_color(theme::faint()).child(note))
             });
         div().child(ranges).child(
@@ -440,7 +482,10 @@ mod tests {
     #[test]
     fn axes_end_on_round_numbers() {
         assert_eq!(nice_ceiling(6.3, Metric::Cpu), 8.);
-        assert_eq!(nice_ceiling(300. * 1_048_576., Metric::Memory), 384. * 1_048_576.);
+        assert_eq!(
+            nice_ceiling(300. * 1_048_576., Metric::Memory),
+            384. * 1_048_576.
+        );
         assert!(nice_ceiling(0., Metric::Cpu) > 0.);
     }
 }

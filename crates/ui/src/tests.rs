@@ -3,10 +3,8 @@
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 use editor::Editor;
-use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use services_api::{
-    ContextId, KindId, ObjectRef, Request, Response, Services as _, ServicesHandle,
-};
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use services_api::{ContextId, KindId, ObjectRef, Request, Response, ServicesHandle};
 
 use crate::{
     demo::DemoServices,
@@ -29,10 +27,9 @@ impl Host for TestHost {
 }
 
 fn start(cx: &mut TestAppContext) -> (Entity<Shell>, ServicesHandle, &mut VisualTestContext) {
-    let services: ServicesHandle =
-        Arc::new(DemoServices::new(cx.executor(), false));
+    let services: ServicesHandle = Arc::new(DemoServices::new(cx.executor(), false));
     cx.update(|cx| shell::init(services.clone(), Rc::new(TestHost), cx));
-    let (shell, cx) = cx.add_window_view(|window, cx| Shell::new(window, cx));
+    let (shell, cx) = cx.add_window_view(Shell::new);
     settle(cx);
     (shell, services, cx)
 }
@@ -56,7 +53,9 @@ fn checkout() -> ObjectRef {
 }
 
 fn open(object: ObjectRef, tab: &str, cx: &mut VisualTestContext) -> Entity<ObjectView> {
-    let view = cx.update(|window, cx| shell::open_object(object, window, cx)).unwrap();
+    let view = cx
+        .update(|window, cx| shell::open_object(object, window, cx))
+        .unwrap();
     settle(cx);
     cx.update(|window, cx| show_tab(&view, tab, window, cx));
     settle(cx);
@@ -64,7 +63,10 @@ fn open(object: ObjectRef, tab: &str, cx: &mut VisualTestContext) -> Entity<Obje
 }
 
 async fn detail(services: &ServicesHandle) -> services_api::ObjectDetail {
-    match services.request(Request::GetObject { object: checkout() }).await {
+    match services
+        .request(Request::GetObject { object: checkout() })
+        .await
+    {
         Ok(Response::Object(detail)) => *detail,
         other => panic!("unexpected answer: {other:?}"),
     }
@@ -84,8 +86,12 @@ fn browsing_reuses_the_list_tab(cx: &mut TestAppContext) {
         cx.update(|_, cx| {
             let workspace = shell::workspace(cx);
             let panes = workspace.read(cx).panes().to_vec();
-            let items = panes.iter().flat_map(|pane| pane.read(cx).items().cloned().collect::<Vec<_>>());
-            items.map(|item| item.title(cx).to_string()).collect::<Vec<_>>()
+            let items = panes
+                .iter()
+                .flat_map(|pane| pane.read(cx).items().cloned().collect::<Vec<_>>());
+            items
+                .map(|item| item.title(cx).to_string())
+                .collect::<Vec<_>>()
         })
     };
     assert_eq!(titles(cx), ["All workloads"]);
@@ -110,7 +116,11 @@ async fn an_edit_is_reviewed_before_it_is_applied(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("secondary-s");
     settle(cx);
     assert!(yaml.read_with(cx, |yaml, _| yaml.is_reviewing()));
-    assert_eq!(detail(&services).await.replicas, Some(6), "reviewing must change nothing");
+    assert_eq!(
+        detail(&services).await.replicas,
+        Some(6),
+        "reviewing must change nothing"
+    );
 
     yaml.update(cx, |yaml, cx| yaml.apply(cx));
     settle(cx);
@@ -127,11 +137,20 @@ async fn somebody_elses_change_is_not_overwritten(cx: &mut TestAppContext) {
 
     select(&editor, "revisionHistoryLimit: 10", cx);
     cx.simulate_input("revisionHistoryLimit: 5");
-    services.request(Request::Scale { object: checkout(), replicas: 9 }).await.unwrap();
+    services
+        .request(Request::Scale {
+            object: checkout(),
+            replicas: 9,
+        })
+        .await
+        .unwrap();
     settle(cx);
 
     let text = editor.read_with(cx, |editor, _| editor.text());
-    assert!(text.contains("revisionHistoryLimit: 5"), "the edit in progress stays");
+    assert!(
+        text.contains("revisionHistoryLimit: 5"),
+        "the edit in progress stays"
+    );
     assert!(yaml.read_with(cx, |yaml, _| yaml.changed_underneath()));
     assert_eq!(detail(&services).await.replicas, Some(9));
 }
@@ -140,7 +159,9 @@ async fn somebody_elses_change_is_not_overwritten(cx: &mut TestAppContext) {
 fn completion_comes_from_the_schema(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
     let view = open(checkout(), "YAML", cx);
-    let editor = view.read_with(cx, |view, cx| view.yaml().unwrap().read(cx).editor().clone());
+    let editor = view.read_with(cx, |view, cx| {
+        view.yaml().unwrap().read(cx).editor().clone()
+    });
     select(&editor, "  revisionHistoryLimit: 10", cx);
     cx.simulate_input("  minRea");
     cx.run_until_parked();
@@ -156,7 +177,9 @@ fn a_shell_echoes_what_is_typed(cx: &mut TestAppContext) {
         AppState::get(cx)
             .resources
             .clone()
-            .update(cx, |resources, cx| resources.list(&ListKey::kind("", "pods"), cx))
+            .update(cx, |resources, cx| {
+                resources.list(&ListKey::kind("", "pods"), cx)
+            })
     });
     settle(cx);
     let pod = pods.read_with(cx, |pods, _| pods.entries()[0].row.object.clone());
@@ -177,7 +200,10 @@ fn the_palette_opens_what_it_finds(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     settle(cx);
     let title = cx.update(|_, cx| {
-        shell::workspace(cx).read(cx).active_item(cx).map(|item| item.title(cx).to_string())
+        shell::workspace(cx)
+            .read(cx)
+            .active_item(cx)
+            .map(|item| item.title(cx).to_string())
     });
     assert_eq!(title.as_deref(), Some("ConfigMaps"));
 }

@@ -1,0 +1,545 @@
+//! One cluster: how to reach it and what it serves.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use kube::{
+    Api, Client, Config,
+    api::{ApiResource, DynamicObject, ListParams},
+    config::{KubeConfigOptions, Kubeconfig},
+    core::discovery::Scope,
+    discovery::Discovery,
+};
+use parking_lot::Mutex;
+use serde_json::Value;
+use services_api::{Column, Connection, ContextId, ErrorKind, Kind, KindId, ServiceError};
+use tokio::sync::{OnceCell, mpsc, watch};
+
+use crate::{
+    Identity,
+    project::{self, PrinterColumn, Projector},
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Long enough for exec plugins that open a browser to sign in.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(90);
+const CHECK_EVERY: Duration = Duration::from_secs(10);
+const LONGEST_RETRY: Duration = Duration::from_secs(30);
+
+/// Where the details of a cluster come from.
+#[derive(Clone)]
+pub enum Source {
+    Kubeconfig {
+        config: Arc<Kubeconfig>,
+        context: String,
+    },
+    /// The service account of the pod this runs in, optionally acting as somebody else.
+    InCluster { identity: Option<Identity> },
+}
+
+type Printers = HashMap<(Arc<str>, Arc<str>), Arc<[PrinterColumn]>>;
+
+pub struct Cluster {
+    pub context: ContextId,
+    source: Source,
+    client: OnceCell<Client>,
+    kinds: Mutex<Option<Arc<[Kind]>>>,
+    printers: Mutex<Printers>,
+    schemas: Mutex<HashMap<KindId, Arc<Value>>>,
+    /// Counts the times the cluster came back, because a connection that died while the
+    /// computer slept can look open for minutes.
+    recovered: watch::Sender<u64>,
+}
+
+pub fn error(error: &kube::Error) -> ServiceError {
+    let kube::Error::Api(status) = error else {
+        return ServiceError::new(ErrorKind::Disconnected, root_cause(error));
+    };
+    let kind = match status.code {
+        401 | 403 => ErrorKind::Forbidden,
+        404 => ErrorKind::NotFound,
+        409 => ErrorKind::Conflict,
+        400 | 422 => ErrorKind::Invalid,
+        405 | 501 => ErrorKind::Unsupported,
+        _ => ErrorKind::Other,
+    };
+    let message = match status.message.as_str() {
+        "" => format!(
+            "The cluster answered with {} {}",
+            status.code, status.reason
+        ),
+        message => message.to_string(),
+    };
+    ServiceError::new(kind, message)
+}
+
+/// The innermost message says what went wrong; the layers around it only say where.
+fn root_cause(error: &dyn std::error::Error) -> String {
+    let mut cause = error;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    match cause.to_string() {
+        message if message.is_empty() => error.to_string(),
+        message => message,
+    }
+}
+
+pub fn resource(kind: &Kind) -> ApiResource {
+    ApiResource {
+        group: kind.id.group.to_string(),
+        version: kind.id.version.to_string(),
+        api_version: kind.id.api_version(),
+        kind: kind.name.to_string(),
+        plural: kind.id.plural.to_string(),
+    }
+}
+
+impl Cluster {
+    pub fn new(context: ContextId, source: Source) -> Self {
+        Self {
+            context,
+            source,
+            client: OnceCell::new(),
+            kinds: Mutex::default(),
+            printers: Mutex::default(),
+            schemas: Mutex::default(),
+            recovered: watch::Sender::new(0),
+        }
+    }
+
+    /// Whether two contexts of the same name would connect in the same way.
+    pub fn same_access(&self, other: &Self) -> bool {
+        match (&self.source, &other.source) {
+            (
+                Source::Kubeconfig {
+                    config: a,
+                    context: first,
+                },
+                Source::Kubeconfig {
+                    config: b,
+                    context: second,
+                },
+            ) => {
+                // Only for comparing in memory; this holds credentials and is never shown.
+                let same = |a: Option<_>, b: Option<_>| a == b;
+                first == second
+                    && same(
+                        serde_json::to_value(&**a).ok(),
+                        serde_json::to_value(&**b).ok(),
+                    )
+            }
+            (Source::InCluster { identity: a }, Source::InCluster { identity: b }) => a == b,
+            _ => false,
+        }
+    }
+
+    async fn config(&self) -> Result<Config, String> {
+        let mut config = match &self.source {
+            Source::Kubeconfig { config, context } => {
+                let options = KubeConfigOptions {
+                    context: Some(context.clone()),
+                    ..KubeConfigOptions::default()
+                };
+                Config::from_custom_kubeconfig(Kubeconfig::clone(config), &options)
+                    .await
+                    .map_err(|error| root_cause(&error))?
+            }
+            Source::InCluster { identity } => {
+                let mut config = Config::incluster().map_err(|error| root_cause(&error))?;
+                if let Some(identity) = identity {
+                    config.auth_info.impersonate = Some(identity.user.clone());
+                    config.auth_info.impersonate_groups = Some(identity.groups.clone());
+                }
+                config
+            }
+        };
+        config.connect_timeout = Some(CONNECT_TIMEOUT);
+        Ok(config)
+    }
+
+    pub async fn client(&self) -> Result<Client, ServiceError> {
+        let client = self.client.get_or_try_init(|| async {
+            let failed = |message: String| ServiceError::new(ErrorKind::Disconnected, message);
+            let config = self.config().await.map_err(failed)?;
+            // Building a client can run a sign-in helper, which blocks until it is done.
+            let built = tokio::task::spawn_blocking({
+                let runtime = tokio::runtime::Handle::current();
+                move || {
+                    let _entered = runtime.enter();
+                    Client::try_from(config)
+                }
+            });
+            match tokio::time::timeout(SIGN_IN_TIMEOUT, built).await {
+                Ok(Ok(client)) => client.map_err(|error| failed(root_cause(&error))),
+                Ok(Err(panic)) => Err(failed(panic.to_string())),
+                Err(_) => Err(failed("Signing in took too long".into())),
+            }
+        });
+        client.await.cloned()
+    }
+
+    pub async fn api(
+        &self,
+        kind: &Kind,
+        namespace: &str,
+    ) -> Result<Api<DynamicObject>, ServiceError> {
+        let client = self.client().await?;
+        let resource = resource(kind);
+        Ok(match namespace {
+            "" => Api::all_with(client, &resource),
+            namespace => Api::namespaced_with(client, namespace, &resource),
+        })
+    }
+
+    pub fn recoveries(&self) -> watch::Receiver<u64> {
+        self.recovered.subscribe()
+    }
+
+    /// Reports the state of the connection until nobody listens any more.
+    pub async fn monitor(&self, events: mpsc::Sender<services_api::Event>) {
+        let mut retry = Duration::from_secs(2);
+        let mut reported = Connection::Connecting;
+        if events
+            .send(services_api::Event::Connection(reported.clone()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            let started = Instant::now();
+            let checked = tokio::time::timeout(CONNECT_TIMEOUT + SIGN_IN_TIMEOUT, async {
+                let client = self.client().await?;
+                let version = tokio::time::timeout(CONNECT_TIMEOUT, client.apiserver_version());
+                let version = version.await.map_err(|_| {
+                    ServiceError::new(
+                        ErrorKind::Disconnected,
+                        "The cluster did not answer in time",
+                    )
+                })?;
+                version.map_err(|cause| error(&cause))
+            });
+            let (connection, wait) = match checked.await {
+                Ok(Ok(version)) => {
+                    retry = Duration::from_secs(2);
+                    let latency_ms = match &reported {
+                        // Small changes aren't worth redrawing for.
+                        Connection::Connected { latency_ms, .. }
+                            if started
+                                .elapsed()
+                                .as_millis()
+                                .abs_diff(u128::from(*latency_ms))
+                                < 20 =>
+                        {
+                            *latency_ms
+                        }
+                        _ => started.elapsed().as_millis() as u32,
+                    };
+                    let connected = Connection::Connected {
+                        version: version.git_version,
+                        latency_ms,
+                    };
+                    (connected, CHECK_EVERY)
+                }
+                Ok(Err(error)) => {
+                    let wait = retry;
+                    retry = (retry * 2).min(LONGEST_RETRY);
+                    (Connection::Error(error.message), wait)
+                }
+                Err(_) => (
+                    Connection::Error("The cluster did not answer in time".into()),
+                    retry,
+                ),
+            };
+            if connection != reported {
+                let was_lost = matches!(reported, Connection::Error(_));
+                if was_lost && matches!(connection, Connection::Connected { .. }) {
+                    self.recovered.send_modify(|times| *times += 1);
+                }
+                reported = connection.clone();
+                if events
+                    .send(services_api::Event::Connection(connection))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    pub async fn kinds(&self) -> Result<Arc<[Kind]>, ServiceError> {
+        if let Some(kinds) = self.kinds.lock().clone() {
+            return Ok(kinds);
+        }
+        self.discover().await
+    }
+
+    /// Asks the cluster again, so that newly installed kinds show up on reconnecting.
+    pub async fn discover(&self) -> Result<Arc<[Kind]>, ServiceError> {
+        let client = self.client().await?;
+        // One request on current clusters; one for each API group on older ones.
+        let discovery = match Discovery::new(client.clone()).run_aggregated().await {
+            Ok(discovery) => discovery,
+            Err(_) => Discovery::new(client)
+                .run()
+                .await
+                .map_err(|cause| error(&cause))?,
+        };
+        let mut kinds = BTreeMap::new();
+        for group in discovery.groups() {
+            for (resource, capabilities) in group.recommended_resources() {
+                let does = |verb: &str| capabilities.operations.iter().any(|known| known == verb);
+                // The newer events API serves the same objects under different field names.
+                if !does("list") || !does("watch") || resource.group == "events.k8s.io" {
+                    continue;
+                }
+                let id = KindId::new(&resource.group, &resource.version, &resource.plural);
+                let namespaced = capabilities.scope == Scope::Namespaced;
+                kinds.insert(id.clone(), project::kind(id, &resource.kind, namespaced));
+            }
+        }
+        let kinds: Arc<[Kind]> = kinds.into_values().collect();
+        *self.kinds.lock() = Some(kinds.clone());
+        self.printers.lock().clear();
+        Ok(kinds)
+    }
+
+    pub async fn kind(&self, id: &KindId) -> Result<Kind, ServiceError> {
+        let kinds = self.kinds().await?;
+        let same = |kind: &&Kind| kind.id.group == id.group && kind.id.plural == id.plural;
+        // Prefer the exact version, but a cluster upgrade may have moved it.
+        let found = kinds
+            .iter()
+            .find(|kind| kind.id == *id)
+            .or_else(|| kinds.iter().find(same));
+        found.cloned().ok_or_else(|| {
+            ServiceError::new(
+                ErrorKind::NotFound,
+                format!("This cluster has no {}", id.plural),
+            )
+        })
+    }
+
+    pub async fn projector(&self, id: &KindId) -> Result<Projector, ServiceError> {
+        let kind = self.kind(id).await?;
+        let printer = match kind.custom {
+            true => self.printer_columns(&kind.id).await,
+            false => Arc::default(),
+        };
+        Ok(Projector {
+            context: self.context.clone(),
+            kind,
+            printer: printer.to_vec(),
+        })
+    }
+
+    async fn printer_columns(&self, id: &KindId) -> Arc<[PrinterColumn]> {
+        let key = (id.group.clone(), id.plural.clone());
+        if let Some(columns) = self.printers.lock().get(&key) {
+            return columns.clone();
+        }
+        let definition = Kind {
+            id: KindId::new("apiextensions.k8s.io", "v1", "customresourcedefinitions"),
+            name: "CustomResourceDefinition".into(),
+            namespaced: false,
+            custom: false,
+        };
+        let found = async {
+            let api = self.api(&definition, "").await.ok()?;
+            let definition = api.get(&format!("{}.{}", id.plural, id.group)).await.ok()?;
+            let versions = definition.data["spec"]["versions"].as_array()?.clone();
+            versions
+                .into_iter()
+                .find(|version| version["name"] == *id.version)
+        };
+        // Without permission to read definitions the table just has fewer columns.
+        let Some(version) = found.await else {
+            return Arc::default();
+        };
+        let columns: Arc<[PrinterColumn]> = version["additionalPrinterColumns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|column| column["priority"].as_i64().unwrap_or(0) == 0)
+            .filter(|column| column["jsonPath"] != ".metadata.creationTimestamp")
+            .map(|column| PrinterColumn {
+                column: Column {
+                    name: column["name"].as_str().unwrap_or_default().into(),
+                    numeric: matches!(column["type"].as_str(), Some("integer" | "number")),
+                },
+                path: column["jsonPath"].as_str().unwrap_or_default().into(),
+                is_date: column["type"] == "date",
+            })
+            .collect();
+        self.printers.lock().insert(key, columns.clone());
+        columns
+    }
+
+    /// The part of the cluster's OpenAPI document that describes one kind.
+    pub async fn schema(&self, id: &KindId) -> Result<Arc<Value>, ServiceError> {
+        let kind = self.kind(id).await?;
+        if let Some(schema) = self.schemas.lock().get(&kind.id) {
+            return Ok(schema.clone());
+        }
+        let path = match &*kind.id.group {
+            "" => format!("/openapi/v3/api/{}", kind.id.version),
+            group => format!("/openapi/v3/apis/{group}/{}", kind.id.version),
+        };
+        let document: Value = self.get(&path).await?;
+        let schema = extract_schema(&document, &kind).ok_or_else(|| {
+            let message = format!("The cluster has no schema for {}", kind.name);
+            ServiceError::new(ErrorKind::NotFound, message)
+        })?;
+        let schema = Arc::new(schema);
+        self.schemas.lock().insert(kind.id, schema.clone());
+        Ok(schema)
+    }
+
+    pub async fn get(&self, path: &str) -> Result<Value, ServiceError> {
+        let request = http::Request::get(path)
+            .header(http::header::ACCEPT, "application/json")
+            .body(Vec::new())
+            .map_err(|error| ServiceError::new(ErrorKind::Other, error.to_string()))?;
+        self.client()
+            .await?
+            .request(request)
+            .await
+            .map_err(|cause| error(&cause))
+    }
+
+    /// The pods an object runs, whichever way it keeps track of them.
+    pub async fn pods_of(
+        &self,
+        object: &services_api::ObjectRef,
+    ) -> Result<Vec<DynamicObject>, ServiceError> {
+        let pods = KindId::new("", "v1", "pods");
+        let pod_kind = project::kind(pods, "Pod", true);
+        let api = self.api(&pod_kind, &object.namespace).await?;
+        if object.kind.is("", "pods") {
+            return Ok(vec![
+                api.get(&object.name).await.map_err(|cause| error(&cause))?,
+            ]);
+        }
+        let owner = self
+            .api(&self.kind(&object.kind).await?, &object.namespace)
+            .await?;
+        let owner = owner
+            .get(&object.name)
+            .await
+            .map_err(|cause| error(&cause))?;
+        let selector = if object.kind.is("batch", "cronjobs") {
+            let jobs = project::kind(KindId::new("batch", "v1", "jobs"), "Job", true);
+            let jobs = self.api(&jobs, &object.namespace).await?;
+            let jobs = jobs
+                .list(&ListParams::default())
+                .await
+                .map_err(|cause| error(&cause))?;
+            let uid = owner.metadata.uid.unwrap_or_default();
+            let names: Vec<_> = jobs
+                .items
+                .into_iter()
+                .filter(|job| {
+                    job.metadata
+                        .owner_references
+                        .iter()
+                        .flatten()
+                        .any(|owner| owner.uid == uid)
+                })
+                .filter_map(|job| job.metadata.name)
+                .collect();
+            (!names.is_empty()).then(|| format!("job-name in ({})", names.join(",")))
+        } else {
+            project::pod_selector(
+                &object.kind,
+                &serde_json::to_value(owner).unwrap_or_default(),
+            )
+        };
+        let Some(selector) = selector else {
+            return Ok(Vec::new());
+        };
+        let found = api.list(&ListParams::default().labels(&selector)).await;
+        Ok(found.map_err(|cause| error(&cause))?.items)
+    }
+}
+
+/// Keeps only the definitions a kind refers to. The whole document can be megabytes.
+fn extract_schema(document: &Value, kind: &Kind) -> Option<Value> {
+    let schemas = document["components"]["schemas"].as_object()?;
+    let (root, _) = schemas.iter().find(|(_, schema)| {
+        schema["x-kubernetes-group-version-kind"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|known| {
+                known["group"] == *kind.id.group
+                    && known["version"] == *kind.id.version
+                    && known["kind"] == *kind.name
+            })
+    })?;
+    let mut wanted = vec![root.clone()];
+    let mut kept = BTreeSet::new();
+    while let Some(name) = wanted.pop() {
+        if let Some(schema) = schemas.get(&name)
+            && kept.insert(name)
+        {
+            references(schema, &mut wanted);
+        }
+    }
+    let kept: serde_json::Map<_, _> = kept
+        .into_iter()
+        .filter_map(|name| Some((name.clone(), schemas.get(&name)?.clone())))
+        .collect();
+    Some(serde_json::json!({
+        "$ref": format!("#/components/schemas/{root}"),
+        "components": { "schemas": kept },
+    }))
+}
+
+fn references(schema: &Value, found: &mut Vec<String>) {
+    match schema {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                match value
+                    .as_str()
+                    .and_then(|text| text.strip_prefix("#/components/schemas/"))
+                {
+                    Some(target) if name == "$ref" => found.push(target.into()),
+                    _ => references(value, found),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| references(item, found)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn keeps_only_the_schemas_a_kind_uses() {
+        let document = json!({"components": {"schemas": {
+            "Web": {"x-kubernetes-group-version-kind": [{"group": "shop.example.com", "version": "v1", "kind": "Web"}],
+                "properties": {"spec": {"allOf": [{"$ref": "#/components/schemas/Spec"}]}}},
+            "Spec": {"properties": {"next": {"$ref": "#/components/schemas/Spec"}}},
+            "Other": {}
+        }}});
+        let kind = project::kind(KindId::new("shop.example.com", "v1", "webs"), "Web", true);
+        let schema = extract_schema(&document, &kind).unwrap();
+        assert_eq!(schema["$ref"], "#/components/schemas/Web");
+        let names: Vec<_> = schema["components"]["schemas"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(names, ["Spec", "Web"]);
+    }
+}

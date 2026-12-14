@@ -18,7 +18,10 @@ impl EventEmitter<CloseDrawer> for NotificationDrawer {}
 
 impl NotificationDrawer {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        cx.observe(&AppState::get(cx).notifications.clone(), |_, _, cx| cx.notify()).detach();
+        cx.observe(&AppState::get(cx).notifications.clone(), |_, _, cx| {
+            cx.notify()
+        })
+        .detach();
         Self
     }
 }
@@ -36,7 +39,12 @@ impl Render for NotificationDrawer {
             .h(px(40.))
             .border_b_1()
             .border_color(theme::border())
-            .child(div().flex_1().font_weight(gpui::FontWeight::SEMIBOLD).child("Notifications"))
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Notifications"),
+            )
             .when(!items.is_empty(), |this| {
                 let store = store.clone();
                 this.child(
@@ -82,16 +90,12 @@ impl Render for NotificationDrawer {
                             .when(item.unread, |this| this.bg(theme::accent().opacity(0.06)))
                             .child(div().pt(px(5.)).child(dot(theme::tone(item.tone))))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(item.title.clone())
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(theme::muted())
-                                            .child(item.body.clone()),
-                                    ),
+                                div().flex_1().min_w_0().child(item.title.clone()).child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme::muted())
+                                        .child(item.body.clone()),
+                                ),
                             )
                             .child(
                                 div()

@@ -70,7 +70,11 @@ impl Workspace {
         self.active.read(cx).active_item().cloned()
     }
 
-    fn find(&self, matches: impl Fn(&BoxedItem) -> bool, cx: &App) -> Option<(Entity<Pane>, usize)> {
+    fn find(
+        &self,
+        matches: impl Fn(&BoxedItem) -> bool,
+        cx: &App,
+    ) -> Option<(Entity<Pane>, usize)> {
         self.panes().into_iter().find_map(|pane| {
             let index = pane.read(cx).items().position(&matches)?;
             Some((pane, index))
@@ -219,7 +223,13 @@ impl Workspace {
         to.update(cx, |pane, cx| pane.focus_active(window, cx));
     }
 
-    fn split(&mut self, pane: &Entity<Pane>, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+    fn split(
+        &mut self,
+        pane: &Entity<Pane>,
+        side: Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(item) = pane.read(cx).active_item().map(|item| item.id()) else {
             return;
         };
@@ -236,7 +246,9 @@ impl Workspace {
         let Some(index) = panes.iter().position(|candidate| candidate == pane) else {
             return;
         };
-        let neighbour = panes.get(index + 1).or_else(|| panes.get(index.wrapping_sub(1)));
+        let neighbour = panes
+            .get(index + 1)
+            .or_else(|| panes.get(index.wrapping_sub(1)));
         if let Some(neighbour) = neighbour.cloned() {
             let items = pane.read(cx).items().map(|item| item.id()).collect();
             let end = neighbour.read(cx).len();
@@ -264,7 +276,11 @@ impl Workspace {
     ) -> AnyElement {
         let (axis, children, shares) = match tree {
             Tree::Leaf(pane) => return pane.clone().into_any_element(),
-            Tree::Split { axis, children, shares } => (*axis, children, shares),
+            Tree::Split {
+                axis,
+                children,
+                shares,
+            } => (*axis, children, shares),
         };
         let horizontal = axis == Axis::Horizontal;
         let mut container = div()
@@ -292,7 +308,10 @@ impl Workspace {
             let mut child_path = path.clone();
             child_path.push(index);
             if index > 0 {
-                let drag = DividerDrag { path: path.clone(), index: index - 1 };
+                let drag = DividerDrag {
+                    path: path.clone(),
+                    index: index - 1,
+                };
                 let reset = path.clone();
                 let grab = div()
                     .id(("divider", index))
@@ -300,8 +319,20 @@ impl Workspace {
                     .occlude()
                     .when_else(
                         horizontal,
-                        |this| this.top_0().bottom_0().left(px(-4.)).w(px(9.)).cursor_col_resize(),
-                        |this| this.left_0().right_0().top(px(-4.)).h(px(9.)).cursor_row_resize(),
+                        |this| {
+                            this.top_0()
+                                .bottom_0()
+                                .left(px(-4.))
+                                .w(px(9.))
+                                .cursor_col_resize()
+                        },
+                        |this| {
+                            this.left_0()
+                                .right_0()
+                                .top(px(-4.))
+                                .h(px(9.))
+                                .cursor_row_resize()
+                        },
                     )
                     .on_drag(drag, |_, _, _, cx| cx.new(|_| NoPreview))
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
@@ -314,13 +345,21 @@ impl Workspace {
                     .relative()
                     .flex_none()
                     .bg(theme::border())
-                    .when_else(horizontal, |this| this.w(px(1.)).h_full(), |this| this.h(px(1.)).w_full())
+                    .when_else(
+                        horizontal,
+                        |this| this.w(px(1.)).h_full(),
+                        |this| this.h(px(1.)).w_full(),
+                    )
                     // Painted after both neighbours, which would otherwise take its clicks.
                     .child(gpui::deferred(grab));
                 container = container.child(line);
             }
             let child = self.render_tree(child, child_path, cx);
-            let mut slot = div().min_w_0().min_h_0().overflow_hidden().flex_basis(relative(0.));
+            let mut slot = div()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .flex_basis(relative(0.));
             slot.style().flex_grow = Some(*share);
             slot.style().flex_shrink = Some(1.);
             container = container.child(if horizontal {
@@ -341,13 +380,19 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                this.active.clone().update(cx, |pane, cx| pane.close_active(window, cx))
+                this.active
+                    .clone()
+                    .update(cx, |pane, cx| pane.close_active(window, cx))
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
-                this.active.clone().update(cx, |pane, cx| pane.step(true, window, cx))
+                this.active
+                    .clone()
+                    .update(cx, |pane, cx| pane.step(true, window, cx))
             }))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
-                this.active.clone().update(cx, |pane, cx| pane.step(false, window, cx))
+                this.active
+                    .clone()
+                    .update(cx, |pane, cx| pane.step(false, window, cx))
             }))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                 this.split(&this.active.clone(), Side::Right, window, cx)
@@ -372,4 +417,3 @@ pub(crate) fn bind_keys(cx: &mut App) {
         ],
     );
 }
-

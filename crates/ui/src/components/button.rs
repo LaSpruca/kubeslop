@@ -168,7 +168,11 @@ impl IconButton {
 
 impl RenderOnce for IconButton {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let color = if self.active { theme::text() } else { theme::muted() };
+        let color = if self.active {
+            theme::text()
+        } else {
+            theme::muted()
+        };
         div()
             .id(self.id)
             .flex_none()

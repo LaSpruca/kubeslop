@@ -2,9 +2,8 @@ use std::{cmp::Ordering, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{
     AnyElement, App, Axis, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement,
-    MouseButton, ParentElement, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString,
-    Styled, Task, UniformListScrollHandle, Window, actions, div, point, prelude::*, px,
-    uniform_list,
+    MouseButton, ParentElement, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, Styled,
+    Task, UniformListScrollHandle, Window, actions, div, point, prelude::*, px, uniform_list,
 };
 use services_api::{Column, Tone};
 
@@ -25,7 +24,10 @@ use crate::{
     workspace::pane::Item,
 };
 
-actions!(table, [SelectNext, SelectPrevious, OpenSelected, FocusFilter]);
+actions!(
+    table,
+    [SelectNext, SelectPrevious, OpenSelected, FocusFilter]
+);
 
 const ROW_HEIGHT: f32 = 30.;
 const PADDING: f32 = 12.;
@@ -84,16 +86,25 @@ impl ResourceTable {
         cx: &mut Context<Self>,
     ) -> Self {
         let state = AppState::get(cx).clone();
-        let list = state.resources.update(cx, |resources, cx| resources.list(&key, cx));
+        let list = state
+            .resources
+            .update(cx, |resources, cx| resources.list(&key, cx));
         let filter_bar = cx.new(|cx| FilterBar::new(list.clone(), filters, window, cx));
         cx.observe(&list, |this, _, cx| this.prepare(cx)).detach();
-        cx.observe(&state.contexts, |this, _, cx| this.prepare(cx)).detach();
-        cx.subscribe(&filter_bar, |this, _, _: &FiltersChanged, cx| this.prepare(cx)).detach();
+        cx.observe(&state.contexts, |this, _, cx| this.prepare(cx))
+            .detach();
+        cx.subscribe(&filter_bar, |this, _, _: &FiltersChanged, cx| {
+            this.prepare(cx)
+        })
+        .detach();
         let mut table = Self {
             key,
             list,
             filter_bar,
-            sort: Sort { column: "Name".into(), descending: false },
+            sort: Sort {
+                column: "Name".into(),
+                descending: false,
+            },
             prepared: Rc::default(),
             prepare: None,
             stale: false,
@@ -112,7 +123,8 @@ impl ResourceTable {
     }
 
     pub fn set_filters(&mut self, filters: Filters, cx: &mut Context<Self>) {
-        self.filter_bar.update(cx, |bar, cx| bar.set_filters(filters, cx));
+        self.filter_bar
+            .update(cx, |bar, cx| bar.set_filters(filters, cx));
     }
 
     fn prepare(&mut self, cx: &mut Context<Self>) {
@@ -124,7 +136,11 @@ impl ResourceTable {
         let list = self.list.read(cx);
         let workloads = self.key == ListKey::Workloads;
         // Different kinds side by side only have the common columns in common.
-        let columns = if workloads { Vec::new() } else { list.columns() };
+        let columns = if workloads {
+            Vec::new()
+        } else {
+            list.columns()
+        };
         let entries = list.entries();
         let filters = self.filters(cx);
         let (sort, labels) = (self.sort.clone(), labels(cx));
@@ -149,7 +165,10 @@ impl ResourceTable {
         if self.sort.column == *column {
             self.sort.descending = !self.sort.descending;
         } else {
-            self.sort = Sort { column: column.clone(), descending: false };
+            self.sort = Sort {
+                column: column.clone(),
+                descending: false,
+            };
         }
         self.prepare(cx);
     }
@@ -184,7 +203,12 @@ impl ResourceTable {
         }
     }
 
-    fn pick_namespace(&mut self, event: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_namespace(
+        &mut self,
+        event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let item = |label: String, namespace: Option<Arc<str>>| {
             let bar = self.filter_bar.clone();
             PickerItem {
@@ -206,7 +230,12 @@ impl ResourceTable {
             )
             .collect();
         let picker = cx.new(|cx| Picker::new("Find a namespace", 280., items, window, cx));
-        overlays::show_popover(picker, event.position() + point(px(-20.), px(16.)), window, cx);
+        overlays::show_popover(
+            picker,
+            event.position() + point(px(-20.), px(16.)),
+            window,
+            cx,
+        );
     }
 
     fn row_menu(
@@ -242,7 +271,11 @@ impl ResourceTable {
         cx.notify();
     }
 
-    fn render_header(&self, prepared: &Prepared, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_header(
+        &self,
+        prepared: &Prepared,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let cells: Vec<_> = prepared
             .columns
             .iter()
@@ -261,7 +294,11 @@ impl ResourceTable {
                     .when(sorted, |this| this.text_color(theme::text()))
                     .child(div().truncate().child(column.name.clone()))
                     .when(sorted, |this| {
-                        let icon = if self.sort.descending { IconName::ArrowDown } else { IconName::ArrowUp };
+                        let icon = if self.sort.descending {
+                            IconName::ArrowDown
+                        } else {
+                            IconName::ArrowUp
+                        };
                         this.child(Icon::new(icon).size(11.))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.sort_by(&name, cx)))
@@ -312,7 +349,13 @@ impl ResourceTable {
                     .border_color(theme::row_border())
                     .when(changed, |this| this.bg(theme::accent().opacity(0.1)))
                     .when(selected, |this| this.bg(theme::selected()))
-                    .hover(|this| this.bg(if selected { theme::selected() } else { theme::hover() }))
+                    .hover(|this| {
+                        this.bg(if selected {
+                            theme::selected()
+                        } else {
+                            theme::hover()
+                        })
+                    })
                     .cursor_pointer()
                     .children(prepared.columns.iter().map(|column| {
                         cell(column).child(render_cell(&entry, column, &prepared.labels))
@@ -340,7 +383,10 @@ impl ResourceTable {
         if prepared.rows.is_empty() {
             let text = if contexts.selected(cx).is_empty() {
                 "Select a context on the left to connect to it.".to_string()
-            } else if list.is_loading() || self.prepare.is_some() || !list.has_feeds() && connecting(cx) {
+            } else if list.is_loading()
+                || self.prepare.is_some()
+                || !list.has_feeds() && connecting(cx)
+            {
                 return div()
                     .size_full()
                     .flex()
@@ -357,7 +403,12 @@ impl ResourceTable {
             };
             return empty(text).into_any_element();
         }
-        let width: f32 = prepared.columns.iter().map(|column| column.width).sum::<f32>() + 12.;
+        let width: f32 = prepared
+            .columns
+            .iter()
+            .map(|column| column.width)
+            .sum::<f32>()
+            + 12.;
         div()
             .relative()
             .size_full()
@@ -388,13 +439,23 @@ impl ResourceTable {
                     ),
             )
             .child(
-                div().absolute().top(px(31.)).bottom_0().right_0().w(px(10.)).child(scrollbar(
-                    &self.scroll.0.borrow().base_handle,
-                    &self.scrollbars.0,
-                    Axis::Vertical,
-                )),
+                div()
+                    .absolute()
+                    .top(px(31.))
+                    .bottom_0()
+                    .right_0()
+                    .w(px(10.))
+                    .child(scrollbar(
+                        &self.scroll.0.borrow().base_handle,
+                        &self.scrollbars.0,
+                        Axis::Vertical,
+                    )),
             )
-            .child(scrollbar(&self.horizontal, &self.scrollbars.1, Axis::Horizontal))
+            .child(scrollbar(
+                &self.horizontal,
+                &self.scrollbars.1,
+                Axis::Horizontal,
+            ))
             .into_any_element()
     }
 }
@@ -408,8 +469,16 @@ fn connecting(cx: &App) -> bool {
 }
 
 fn cell(column: &TableColumn) -> gpui::Div {
-    let cell = div().px(px(PADDING / 2. + 2.)).flex_none().w(px(column.width)).min_w_0();
-    if column.grows { cell.flex_grow(1.) } else { cell }
+    let cell = div()
+        .px(px(PADDING / 2. + 2.))
+        .flex_none()
+        .w(px(column.width))
+        .min_w_0();
+    if column.grows {
+        cell.flex_grow(1.)
+    } else {
+        cell
+    }
 }
 
 fn render_cell(entry: &Entry, column: &TableColumn, labels: &Labels) -> AnyElement {
@@ -426,7 +495,10 @@ fn render_cell(entry: &Entry, column: &TableColumn, labels: &Labels) -> AnyEleme
             Some((ready, wanted)) => pods_bar(ready, wanted).into_any_element(),
             None => div().into_any_element(),
         },
-        "Age" => small().text_color(theme::muted()).child(time::age(row.created)).into_any_element(),
+        "Age" => small()
+            .text_color(theme::muted())
+            .child(time::age(row.created))
+            .into_any_element(),
         "Type" | "Namespace" | "Cluster" => div()
             .truncate()
             .child(property(entry, &column.name, labels).into_owned())
@@ -447,21 +519,34 @@ fn prepare(
     workloads: bool,
 ) -> Prepared {
     let total = entries.len();
-    let mut rows: Vec<_> =
-        entries.into_iter().filter(|entry| filters.matches(entry, &labels)).collect();
+    let mut rows: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| filters.matches(entry, &labels))
+        .collect();
 
     // Compare keys worked out once rather than on every comparison.
-    let numeric = extra.iter().any(|column| column.numeric && column.name == *sort.column);
+    let numeric = extra
+        .iter()
+        .any(|column| column.numeric && column.name == *sort.column);
     let mut keys: HashMap<Arc<str>, SortKey> = rows
         .iter()
-        .map(|entry| (entry.row.uid.clone(), SortKey::new(entry, &sort.column, numeric, &labels)))
+        .map(|entry| {
+            (
+                entry.row.uid.clone(),
+                SortKey::new(entry, &sort.column, numeric, &labels),
+            )
+        })
         .collect();
     rows.sort_by(|a, b| {
         let order = match (keys.get(&a.row.uid), keys.get(&b.row.uid)) {
             (Some(a), Some(b)) => a.compare(b),
             _ => Ordering::Equal,
         };
-        let order = if sort.descending { order.reverse() } else { order };
+        let order = if sort.descending {
+            order.reverse()
+        } else {
+            order
+        };
         // Ties stay put between updates.
         order
             .then_with(|| a.row.object.name.cmp(&b.row.object.name))
@@ -470,7 +555,12 @@ fn prepare(
     keys.clear();
 
     let columns = columns(&rows, extra, &labels, workloads);
-    Prepared { rows, columns, total, labels }
+    Prepared {
+        rows,
+        columns,
+        total,
+        labels,
+    }
 }
 
 enum SortKey {
@@ -487,7 +577,11 @@ impl SortKey {
             "Age" => Self::Number(-(row.created as f64)),
             "Pods" => {
                 let (ready, wanted) = row.pods.unwrap_or((0, 0));
-                Self::Number(if wanted == 0 { -1. } else { f64::from(ready) / f64::from(wanted) })
+                Self::Number(if wanted == 0 {
+                    -1.
+                } else {
+                    f64::from(ready) / f64::from(wanted)
+                })
             }
             "Status" => Self::Status(row.status.tone, row.status.text.clone()),
             _ if numeric => Self::Number(entry.cell(column).parse().unwrap_or(f64::MIN)),
@@ -506,7 +600,12 @@ impl SortKey {
 }
 
 /// The columns worth showing for these rows, sized to what is in them.
-fn columns(rows: &[Entry], extra: Vec<Column>, labels: &Labels, workloads: bool) -> Vec<TableColumn> {
+fn columns(
+    rows: &[Entry],
+    extra: Vec<Column>,
+    labels: &Labels,
+    workloads: bool,
+) -> Vec<TableColumn> {
     let any = |test: &dyn Fn(&Entry) -> bool| rows.iter().any(test);
     let width = |name: &str, least: f32, most: f32, character: f32| {
         let longest = rows
@@ -538,7 +637,10 @@ fn columns(rows: &[Entry], extra: Vec<Column>, labels: &Labels, workloads: bool)
     }
     for extra in extra {
         let width = width(&extra.name, 70., 280., 7.6);
-        columns.push(TableColumn { numeric: extra.numeric, ..column(&extra.name, width) });
+        columns.push(TableColumn {
+            numeric: extra.numeric,
+            ..column(&extra.name, width)
+        });
     }
     if any(&|entry| !entry.row.object.namespace.is_empty()) {
         columns.push(column("Namespace", width("Namespace", 100., 220., 7.4)));
@@ -609,10 +711,10 @@ impl Render for ResourceTable {
                     .cursor_pointer()
                     .hover(|this| this.border_color(theme::faint()))
                     .child(
-                        div().max_w(px(180.)).truncate().child(
-                            namespace
-                                .map_or("All namespaces".into(), |name| SharedString::from(name)),
-                        ),
+                        div()
+                            .max_w(px(180.))
+                            .truncate()
+                            .child(namespace.map_or("All namespaces".into(), SharedString::from)),
                     )
                     .child(Icon::new(IconName::Chevron).size(10.).open(true))
                     .on_click(cx.listener(Self::pick_namespace)),
@@ -634,7 +736,9 @@ impl Render for ResourceTable {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(true, cx)))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(false, cx)))
-            .on_action(cx.listener(|this, _: &OpenSelected, window, cx| this.open_selected(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenSelected, window, cx| this.open_selected(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
                 window.focus(&this.filter_bar.focus_handle(cx), cx)
             }))
@@ -643,7 +747,14 @@ impl Render for ResourceTable {
             }))
             .child(toolbar)
             .children(error)
-            .child(div().flex_1().min_h_0().border_t_1().border_color(theme::border()).child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .child(body),
+            )
     }
 }
 
@@ -661,7 +772,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
             ("/", Box::new(FocusFilter)),
         ],
     );
-    editor::bind(cx, Some("Table"), vec![("secondary-f", Box::new(FocusFilter))]);
+    editor::bind(
+        cx,
+        Some("Table"),
+        vec![("secondary-f", Box::new(FocusFilter))],
+    );
 }
 
 #[cfg(test)]
@@ -694,14 +809,39 @@ mod tests {
 
     fn names(filters: &Filters, sort: &str, descending: bool) -> Vec<String> {
         let entries = vec![
-            entry("web-10", "shop", Status::new(Tone::Good, "Running"), "10", false),
-            entry("api-9", "shop", Status::new(Tone::Error, "CrashLoopBackOff"), "9", false),
-            entry("dns-100", "kube-system", Status::new(Tone::Good, "Running"), "100", true),
+            entry(
+                "web-10",
+                "shop",
+                Status::new(Tone::Good, "Running"),
+                "10",
+                false,
+            ),
+            entry(
+                "api-9",
+                "shop",
+                Status::new(Tone::Error, "CrashLoopBackOff"),
+                "9",
+                false,
+            ),
+            entry(
+                "dns-100",
+                "kube-system",
+                Status::new(Tone::Good, "Running"),
+                "100",
+                true,
+            ),
         ];
-        let sort = Sort { column: sort.to_string().into(), descending };
+        let sort = Sort {
+            column: sort.to_string().into(),
+            descending,
+        };
         let columns = vec![Column::number("Restarts")];
         let prepared = prepare(entries, columns, filters, &sort, Labels::new(), false);
-        prepared.rows.iter().map(|entry| entry.row.object.name.to_string()).collect()
+        prepared
+            .rows
+            .iter()
+            .map(|entry| entry.row.object.name.to_string())
+            .collect()
     }
 
     #[test]
@@ -709,8 +849,14 @@ mod tests {
         let mut filters = Filters::default();
         assert_eq!(names(&filters, "Name", false), ["api-9", "web-10"]);
         filters.chips[0].enabled = false;
-        assert_eq!(names(&filters, "Restarts", true), ["dns-100", "web-10", "api-9"]);
-        assert_eq!(names(&filters, "Status", false), ["api-9", "dns-100", "web-10"]);
+        assert_eq!(
+            names(&filters, "Restarts", true),
+            ["dns-100", "web-10", "api-9"]
+        );
+        assert_eq!(
+            names(&filters, "Status", false),
+            ["api-9", "dns-100", "web-10"]
+        );
         filters.chips.push(Filter::new("Status", "running"));
         filters.text = "WEB".into();
         assert_eq!(names(&filters, "Name", false), ["web-10"]);

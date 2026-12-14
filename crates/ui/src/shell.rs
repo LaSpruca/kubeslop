@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, Context, DragMoveEvent, Entity, FocusHandle, Focusable, Global,
-    IntoElement, ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds,
+    App, Bounds, Context, DragMoveEvent, Entity, FocusHandle, Focusable, Global, IntoElement,
+    ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds,
     WindowControlArea, WindowHandle, WindowOptions, actions, div, point, prelude::*, px, size,
 };
 use services_api::{Kind, ObjectRef, ServicesHandle};
@@ -92,7 +92,9 @@ pub fn window_options(cx: &App) -> WindowOptions {
 }
 
 pub fn open_window(cx: &mut App) -> gpui::Task<anyhow::Result<WindowHandle<Shell>>> {
-    cx.open_window(window_options(cx), |window, cx| cx.new(|cx| Shell::new(window, cx)))
+    cx.open_window(window_options(cx), |window, cx| {
+        cx.new(|cx| Shell::new(window, cx))
+    })
 }
 
 /// Every kind any selected cluster serves.
@@ -137,7 +139,10 @@ pub fn open_list(key: ListKey, chips: Option<Vec<Filter>>, window: &mut Window, 
         && let Some(item) = cx.global::<Navigator>().workspace.read(cx).active_item(cx)
         && let Ok(table) = item.view().downcast::<ResourceTable>()
     {
-        let filters = Filters { chips, ..Filters::default() };
+        let filters = Filters {
+            chips,
+            ..Filters::default()
+        };
         table.update(cx, |table, cx| table.set_filters(filters, cx));
     }
 }
@@ -207,15 +212,23 @@ impl Shell {
         let workspace = cx.new(|cx| Workspace::new(window, cx));
         let sidebar = cx.new(Sidebar::new);
         let overlays = Overlays::init(cx);
-        cx.set_global(Navigator { shell: cx.entity(), workspace: workspace.clone() });
+        cx.set_global(Navigator {
+            shell: cx.entity(),
+            workspace: workspace.clone(),
+        });
         let state = AppState::get(cx).clone();
-        cx.observe(&state.notifications, |_, _, cx| cx.notify()).detach();
-        cx.observe(&state.resources, |_, _, cx| cx.notify()).detach();
-        cx.observe(&state.settings, |_, _, cx| cx.notify()).detach();
-        cx.observe(&workspace, |this, _, cx| this.sync_sidebar(cx)).detach();
-        // The active pane changes tabs without its workspace knowing.
-        cx.on_focus_in(&workspace.focus_handle(cx), window, |this, _, cx| this.sync_sidebar(cx))
+        cx.observe(&state.notifications, |_, _, cx| cx.notify())
             .detach();
+        cx.observe(&state.resources, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&state.settings, |_, _, cx| cx.notify()).detach();
+        cx.observe(&workspace, |this, _, cx| this.sync_sidebar(cx))
+            .detach();
+        // The active pane changes tabs without its workspace knowing.
+        cx.on_focus_in(&workspace.focus_handle(cx), window, |this, _, cx| {
+            this.sync_sidebar(cx)
+        })
+        .detach();
         window
             .spawn(cx, async move |cx| {
                 cx.update(|window, cx| {
@@ -244,12 +257,16 @@ impl Shell {
                 None => ListKey::Workloads,
             }))
         });
-        self.sidebar.update(cx, |sidebar, cx| sidebar.set_current(current, cx));
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_current(current, cx));
     }
 
     fn toggle_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.drawer.take().is_some() {
-            AppState::get(cx).notifications.clone().update(cx, |store, cx| store.mark_read(cx));
+            AppState::get(cx)
+                .notifications
+                .clone()
+                .update(cx, |store, cx| store.mark_read(cx));
         } else {
             let drawer = cx.new(NotificationDrawer::new);
             cx.subscribe_in(&drawer, window, |this, _, _: &CloseDrawer, window, cx| {
@@ -267,15 +284,24 @@ impl Shell {
         }
         let items = palette_items(cx);
         let picker = cx.new(|cx| {
-            Picker::new("Go to a resource, kind, context or action…", 620., items, window, cx)
+            Picker::new(
+                "Go to a resource, kind, context or action…",
+                620.,
+                items,
+                window,
+                cx,
+            )
         });
         overlays::show_dialog(picker, window, cx);
     }
 
-    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_title_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let unread = AppState::get(cx).notifications.read(cx).unread();
-        let room_for_buttons =
-            AppState::get(cx).host.draws_title_bar() && !window.is_fullscreen();
+        let room_for_buttons = AppState::get(cx).host.draws_title_bar() && !window.is_fullscreen();
         // The fonts that ship with the app have no ⌘, and a browser offers no others.
         let native = !cfg!(target_family = "wasm");
         let mac = cx.platform_info().os == gpui::OperatingSystem::Mac;
@@ -287,7 +313,9 @@ impl Shell {
             .items_center()
             .gap_3()
             .px_3()
-            .when(room_for_buttons && cfg!(target_os = "macos"), |this| this.pl(px(80.)))
+            .when(room_for_buttons && cfg!(target_os = "macos"), |this| {
+                this.pl(px(80.))
+            })
             .bg(theme::panel())
             .border_b_1()
             .border_color(theme::border())
@@ -299,7 +327,11 @@ impl Shell {
                         }
                     })
             })
-            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("kubeslop"))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("kubeslop"),
+            )
             .child(
                 div()
                     .id("palette")
@@ -319,7 +351,12 @@ impl Shell {
                     .cursor_pointer()
                     .hover(|this| this.border_color(theme::faint()))
                     .child(Icon::new(IconName::Search).size(13.).color(theme::faint()))
-                    .child(div().flex_1().truncate().child("Go to resource, kind, context or action…"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .child("Go to resource, kind, context or action…"),
+                    )
                     .child(
                         div()
                             .px_1p5()
@@ -328,7 +365,13 @@ impl Shell {
                             .border_color(theme::border())
                             .text_size(px(11.))
                             .text_color(theme::muted())
-                            .child(if mac && native { "⌘K" } else if mac { "Cmd K" } else { "Ctrl K" }),
+                            .child(if mac && native {
+                                "⌘K"
+                            } else if mac {
+                                "Cmd K"
+                            } else {
+                                "Ctrl K"
+                            }),
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
             )
@@ -366,7 +409,9 @@ impl Shell {
                         )
                     })
                     .tooltip(tooltip("Notifications"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_notifications(window, cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_notifications(window, cx)),
+                    ),
             )
     }
 
@@ -392,9 +437,9 @@ impl Shell {
             .text_size(px(11.))
             .text_color(theme::muted())
             .children(settings_error.map(|error| {
-                div()
-                    .text_color(theme::warning())
-                    .child(format!("Settings could not be read, so changes are not saved: {error}"))
+                div().text_color(theme::warning()).child(format!(
+                    "Settings could not be read, so changes are not saved: {error}"
+                ))
             }))
             .child(div().flex_1())
             .when(loading, |this| this.child("Loading…"))
@@ -462,7 +507,11 @@ fn palette_items(cx: &App) -> Vec<PickerItem> {
             let place = if object.namespace.is_empty() {
                 contexts.label(&object.context, cx)
             } else {
-                format!("{} · {}", object.namespace, contexts.label(&object.context, cx))
+                format!(
+                    "{} · {}",
+                    object.namespace,
+                    contexts.label(&object.context, cx)
+                )
             };
             items.push(PickerItem {
                 label: object.name.to_string().into(),
@@ -494,9 +543,12 @@ impl Render for Shell {
             .unwrap_or(SIDEBAR_WIDTH)
             .clamp(180., (viewport.width.as_f32() * 0.5).max(180.));
         let set_width = |width: Option<f32>, cx: &mut App| {
-            AppState::get(cx).settings.clone().update(cx, |settings, cx| {
-                settings.update(cx, |settings| settings.sidebar_width = width)
-            })
+            AppState::get(cx)
+                .settings
+                .clone()
+                .update(cx, |settings, cx| {
+                    settings.update(cx, |settings| settings.sidebar_width = width)
+                })
         };
         let divider = div()
             .id("sidebar-divider")
@@ -540,7 +592,9 @@ impl Render for Shell {
             .text_size(px(13.))
             .line_height(px(18.))
             .text_color(theme::text())
-            .on_action(cx.listener(|this, _: &OpenPalette, window, cx| this.open_palette(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenPalette, window, cx| this.open_palette(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleNotifications, window, cx| {
                 this.toggle_notifications(window, cx)
             }))
@@ -555,7 +609,13 @@ impl Render for Shell {
                         let most = (event.bounds.size.width * 0.5).max(px(180.));
                         set_width(Some(width.clamp(px(180.), most).as_f32()), cx)
                     })
-                    .child(div().flex_none().w(px(width)).h_full().child(self.sidebar.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(width))
+                            .h_full()
+                            .child(self.sidebar.clone()),
+                    )
                     .child(
                         div()
                             .relative()
@@ -565,7 +625,13 @@ impl Render for Shell {
                             .bg(theme::border())
                             .child(gpui::deferred(divider)),
                     )
-                    .child(div().flex_1().min_w_0().h_full().child(self.workspace.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.workspace.clone()),
+                    ),
             )
             .child(status_bar)
             .children(drawer)
@@ -582,7 +648,6 @@ pub fn flush(cx: &mut App) {
         }
     });
 }
-
 
 /// Opens the window and ties the application's life to it.
 pub fn run(cx: &mut App) {

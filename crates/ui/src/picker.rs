@@ -94,13 +94,17 @@ impl Picker {
         let count = self.matches.len();
         if count > 0 {
             self.selected = (self.selected + if forward { 1 } else { count - 1 }) % count;
-            self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+            self.scroll
+                .scroll_to_item(self.selected, ScrollStrategy::Nearest);
             cx.notify();
         }
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let item = self.matches.get(self.selected).and_then(|index| self.items.get(*index));
+        let item = self
+            .matches
+            .get(self.selected)
+            .and_then(|index| self.items.get(*index));
         if let Some(item) = item {
             let handler = item.handler.clone();
             cx.emit(DismissEvent);
@@ -131,7 +135,13 @@ impl Picker {
                         .when(row == self.selected, |this| this.bg(theme::selected()))
                         .hover(|this| this.bg(theme::selected()))
                         .children(item.icon.map(Icon::new))
-                        .child(div().flex_none().max_w(px(320.)).truncate().child(item.label.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(320.))
+                                .truncate()
+                                .child(item.label.clone()),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -161,7 +171,9 @@ pub fn score(text: &str, query: &str) -> Option<i32> {
     let length = text.len() as i32;
     if let Some(at) = text.find(query) {
         let boundary = at == 0 || !text[..at].ends_with(char::is_alphanumeric);
-        return Some(1000 - length + if boundary { 300 } else { 0 } + if at == 0 { 200 } else { 0 });
+        return Some(
+            1000 - length + if boundary { 300 } else { 0 } + if at == 0 { 200 } else { 0 },
+        );
     }
     let mut score = 0;
     let mut rest = text.char_indices();
@@ -170,7 +182,13 @@ pub fn score(text: &str, query: &str) -> Option<i32> {
         let (at, _) = rest.find(|(_, character)| *character == wanted)?;
         let boundary = at == 0 || !text[..at].ends_with(char::is_alphanumeric);
         let follows = previous.is_some_and(|previous| previous + 1 == at);
-        score += if follows { 10 } else if boundary { 8 } else { -4 };
+        score += if follows {
+            10
+        } else if boundary {
+            8
+        } else {
+            -4
+        };
         previous = Some(at);
     }
     Some(score - length / 4)
@@ -186,7 +204,9 @@ impl Render for Picker {
             .flex_col()
             .on_action(cx.listener(|this, _: &editor::MoveDown, _, cx| this.step(true, cx)))
             .on_action(cx.listener(|this, _: &editor::MoveUp, _, cx| this.step(false, cx)))
-            .on_action(cx.listener(|this, _: &editor::Newline, window, cx| this.confirm(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &editor::Newline, window, cx| this.confirm(window, cx)),
+            )
             .on_action(cx.listener(|_, _: &editor::Escape, _, cx| cx.emit(DismissEvent)))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .child(
@@ -202,13 +222,21 @@ impl Render for Picker {
                     .child(self.query.clone()),
             )
             .child(if self.matches.is_empty() {
-                div().p_3().text_color(theme::muted()).child("Nothing matches").into_any_element()
-            } else {
-                uniform_list("matches", self.matches.len(), cx.processor(Self::render_rows))
-                    .track_scroll(&self.scroll)
-                    .m_1()
-                    .h(px(rows * ROW_HEIGHT))
+                div()
+                    .p_3()
+                    .text_color(theme::muted())
+                    .child("Nothing matches")
                     .into_any_element()
+            } else {
+                uniform_list(
+                    "matches",
+                    self.matches.len(),
+                    cx.processor(Self::render_rows),
+                )
+                .track_scroll(&self.scroll)
+                .m_1()
+                .h(px(rows * ROW_HEIGHT))
+                .into_any_element()
             })
     }
 }
@@ -220,12 +248,17 @@ mod tests {
     #[test]
     fn ranks_better_matches_higher() {
         let best = |query: &str, texts: &[&'static str]| {
-            let mut texts: Vec<_> =
-                texts.iter().filter_map(|text| Some((score(text, query)?, *text))).collect();
+            let mut texts: Vec<_> = texts
+                .iter()
+                .filter_map(|text| Some((score(text, query)?, *text)))
+                .collect();
             texts.sort_by_key(|(score, _)| -score);
             texts.into_iter().map(|(_, text)| text).collect::<Vec<_>>()
         };
-        assert_eq!(best("pod", &["my-pods", "pods", "tripods"]), ["pods", "my-pods", "tripods"]);
+        assert_eq!(
+            best("pod", &["my-pods", "pods", "tripods"]),
+            ["pods", "my-pods", "tripods"]
+        );
         assert_eq!(best("papi", &["payments-api", "cart"]), ["payments-api"]);
         assert_eq!(best("", &["b", "a"]).len(), 2);
     }

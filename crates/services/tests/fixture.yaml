@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+  annotations:
+    example.com/team: shop
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: web }
+  template:
+    metadata:
+      labels: { app: web }
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: web
+          image: rancher/mirrored-library-busybox:1.36.1
+          command: [sh, -c, "echo started; while true; do echo tick; sleep 1; done"]
+          resources:
+            requests: { cpu: 10m, memory: 8Mi }
+            limits: { memory: 64Mi }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly
+  namespace: shop
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: nightly
+              image: rancher/mirrored-library-busybox:1.36.1
+              command: ["true"]
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: login
+  namespace: shop
+stringData:
+  password: hunter2
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: baskets.shop.example.com
+spec:
+  group: shop.example.com
+  scope: Namespaced
+  names: { plural: baskets, singular: basket, kind: Basket }
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - { name: Size, type: integer, jsonPath: .spec.size }
+        - { name: Age, type: date, jsonPath: .metadata.creationTimestamp }
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                size: { type: integer, description: How much fits. }

@@ -189,32 +189,25 @@ impl Element for EditorElement {
         );
         window.set_cursor_style(CursorStyle::IBeam, &layout.hitbox);
 
-        window.with_content_mask(
-            Some(ContentMask {
-                bounds,
-                ..Default::default()
-            }),
-            |window| {
-                for (origin, number) in &layout.line_numbers {
-                    number
-                        .paint(
-                            *origin,
-                            layout.line_height,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        )
-                        .ok();
-                }
-                for (bounds, _, folded) in &layout.chevrons {
-                    paint_chevron(*bounds, *folded, style.muted, window);
-                }
-            },
-        );
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for (origin, number) in &layout.line_numbers {
+                number
+                    .paint(
+                        *origin,
+                        layout.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+            }
+            for (bounds, _, folded) in &layout.chevrons {
+                paint_chevron(*bounds, *folded, style.muted, window);
+            }
+        });
         let text_mask = ContentMask {
             bounds: layout.text_bounds,
-            ..Default::default()
         };
         window.with_content_mask(Some(text_mask), |window| {
             for quad in layout.backgrounds.drain(..) {
@@ -425,14 +418,15 @@ fn layout(
     } else {
         (widest + px(4.) - text_bounds.size.width).max(px(0.))
     };
-    if editor.reveal_caret && columns.is_none() {
-        if let Some((_, row, line)) = rows.iter().find(|(index, ..)| *index == caret_row) {
-            let x = line.x_for_index(caret.column.saturating_sub(row.columns.start));
-            if x < editor.scroll.x {
-                editor.scroll.x = x;
-            } else if x + px(4.) > editor.scroll.x + text_bounds.size.width {
-                editor.scroll.x = x + px(4.) - text_bounds.size.width;
-            }
+    if editor.reveal_caret
+        && columns.is_none()
+        && let Some((_, row, line)) = rows.iter().find(|(index, ..)| *index == caret_row)
+    {
+        let x = line.x_for_index(caret.column.saturating_sub(row.columns.start));
+        if x < editor.scroll.x {
+            editor.scroll.x = x;
+        } else if x + px(4.) > editor.scroll.x + text_bounds.size.width {
+            editor.scroll.x = x + px(4.) - text_bounds.size.width;
         }
     }
     editor.scroll.x = editor.scroll.x.clamp(px(0.), max_x);

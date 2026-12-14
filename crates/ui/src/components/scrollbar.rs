@@ -32,7 +32,10 @@ pub fn scrollbar(handle: &ScrollHandle, state: &ScrollbarState, axis: Axis) -> i
                 return;
             };
             let active = state.0.get().is_some() || hitbox.is_hovered(window);
-            let mut quad = fill(thumb, theme::muted().opacity(if active { 0.55 } else { 0.28 }));
+            let mut quad = fill(
+                thumb,
+                theme::muted().opacity(if active { 0.55 } else { 0.28 }),
+            );
             quad.corner_radii = Corners::all(px(4.));
             window.paint_quad(quad);
 

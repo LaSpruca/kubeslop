@@ -21,9 +21,9 @@ use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ParentElement, Pixels, Point as ScreenPoint, Render, SharedString, Styled,
-    Subscription, Task, Window, div, point, px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    ParentElement, Pixels, Point as ScreenPoint, Render, SharedString, Styled, Subscription, Task,
+    Window, div, point, px,
 };
 
 pub use actions::*;
