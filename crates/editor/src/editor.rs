@@ -27,7 +27,8 @@ use gpui::{
 };
 
 pub use actions::*;
-use assist::{Assist, CompletionMenu, Diagnostic, Hover};
+use assist::CompletionMenu;
+pub use assist::{Assist, Completion, Diagnostic, Hover, Severity};
 pub use buffer::{Buffer, Point, Selection};
 use display_map::DisplayMap;
 use element::{EditorElement, PositionMap};

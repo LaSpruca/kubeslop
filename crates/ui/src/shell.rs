@@ -25,6 +25,7 @@ use crate::{
         object_view::{self, ObjectView},
         resource_table::{self, ResourceTable},
         sidebar::Sidebar,
+        terminal_view, yaml_view,
     },
     workspace::{self, Workspace},
 };
@@ -61,6 +62,8 @@ pub fn init(services: ServicesHandle, host: Rc<dyn Host>, cx: &mut App) {
     overlays::bind_keys(cx);
     workspace::bind_keys(cx);
     resource_table::bind_keys(cx);
+    terminal_view::bind_keys(cx);
+    yaml_view::bind_keys(cx);
     editor::bind(
         cx,
         None,
@@ -107,14 +110,24 @@ pub fn kinds(cx: &App) -> Vec<Kind> {
     kinds
 }
 
-pub fn open_object(object: ObjectRef, window: &mut Window, cx: &mut App) {
-    let workspace = cx.global::<Navigator>().workspace.clone();
+pub fn workspace(cx: &App) -> Entity<Workspace> {
+    cx.global::<Navigator>().workspace.clone()
+}
+
+/// Opens an object in a tab, or goes to the one it already has.
+pub fn open_object(
+    object: ObjectRef,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<ObjectView>> {
+    let workspace = self::workspace(cx);
     let key = object_view::key(&object);
     workspace.update(cx, |workspace, cx| {
         workspace.open(&key, window, cx, |window, cx| {
             cx.new(|cx| ObjectView::new(object, window, cx))
-        })
-    });
+        });
+        workspace.active_item(cx)?.view().downcast().ok()
+    })
 }
 
 /// Goes to a list, replacing its filters when some are given.
@@ -132,7 +145,7 @@ pub fn open_list(key: ListKey, chips: Option<Vec<Filter>>, window: &mut Window, 
 /// Browsing reuses the tab that shows a list, the way a file tree reuses a preview, unless the
 /// user asks for a new one.
 pub fn navigate(to: Destination, new_tab: bool, window: &mut Window, cx: &mut App) {
-    let workspace = cx.global::<Navigator>().workspace.clone();
+    let workspace = self::workspace(cx);
     let key = match &to {
         Destination::Clusters => clusters::KEY.to_string(),
         Destination::List(key) => resource_table::key(key),
@@ -263,6 +276,8 @@ impl Shell {
         let unread = AppState::get(cx).notifications.read(cx).unread();
         let room_for_buttons =
             AppState::get(cx).host.draws_title_bar() && !window.is_fullscreen();
+        // The fonts that ship with the app have no ⌘, and a browser offers no others.
+        let native = !cfg!(target_family = "wasm");
         let mac = cx.platform_info().os == gpui::OperatingSystem::Mac;
         div()
             .id("title-bar")
@@ -313,7 +328,7 @@ impl Shell {
                             .border_color(theme::border())
                             .text_size(px(11.))
                             .text_color(theme::muted())
-                            .child(if mac { "⌘K" } else { "Ctrl K" }),
+                            .child(if mac && native { "⌘K" } else if mac { "Cmd K" } else { "Ctrl K" }),
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
             )
@@ -453,7 +468,9 @@ fn palette_items(cx: &App) -> Vec<PickerItem> {
                 label: object.name.to_string().into(),
                 detail: format!("{} · {place}", object.kind_name).into(),
                 icon: None,
-                handler: Rc::new(move |window, cx| open_object(object.clone(), window, cx)),
+                handler: Rc::new(move |window, cx| {
+                    open_object(object.clone(), window, cx);
+                }),
             });
         }
     }

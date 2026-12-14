@@ -5,7 +5,7 @@ use std::{
 };
 
 use futures::StreamExt as _;
-use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
+use gpui::{AppContext as _, Context, Entity, Task, WeakEntity};
 use services_api::{
     Column, Connection, ContextId, Event, KindId, ResourceQuery, Row, ServiceError,
     ServicesHandle, Topic,
@@ -92,7 +92,7 @@ impl ResourceStore {
     }
 
     /// One query against one cluster, as for the pods of a deployment.
-    pub fn query(&self, query: ResourceQuery, cx: &mut App) -> Entity<ResourceList> {
+    pub fn query(&self, query: ResourceQuery, cx: &mut Context<Self>) -> Entity<ResourceList> {
         let services = self.services.clone();
         cx.new(|cx| ResourceList::fixed(query, services, cx))
     }

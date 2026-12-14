@@ -3,12 +3,12 @@
 
 use std::{path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
-use gpui::{AnyWindowHandle, App, AppContext as _, HeadlessAppContext, Window, px, size};
+use gpui::{AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, Window, px, size};
 use services_api::{ContextId, KindId, ObjectRef};
 use ui::{
     demo::DemoServices,
     shell::{self, Shell},
-    stores::{AppState, resources::ListKey, settings::Host},
+    stores::{AppState, resources::{ListKey, ResourceList}, settings::Host},
 };
 
 struct DemoHost;
@@ -27,6 +27,7 @@ struct Screens {
     cx: HeadlessAppContext,
     window: AnyWindowHandle,
     directory: PathBuf,
+    pods: Option<Entity<ResourceList>>,
 }
 
 impl Screens {
@@ -34,6 +35,36 @@ impl Screens {
         self.cx.update_window(self.window, |_, window, cx| action(window, cx))?;
         self.settle(5);
         Ok(())
+    }
+
+    fn show_tab(&mut self, object: ObjectRef, tab: &str) -> anyhow::Result<()> {
+        self.act(|window, cx| {
+            if let Some(view) = shell::open_object(object, window, cx) {
+                ui::views::object_view::show_tab(&view, tab, window, cx);
+            }
+        })
+    }
+
+    fn first_pod(&mut self, app: &str) -> anyhow::Result<ObjectRef> {
+        self.cx
+            .update(|cx| {
+                let list = AppState::get(cx).resources.clone().update(cx, |resources, cx| {
+                    resources.list(&ListKey::kind("", "pods"), cx)
+                });
+                self.pods = Some(list);
+            });
+        self.settle(3);
+        let pods = self.pods.clone();
+        self.cx
+            .update(|cx| {
+                pods?
+                    .read(cx)
+                    .entries()
+                    .into_iter()
+                    .map(|entry| entry.row.object.clone())
+                    .find(|object| object.name.starts_with(app))
+            })
+            .ok_or_else(|| anyhow::anyhow!("no pod of {app}"))
     }
 
     fn settle(&mut self, seconds: u64) {
@@ -77,7 +108,7 @@ fn main() -> anyhow::Result<()> {
     let window = cx.open_window(size(px(1360.), px(860.)), |window, cx| {
         cx.new(|cx| Shell::new(window, cx))
     })?;
-    let mut screens = Screens { cx, window: window.into(), directory };
+    let mut screens = Screens { cx, window: window.into(), directory, pods: None };
     screens.settle(5);
     screens.save("workloads")?;
 
@@ -87,9 +118,16 @@ fn main() -> anyhow::Result<()> {
     screens.save("clusters")?;
 
     screens.act(|window, cx| {
-        shell::open_object(object("deployments", "apps", "Deployment", "checkout"), window, cx)
+        shell::open_object(object("deployments", "apps", "Deployment", "checkout"), window, cx);
     })?;
     screens.save("object")?;
+    for tab in ["YAML", "Events", "Logs"] {
+        screens.show_tab(object("deployments", "apps", "Deployment", "checkout"), tab)?;
+        screens.save(&format!("object-{}", tab.to_lowercase()))?;
+    }
+    let pod = screens.first_pod("checkout")?;
+    screens.show_tab(pod, "Shell")?;
+    screens.save("object-shell")?;
     screens.act(|window, cx| window.dispatch_action(Box::new(ui::workspace::SplitRight), cx))?;
     screens.save("split")?;
     screens.act(|window, cx| window.dispatch_action(Box::new(shell::OpenPalette), cx))?;

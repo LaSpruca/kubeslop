@@ -1,9 +1,812 @@
-use gpui::*;
-use services_api::ObjectRef;
-use crate::workspace::pane::Item;
-pub struct ObjectView { object: ObjectRef, focus: FocusHandle }
-pub fn key(object: &ObjectRef) -> String { format!("object:{}/{}/{}/{}", object.context, object.kind, object.namespace, object.name) }
-impl ObjectView { pub fn new(object: ObjectRef, _: &mut Window, cx: &mut Context<Self>) -> Self { Self { object, focus: cx.focus_handle() } } }
-impl Focusable for ObjectView { fn focus_handle(&self, _: &App) -> FocusHandle { self.focus.clone() } }
-impl Item for ObjectView { fn title(&self, _: &App) -> SharedString { self.object.name.to_string().into() } fn key(&self, _: &App) -> String { key(&self.object) } }
-impl Render for ObjectView { fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { div().track_focus(&self.focus).child("object") } }
+use std::sync::Arc;
+
+use futures::StreamExt as _;
+use gpui::{
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, IntoElement, ParentElement,
+    Render, ScrollHandle, SharedString, Styled, Task, Window, div, prelude::*, px, relative,
+};
+use services_api::{
+    Column, Event, KindId, ObjectDetail, ObjectRef, Request, ResourceQuery, ServiceError, Tone,
+    Topic,
+};
+
+use super::{
+    logs_view::LogsView, terminal_view::TerminalView, usage_charts::UsageCharts,
+    yaml_view::YamlView,
+};
+use crate::{
+    assets::IconName,
+    components::{
+        Button, ScrollbarState, banner, empty, pods_bar, scrollbar, section_title, spinner,
+        status_label, tag, tooltip,
+    },
+    overlays, shell,
+    stores::{
+        AppState,
+        resources::{Entry, ResourceList},
+    },
+    theme,
+    time::{age, format},
+    workspace::pane::Item,
+};
+
+const ROWS_SHOWN: usize = 50;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Overview,
+    Yaml,
+    Events,
+    Logs,
+    Shell,
+}
+
+/// Everything about one object, in a tab of its own.
+pub struct ObjectView {
+    object: ObjectRef,
+    detail: Option<Arc<ObjectDetail>>,
+    error: Option<ServiceError>,
+    deleted: bool,
+    tab: Tab,
+    pods: Option<(ResourceQuery, Entity<ResourceList>)>,
+    revisions: Option<Entity<ResourceList>>,
+    // Created when first looked at, then kept so that switching back loses nothing.
+    events: Option<Entity<ResourceList>>,
+    charts: Option<Entity<UsageCharts>>,
+    yaml: Option<Entity<YamlView>>,
+    logs: Option<Entity<LogsView>>,
+    terminal: Option<Entity<TerminalView>>,
+    action: Option<(&'static str, Task<()>)>,
+    action_error: Option<String>,
+    scroll: ScrollHandle,
+    scrollbar: ScrollbarState,
+    focus_handle: FocusHandle,
+    _updates: Task<()>,
+}
+
+pub fn key(object: &ObjectRef) -> String {
+    let ObjectRef { context, kind, namespace, name, .. } = object;
+    format!("object:{context}/{}/{}/{namespace}/{name}", kind.group, kind.plural)
+}
+
+impl ObjectView {
+    pub fn new(object: ObjectRef, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = AppState::get(cx).clone();
+        let mut events = state.services.subscribe(Topic::Object { object: object.clone() });
+        let updates = cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                if this.update(cx, |this, cx| this.receive(event, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let charts =
+            object.kind.runs_pods().then(|| cx.new(|cx| UsageCharts::new(object.clone(), cx)));
+        // For the cluster's display name, and for what the backend allows.
+        cx.observe(&state.contexts, |_, _, cx| cx.notify()).detach();
+        cx.observe(&state.capabilities, |_, _, cx| cx.notify()).detach();
+        Self {
+            object,
+            detail: None,
+            error: None,
+            deleted: false,
+            tab: Tab::Overview,
+            pods: None,
+            revisions: None,
+            events: None,
+            charts,
+            yaml: None,
+            logs: None,
+            terminal: None,
+            action: None,
+            action_error: None,
+            scroll: ScrollHandle::new(),
+            scrollbar: ScrollbarState::default(),
+            focus_handle: cx.focus_handle(),
+            _updates: updates,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn yaml(&self) -> Option<Entity<YamlView>> {
+        self.yaml.clone()
+    }
+
+    #[cfg(test)]
+    pub fn terminal(&self) -> Option<Entity<TerminalView>> {
+        self.terminal.clone()
+    }
+
+    fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Object(detail) => {
+                let detail = Arc::from(detail);
+                self.error = None;
+                self.deleted = false;
+                self.watch_related(&detail, cx);
+                if let Some(yaml) = &self.yaml {
+                    yaml.update(cx, |yaml, cx| yaml.update(detail.clone(), cx));
+                }
+                self.detail = Some(detail);
+            }
+            Event::ObjectDeleted => self.deleted = true,
+            Event::Failed(error) => self.error = Some(error),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn watch_related(&mut self, detail: &ObjectDetail, cx: &mut Context<Self>) {
+        let kind = &self.object.kind;
+        let resources = AppState::get(cx).resources.clone();
+        let query = |group: &str, plural: &str| ResourceQuery {
+            namespace: Some(self.object.namespace.to_string()).filter(|name| !name.is_empty()),
+            ..ResourceQuery::all(self.object.context.clone(), KindId::new(group, "v1", plural))
+        };
+        let pods = if kind.is("", "nodes") {
+            let fields = Some(format!("spec.nodeName={}", self.object.name));
+            Some(ResourceQuery { fields, ..query("", "pods") })
+        } else {
+            let labels = detail.pod_selector.clone();
+            labels.map(|labels| ResourceQuery { labels: Some(labels), ..query("", "pods") })
+        };
+        if let Some(pods) = pods
+            && self.pods.as_ref().is_none_or(|(current, _)| *current != pods)
+        {
+            let list = resources.update(cx, |resources, cx| resources.query(pods.clone(), cx));
+            cx.observe(&list, |_, _, cx| cx.notify()).detach();
+            self.pods = Some((pods, list));
+            if kind.is("apps", "deployments") {
+                let labels = detail.pod_selector.clone();
+                let sets = ResourceQuery { labels, ..query("apps", "replicasets") };
+                let list = resources.update(cx, |resources, cx| resources.query(sets, cx));
+                cx.observe(&list, |_, _, cx| cx.notify()).detach();
+                self.revisions = Some(list);
+            }
+        }
+    }
+
+    fn select(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.create_tab(window, cx);
+        let focus = match tab {
+            Tab::Yaml => self.yaml.as_ref().map(|view| view.focus_handle(cx)),
+            Tab::Logs => self.logs.as_ref().map(|view| view.focus_handle(cx)),
+            Tab::Shell => self.terminal.as_ref().map(|view| view.focus_handle(cx)),
+            Tab::Overview | Tab::Events => None,
+        };
+        window.focus(&focus.unwrap_or_else(|| self.focus_handle.clone()), cx);
+        cx.notify();
+    }
+
+    fn create_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.clone() else {
+            return;
+        };
+        let containers = |init: bool| -> Vec<String> {
+            let mut containers: Vec<_> =
+                detail.containers.iter().filter(|container| init || !container.init).collect();
+            containers.sort_by_key(|container| container.init);
+            containers.into_iter().map(|container| container.name.clone()).collect()
+        };
+        match self.tab {
+            Tab::Overview => {}
+            Tab::Yaml if self.yaml.is_none() => {
+                let yaml = cx.new(|cx| YamlView::new(detail, window, cx));
+                // The tab shows when there are unsaved changes.
+                cx.observe(&yaml, |_, _, cx| cx.notify()).detach();
+                self.yaml = Some(yaml);
+            }
+            Tab::Events if self.events.is_none() => {
+                let ObjectRef { context, namespace, name, kind_name, .. } = &self.object;
+                let query = ResourceQuery {
+                    namespace: Some(namespace.to_string()).filter(|name| !name.is_empty()),
+                    fields: Some(format!(
+                        "involvedObject.name={name},involvedObject.kind={kind_name}"
+                    )),
+                    ..ResourceQuery::all(context.clone(), KindId::new("", "v1", "events"))
+                };
+                let list = AppState::get(cx)
+                    .resources
+                    .clone()
+                    .update(cx, |resources, cx| resources.query(query, cx));
+                cx.observe(&list, |_, _, cx| cx.notify()).detach();
+                self.events = Some(list);
+            }
+            Tab::Logs if self.logs.is_none() => {
+                let object = self.object.clone();
+                self.logs = Some(cx.new(|cx| LogsView::new(object, containers(true), window, cx)));
+            }
+            Tab::Shell if self.terminal.is_none() => {
+                let object = self.object.clone();
+                self.terminal =
+                    Some(cx.new(|cx| TerminalView::new(object, containers(false), window, cx)));
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs a change, reporting failure both here and in the notifications, since the tab may
+    /// be gone by the time it fails.
+    fn perform(&mut self, name: &'static str, request: Request, cx: &mut Context<Self>) {
+        let state = AppState::get(cx).clone();
+        let result = state.services.request(request);
+        let title = format!("{name} failed for {}", self.object.name);
+        self.action_error = None;
+        let task = cx.spawn(async move |this, cx| {
+            let error = result.await.err().map(|error| error.message);
+            this.update(cx, |this, cx| {
+                this.action = None;
+                this.action_error = error.clone();
+                cx.notify();
+            })
+            .ok();
+            if let Some(error) = error {
+                state.notifications.update(cx, |notifications, cx| {
+                    notifications.push(Tone::Error, title, error, cx)
+                });
+            }
+        });
+        self.action = Some((name, task));
+        cx.notify();
+    }
+
+    fn render_actions(&self, detail: &ObjectDetail, cx: &mut Context<Self>) -> Vec<Button> {
+        let kind = &self.object.kind;
+        let label = AppState::get(cx).contexts.read(cx).label(&self.object.context, cx);
+        let place = match &*self.object.namespace {
+            "" => label,
+            namespace => format!("{namespace} on {label}"),
+        };
+        let busy = self.action.as_ref().map(|(name, _)| *name);
+        let button = |name: &'static str, icon: IconName| {
+            Button::new(name, name).icon(icon).busy(busy == Some(name)).disabled(busy.is_some())
+        };
+        let mut buttons = Vec::new();
+        let name = self.object.name.clone();
+        if let Some(replicas) = detail.replicas.filter(|_| kind.scalable()) {
+            let (name, place) = (name.clone(), place.clone());
+            buttons.push(button("Scale", IconName::SplitDown).on_click(cx.listener(
+                move |_, _, window, cx| {
+                    let this = cx.entity();
+                    overlays::prompt(
+                        format!("Scale {name}"),
+                        format!("How many pods should run in {place}? Now {replicas}."),
+                        "Scale",
+                        &replicas.to_string(),
+                        window,
+                        cx,
+                        move |value, _, cx| {
+                            this.update(cx, |this, cx| match value.trim().parse() {
+                                Ok(replicas) => {
+                                    let object = this.object.clone();
+                                    this.perform("Scale", Request::Scale { object, replicas }, cx)
+                                }
+                                Err(_) => {
+                                    this.action_error =
+                                        Some(format!("\"{value}\" is not a number of pods"));
+                                    cx.notify();
+                                }
+                            })
+                        },
+                    );
+                },
+            )));
+        }
+        if kind.restartable() {
+            let (name, place) = (name.clone(), place.clone());
+            buttons.push(button("Restart", IconName::Restart).on_click(cx.listener(
+                move |_, _, window, cx| {
+                    let this = cx.entity();
+                    overlays::confirm(
+                        format!("Restart {name}?"),
+                        format!("Every pod in {place} is replaced, following its update strategy."),
+                        "Restart",
+                        window,
+                        cx,
+                        move |_, cx| {
+                            this.update(cx, |this, cx| {
+                                let object = this.object.clone();
+                                this.perform("Restart", Request::Restart { object }, cx)
+                            })
+                        },
+                    );
+                },
+            )));
+        }
+        if let Some(suspended) = detail.suspended {
+            let (name, icon) = match suspended {
+                true => ("Resume", IconName::Power),
+                false => ("Suspend", IconName::Pause),
+            };
+            buttons.push(button(name, icon).on_click(cx.listener(move |this, _, _, cx| {
+                let object = this.object.clone();
+                this.perform(name, Request::SetSuspended { object, suspended: !suspended }, cx)
+            })));
+        }
+        if let Some(cordoned) = detail.unschedulable {
+            let (name, icon) = match cordoned {
+                true => ("Uncordon", IconName::Power),
+                false => ("Cordon", IconName::Pause),
+            };
+            buttons.push(button(name, icon).on_click(cx.listener(move |this, _, _, cx| {
+                let object = this.object.clone();
+                this.perform(name, Request::SetCordoned { object, cordoned: !cordoned }, cx)
+            })));
+        }
+        let kind_name = self.object.kind_name.clone();
+        buttons.push(button("Delete", IconName::Trash).danger().on_click(cx.listener(
+            move |_, _, window, cx| {
+                let this = cx.entity();
+                overlays::confirm(
+                    format!("Delete {name}?"),
+                    format!("This removes the {kind_name} from {place}. It can't be undone."),
+                    "Delete",
+                    window,
+                    cx,
+                    move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            let object = this.object.clone();
+                            this.perform("Delete", Request::Delete { object }, cx)
+                        })
+                    },
+                );
+            },
+        )));
+        buttons
+    }
+
+    fn render_overview(&self, detail: &ObjectDetail, cx: &mut Context<Self>) -> AnyElement {
+        let row = &detail.row;
+        let fact = |label: &str, value: AnyElement| {
+            div()
+                .flex()
+                .gap_3()
+                .py_0p5()
+                .child(div().flex_none().w(px(130.)).text_color(theme::muted()).child(label.to_string()))
+                .child(div().flex_1().min_w_0().child(value))
+        };
+        let text = |value: String| div().child(value).into_any_element();
+        let label = AppState::get(cx).contexts.read(cx).label(&self.object.context, cx);
+
+        let mut facts = vec![fact("Cluster", text(label))];
+        if !self.object.namespace.is_empty() {
+            facts.push(fact("Namespace", text(self.object.namespace.to_string())));
+        }
+        let created = format!("{} ({} ago)", format(row.created, "%e %b %Y, %H:%M"), age(row.created));
+        facts.push(fact("Created", text(created.trim_start().to_string())));
+        if let Some((ready, wanted)) = row.pods {
+            facts.push(fact("Pods ready", pods_bar(ready, wanted).into_any_element()));
+        }
+        for (column, cell) in detail.columns.iter().zip(&row.cells) {
+            if !cell.is_empty() {
+                facts.push(fact(&column.name, text(cell.clone())));
+            }
+        }
+        for (name, value) in &detail.facts {
+            facts.push(fact(name, text(value.clone())));
+        }
+        if !detail.owners.is_empty() {
+            let owners = detail.owners.iter().enumerate().map(|(index, owner)| {
+                object_link(index, owner.clone(), format!("{} {}", owner.kind_name, owner.name))
+            });
+            facts.push(fact("Owned by", div().flex().flex_wrap().gap_2().children(owners).into_any_element()));
+        }
+        let tags = |values: Vec<String>| {
+            div().flex().flex_wrap().gap_1().children(values.into_iter().map(|value| {
+                tag(value).max_w_full().truncate()
+            }))
+        };
+        if !detail.labels.is_empty() {
+            let labels = detail.labels.iter().map(|(key, value)| format!("{key}={value}"));
+            facts.push(fact("Labels", tags(labels.collect()).into_any_element()));
+        }
+        if !detail.annotations.is_empty() {
+            let annotations = detail.annotations.iter().enumerate().map(|(index, (key, value))| {
+                let line = format!("{key}={value}");
+                div()
+                    .id(index)
+                    .truncate()
+                    .font_family(theme::MONO)
+                    .text_size(px(11.))
+                    .text_color(theme::muted())
+                    .child(line.replace('\n', " "))
+                    .tooltip(tooltip(line.chars().take(1500).collect::<String>()))
+            });
+            facts.push(fact("Annotations", div().children(annotations).into_any_element()));
+        }
+        if !detail.data_keys.is_empty() {
+            facts.push(fact("Keys", tags(detail.data_keys.clone()).into_any_element()));
+        }
+
+        let mut sections = vec![div().children(facts)];
+        if let Some(charts) = &self.charts {
+            sections.push(section("Usage").child(charts.clone()));
+        }
+        if let Some((_, pods)) = &self.pods {
+            let pods = pods.read(cx);
+            let mut entries = pods.entries();
+            // Trouble first.
+            entries.sort_by(|a, b| {
+                (a.row.status.tone, &a.row.object.name).cmp(&(b.row.status.tone, &b.row.object.name))
+            });
+            let title = format!("Pods ({})", entries.len());
+            sections.push(section(title).child(if pods.is_loading() {
+                loading()
+            } else if entries.is_empty() {
+                div().text_color(theme::muted()).child("None")
+            } else {
+                rows_table("pods", &entries, &pods.columns(), true)
+            }));
+        }
+        if let Some(revisions) = &self.revisions {
+            let revisions = revisions.read(cx);
+            let number = |entry: &Entry| entry.cell("Revision").parse::<i64>().unwrap_or(0);
+            // Old ones are kept for rollbacks but run nothing.
+            let mut entries: Vec<_> = revisions
+                .entries()
+                .into_iter()
+                .filter(|entry| entry.row.pods.is_none_or(|(_, wanted)| wanted > 0))
+                .collect();
+            entries.sort_by_key(|entry| std::cmp::Reverse(number(entry)));
+            if !entries.is_empty() {
+                sections.push(
+                    section("Active revisions")
+                        .child(rows_table("revisions", &entries, &revisions.columns(), true)),
+                );
+            }
+        }
+        if !detail.containers.is_empty() {
+            let rows = detail.containers.iter().map(|container| {
+                let amount = |amount: Option<f64>, memory: bool| match amount {
+                    None => "–".to_string(),
+                    Some(amount) if memory => format!("{:.0} MiB", amount / 1_048_576.),
+                    Some(amount) => format!("{amount}"),
+                };
+                let pair = |request, limit, memory| {
+                    format!("{} / {}", amount(request, memory), amount(limit, memory))
+                };
+                let name = match container.init {
+                    true => format!("{} (init)", container.name),
+                    false => container.name.clone(),
+                };
+                table_row()
+                    .child(cell(1.2).child(name))
+                    .child(cell(1.).children(container.status.as_ref().map(status_label)))
+                    .child(cell(3.).font_family(theme::MONO).child(container.image.clone()))
+                    .child(cell(1.).child(container.ports.join(", ")))
+                    .child(cell(1.).child(pair(container.cpu_request, container.cpu_limit, false)))
+                    .child(cell(1.2).child(pair(container.memory_request, container.memory_limit, true)))
+                    .child(cell(0.6).when(self.object.kind.is("", "pods"), |this| {
+                        this.child(container.restarts.to_string())
+                    }))
+            });
+            let header = table_header(&[
+                ("Name", 1.2),
+                ("Status", 1.),
+                ("Image", 3.),
+                ("Ports", 1.),
+                ("CPU request / limit", 1.),
+                ("Memory request / limit", 1.2),
+                ("Restarts", 0.6),
+            ]);
+            sections.push(section("Containers").child(table().child(header).children(rows)));
+        }
+        if !detail.conditions.is_empty() {
+            let rows = detail.conditions.iter().map(|condition| {
+                table_row()
+                    .child(cell(1.2).child(condition.name.clone()))
+                    .child(
+                        cell(0.5)
+                            .text_color(theme::tone(condition.tone))
+                            .child(if condition.holds { "True" } else { "False" }),
+                    )
+                    .child(cell(1.2).child(condition.reason.clone()))
+                    .child(
+                        div()
+                            .id(SharedString::from(condition.name.clone()))
+                            .flex_basis(relative(0.))
+                            .flex_grow(3.)
+                            .min_w_0()
+                            .truncate()
+                            .child(condition.message.clone())
+                            .tooltip(tooltip(condition.message.clone())),
+                    )
+                    .child(cell(0.5).child(age(condition.since)))
+            });
+            let header = table_header(&[
+                ("Condition", 1.2),
+                ("Holds", 0.5),
+                ("Reason", 1.2),
+                ("Message", 3.),
+                ("Since", 0.5),
+            ]);
+            sections.push(section("Conditions").child(table().child(header).children(rows)));
+        }
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("overview")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_6()
+                    .children(sections.into_iter().map(|section| section.flex_none())),
+            )
+            .child(scrollbar(&self.scroll, &self.scrollbar, gpui::Axis::Vertical))
+            .into_any_element()
+    }
+
+    fn render_events(&self, cx: &App) -> AnyElement {
+        let Some(events) = self.events.as_ref().map(|events| events.read(cx)) else {
+            return loading().into_any_element();
+        };
+        if let Some((_, error)) = events.errors().into_iter().next() {
+            return banner(Tone::Error, error.message).into_any_element();
+        }
+        if events.is_loading() {
+            return loading().p_4().into_any_element();
+        }
+        let mut entries = events.entries();
+        if entries.is_empty() {
+            let text = "No recent events. Clusters usually keep them for an hour.";
+            return empty(text).into_any_element();
+        }
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.row.created));
+        let rows = entries.iter().map(|entry| {
+            let tone = entry.row.status.tone;
+            div()
+                .flex()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(theme::row_border())
+                .child(div().flex_none().w(px(50.)).text_color(theme::muted()).child(age(entry.row.created)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(160.))
+                        .text_color(if tone == Tone::Warning { theme::warning() } else { theme::text() })
+                        .child(entry.cell("Reason").to_string()),
+                )
+                .child(div().flex_1().min_w_0().child(entry.cell("Message").to_string()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::faint())
+                        .children(Some(entry.cell("Count")).filter(|count| !matches!(*count, "" | "0" | "1")).map(|count| format!("×{count}"))),
+                )
+        });
+        div().id("events").flex_1().min_h_0().overflow_y_scroll().children(rows).into_any_element()
+    }
+}
+
+fn section(title: impl Into<SharedString>) -> Div {
+    div().child(section_title(title).mb_2())
+}
+
+fn loading() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_color(theme::muted())
+        .child(spinner(12.))
+        .child("Loading…")
+}
+
+fn table() -> Div {
+    div().border_1().border_color(theme::border()).rounded_lg().overflow_hidden().text_size(px(12.))
+}
+
+fn table_row() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .h(px(28.))
+        .border_t_1()
+        .border_color(theme::row_border())
+}
+
+fn table_header(columns: &[(&'static str, f32)]) -> Div {
+    table_row()
+        .border_t_0()
+        .bg(theme::panel())
+        .text_color(theme::muted())
+        .children(columns.iter().map(|(name, width)| cell(*width).child(*name)))
+}
+
+fn cell(width: f32) -> Div {
+    div().flex_basis(relative(0.)).flex_grow(width).min_w_0().truncate()
+}
+
+fn object_link(
+    id: impl Into<gpui::ElementId>,
+    object: ObjectRef,
+    text: impl Into<SharedString>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .truncate()
+        .text_color(theme::accent())
+        .cursor_pointer()
+        .hover(|this| this.underline())
+        .child(text.into())
+        .on_click(move |_, window, cx| {
+            shell::open_object(object.clone(), window, cx);
+        })
+}
+
+fn rows_table(id: &'static str, entries: &[Entry], columns: &[Column], show_status: bool) -> Div {
+    let width = |column: &Column| if column.numeric { 0.6 } else { 1.4 };
+    let header = table_row()
+        .border_t_0()
+        .bg(theme::panel())
+        .text_color(theme::muted())
+        .child(cell(2.2).child("Name"))
+        .when(show_status, |this| this.child(cell(1.).child("Status")))
+        .children(columns.iter().map(|column| cell(width(column)).child(column.name.clone())))
+        .child(cell(0.5).child("Age"));
+    let hidden = entries.len().saturating_sub(ROWS_SHOWN);
+    table()
+        .child(header)
+        .children(entries.iter().take(ROWS_SHOWN).enumerate().map(|(index, entry)| {
+            let object = entry.row.object.clone();
+            let name = object.name.to_string();
+            table_row()
+                .child(cell(2.2).child(object_link((id, index), object, name)))
+                .when(show_status, |this| this.child(cell(1.).child(status_label(&entry.row.status))))
+                .children(
+                    columns.iter().map(|column| cell(width(column)).child(entry.cell(&column.name).to_string())),
+                )
+                .child(cell(0.5).child(age(entry.row.created)))
+        }))
+        .when(hidden > 0, |this| {
+            this.child(table_row().text_color(theme::muted()).child(format!("and {hidden} more")))
+        })
+}
+
+impl Focusable for ObjectView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Item for ObjectView {
+    fn title(&self, _: &App) -> SharedString {
+        SharedString::from(self.object.name.clone())
+    }
+
+    fn tag(&self, _: &App) -> Option<SharedString> {
+        Some(SharedString::from(self.object.kind_name.clone()))
+    }
+
+    fn tooltip(&self, cx: &App) -> SharedString {
+        let ObjectRef { context, kind_name, namespace, name, .. } = &self.object;
+        let label = AppState::get(cx).contexts.read(cx).label(context, cx);
+        match &**namespace {
+            "" => format!("{kind_name} {name}\n{label}"),
+            namespace => format!("{kind_name} {name}\n{namespace} on {label}"),
+        }
+        .into()
+    }
+
+    fn key(&self, _: &App) -> String {
+        key(&self.object)
+    }
+
+    fn has_unsaved_changes(&self, cx: &App) -> bool {
+        self.yaml.as_ref().is_some_and(|yaml| yaml.read(cx).has_unsaved_changes(cx))
+    }
+}
+
+impl Render for ObjectView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.create_tab(window, cx);
+        let page = div().size_full().flex().flex_col().track_focus(&self.focus_handle);
+        let Some(detail) = self.detail.clone() else {
+            return page.child(match (&self.error, self.deleted) {
+                (Some(error), _) => empty(error.message.clone()),
+                (None, true) => empty("This object no longer exists."),
+                (None, false) => empty("Loading…"),
+            });
+        };
+        let capabilities = *AppState::get(cx).capabilities.read(cx);
+        let kind = &self.object.kind;
+        let mut tabs = vec![(Tab::Overview, "Overview"), (Tab::Yaml, "YAML"), (Tab::Events, "Events")];
+        if kind.runs_pods() {
+            tabs.push((Tab::Logs, "Logs"));
+        }
+        if kind.is("", "pods") && capabilities.shell {
+            tabs.push((Tab::Shell, "Shell"));
+        }
+        let unsaved = self.has_unsaved_changes(cx);
+        let actions = match capabilities.edit && !self.deleted {
+            true => self.render_actions(&detail, cx),
+            false => Vec::new(),
+        };
+        let header = div()
+            .flex_none()
+            .px_4()
+            .pt_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(18.))
+                    .line_height(px(26.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(SharedString::from(self.object.name.clone())),
+            )
+            .child(status_label(&detail.row.status).flex_none())
+            .child(div().flex_1())
+            .child(div().flex_none().flex().gap_2().children(actions));
+        let bar = div()
+            .flex_none()
+            .px_4()
+            .mt_2()
+            .flex()
+            .gap_5()
+            .border_b_1()
+            .border_color(theme::border())
+            .children(tabs.into_iter().map(|(tab, label)| {
+                let on = self.tab == tab;
+                div()
+                    .id(label)
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .py_1p5()
+                    .border_b_2()
+                    .border_color(if on { theme::accent() } else { gpui::transparent_black() })
+                    .text_color(if on { theme::text() } else { theme::muted() })
+                    .cursor_pointer()
+                    .hover(|this| this.text_color(theme::text()))
+                    .child(label)
+                    .when(tab == Tab::Yaml && unsaved, |this| {
+                        this.child(div().size(px(6.)).rounded_full().bg(theme::accent()))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
+            }));
+        let body = match self.tab {
+            Tab::Overview => self.render_overview(&detail, cx),
+            Tab::Events => self.render_events(cx),
+            Tab::Yaml => div().flex_1().min_h_0().children(self.yaml.clone()).into_any_element(),
+            Tab::Logs => div().flex_1().min_h_0().children(self.logs.clone()).into_any_element(),
+            Tab::Shell => div().flex_1().min_h_0().children(self.terminal.clone()).into_any_element(),
+        };
+        page.child(header)
+            .child(bar)
+            .when(self.deleted, |this| {
+                this.child(banner(Tone::Warning, "This object was deleted. This is its last known state."))
+            })
+            .children(self.error.as_ref().map(|error| banner(Tone::Error, error.message.clone())))
+            .children(self.action_error.clone().map(|error| banner(Tone::Error, error)))
+            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+    }
+}
+
+#[doc(hidden)]
+pub fn show_tab(view: &Entity<ObjectView>, name: &str, window: &mut Window, cx: &mut App) {
+    let tab = match name {
+        "YAML" => Tab::Yaml,
+        "Events" => Tab::Events,
+        "Logs" => Tab::Logs,
+        "Shell" => Tab::Shell,
+        _ => Tab::Overview,
+    };
+    view.update(cx, |view, cx| view.select(tab, window, cx));
+}

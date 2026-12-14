@@ -1,0 +1,648 @@
+//! What a cluster's JSON schema says about a manifest: completions, documentation, mistakes.
+//!
+//! Positions come from a line scanner rather than a YAML parser, because a manifest is mostly
+//! looked at while it is half typed and a parser has nothing to say about those.
+
+use std::{collections::HashMap, ops::Range, rc::Rc};
+
+use editor::{Assist, Completion, Diagnostic, Hover, Severity};
+use gpui::{App, Task};
+use ropey::Rope;
+use serde_json::Value;
+
+use crate::picker::score;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Step {
+    Key(String),
+    Item(usize),
+}
+
+#[derive(Debug)]
+struct Node {
+    path: Vec<Step>,
+    /// Empty for a plain list item.
+    key: Range<usize>,
+    value: Range<usize>,
+}
+
+enum Frame {
+    Mapping { indent: usize, key: String },
+    Sequence { indent: usize, index: usize },
+}
+
+impl Frame {
+    fn indent(&self) -> usize {
+        match self {
+            Self::Mapping { indent, .. } | Self::Sequence { indent, .. } => *indent,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Scanner {
+    frames: Vec<Frame>,
+    nodes: Vec<Node>,
+    problems: Vec<Diagnostic>,
+    /// The indentation of the key whose block text is being skipped.
+    block: Option<usize>,
+    /// The indentation of the last key or item with a plain value, which may span lines.
+    plain: Option<usize>,
+    /// Brackets or quotes still open from an earlier line.
+    open: Option<Flow>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Flow {
+    depth: usize,
+    quote: Option<char>,
+}
+
+impl Flow {
+    fn is_open(self) -> bool {
+        self.depth > 0 || self.quote.is_some()
+    }
+
+    fn scan(mut self, text: &str) -> Self {
+        let mut characters = text.chars().peekable();
+        while let Some(character) = characters.next() {
+            match (self.quote, character) {
+                (Some('"'), '\\') => {
+                    characters.next();
+                }
+                (Some('\''), '\'') if characters.peek() == Some(&'\'') => {
+                    characters.next();
+                }
+                (Some(quote), _) if quote == character => self.quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => self.quote = Some(character),
+                (None, '[' | '{') => self.depth += 1,
+                (None, ']' | '}') => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        self
+    }
+}
+
+impl Scanner {
+    fn path(&self) -> Vec<Step> {
+        self.frames
+            .iter()
+            .map(|frame| match frame {
+                Frame::Mapping { key, .. } => Step::Key(key.clone()),
+                Frame::Sequence { index, .. } => Step::Item(*index),
+            })
+            .collect()
+    }
+
+    fn enter_item(&mut self, at: usize) {
+        while self.frames.last().is_some_and(|frame| frame.indent() > at) {
+            self.frames.pop();
+        }
+        match self.frames.last_mut() {
+            Some(Frame::Sequence { indent, index }) if *indent == at => *index += 1,
+            _ => self.frames.push(Frame::Sequence { indent: at, index: 0 }),
+        }
+    }
+
+    fn enter_key(&mut self, at: usize, name: &str) {
+        while self.frames.last().is_some_and(|frame| {
+            frame.indent() > at
+                || matches!(frame, Frame::Sequence { indent, .. } if *indent == at)
+        }) {
+            self.frames.pop();
+        }
+        match self.frames.last_mut() {
+            Some(Frame::Mapping { indent, key }) if *indent == at => *key = name.to_string(),
+            _ => self.frames.push(Frame::Mapping { indent: at, key: name.to_string() }),
+        }
+    }
+
+    /// Consumes `- ` markers, returning where the rest of the line starts.
+    fn enter_items(&mut self, line: &str, mut at: usize) -> usize {
+        while line[at..].starts_with("- ") || &line[at..] == "-" {
+            self.enter_item(at);
+            at += 1;
+            at += line[at..].len() - line[at..].trim_start_matches(' ').len();
+        }
+        at
+    }
+
+    fn line(&mut self, line: &str, offset: usize) {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let content = line.trim();
+        if let Some(block) = self.block {
+            if content.is_empty() || indent > block {
+                return;
+            }
+            self.block = None;
+        }
+        if let Some(open) = self.open {
+            let open = open.scan(content);
+            self.open = open.is_open().then_some(open);
+            return;
+        }
+        if content.is_empty() || content.starts_with('#') || content.starts_with('%') {
+            return;
+        }
+        if content == "---" || content == "..." {
+            self.frames.clear();
+            return;
+        }
+        let trimmed = line.trim_end();
+        let start = self.enter_items(trimmed, indent);
+        let is_item = start > indent;
+        let rest = &trimmed[start..];
+        let value = match split_key(rest) {
+            Some((name, key, value)) => {
+                self.enter_key(start, name);
+                let value = strip_comment(rest, value);
+                self.nodes.push(Node {
+                    path: self.path(),
+                    key: offset + start + key.start..offset + start + key.end,
+                    value: offset + start + value.start..offset + start + value.end,
+                });
+                value
+            }
+            None if is_item => {
+                let value = strip_comment(rest, 0..rest.len());
+                self.nodes.push(Node {
+                    path: self.path(),
+                    key: 0..0,
+                    value: offset + start + value.start..offset + start + value.end,
+                });
+                value
+            }
+            None if self.plain.is_some_and(|plain| indent > plain) => return,
+            None => {
+                self.problems.push(Diagnostic {
+                    range: offset + start..offset + trimmed.len(),
+                    severity: Severity::Error,
+                    message: "Expected `key: value` or a list item".into(),
+                });
+                return;
+            }
+        };
+        let text = &rest[value];
+        let owner = if is_item && split_key(rest).is_none() { indent } else { start };
+        self.plain = None;
+        match text.chars().next() {
+            Some('|' | '>') => self.block = Some(owner),
+            Some('[' | '{' | '"' | '\'') => {
+                let open = Flow::default().scan(text);
+                self.open = open.is_open().then_some(open);
+            }
+            Some(_) => self.plain = Some(owner),
+            None => {}
+        }
+    }
+
+    fn scan(text: &str) -> Self {
+        let mut scanner = Self::default();
+        let mut offset = 0;
+        for line in text.split('\n') {
+            scanner.line(line, offset);
+            offset += line.len() + 1;
+        }
+        scanner
+    }
+}
+
+/// Splits `key: value`, returning the key's name and where both are.
+fn split_key(text: &str) -> Option<(&str, Range<usize>, Range<usize>)> {
+    let quote = text.chars().next().filter(|first| matches!(first, '"' | '\''));
+    let end = match quote {
+        Some(quote) => 1 + text[1..].find(quote)? + 1,
+        None => {
+            if text.starts_with(['[', '{', '&', '*', '#', '|', '>']) {
+                return None;
+            }
+            text.match_indices(':')
+                .map(|(index, _)| index)
+                .find(|index| matches!(text.as_bytes().get(index + 1), None | Some(b' ')))?
+        }
+    };
+    let after = text[end..].trim_start_matches(' ');
+    if !after.starts_with(':') || !matches!(after.as_bytes().get(1), None | Some(b' ')) {
+        return None;
+    }
+    let colon = text.len() - after.len();
+    let name = if quote.is_some() { &text[1..end - 1] } else { &text[..end] };
+    let rest = &text[colon + 1..];
+    let start = colon + 1 + (rest.len() - rest.trim_start().len());
+    Some((name, 0..end, start..text.len().max(start)))
+}
+
+fn strip_comment(text: &str, range: Range<usize>) -> Range<usize> {
+    let value = &text[range.clone()];
+    if value.starts_with('#') {
+        return range.start..range.start;
+    }
+    if value.starts_with(['"', '\'']) {
+        return range;
+    }
+    match value.find(" #") {
+        Some(index) => range.start..range.start + value[..index].trim_end().len(),
+        None => range,
+    }
+}
+
+pub struct Schema {
+    root: Value,
+}
+
+/// What the schema says about a place in the document.
+enum Found<'a> {
+    Schema(&'a Value),
+    /// The place belongs to a mapping that has no such field.
+    Missing,
+    /// The schema leaves this part open, or doesn't describe it.
+    Open,
+}
+
+impl Schema {
+    pub fn new(root: Value) -> Self {
+        Self { root }
+    }
+
+    /// Follows references. Kubernetes wraps most of them in an `allOf` to attach a description.
+    fn resolve<'a>(&'a self, mut schema: &'a Value) -> &'a Value {
+        // Bounded, so a schema that refers to itself can't hang the editor.
+        for _ in 0..8 {
+            let reference = schema["$ref"].as_str().or_else(|| schema["allOf"][0]["$ref"].as_str());
+            let Some(target) = reference
+                .and_then(|reference| reference.strip_prefix('#'))
+                .and_then(|pointer| self.root.pointer(pointer))
+            else {
+                break;
+            };
+            schema = target;
+        }
+        schema
+    }
+
+    fn step<'a>(&'a self, schema: &'a Value, step: &Step) -> Found<'a> {
+        let schema = self.resolve(schema);
+        let next = match step {
+            Step::Item(_) => schema.get("items"),
+            Step::Key(key) => match schema["properties"].get(key) {
+                Some(property) => Some(property),
+                None => match schema.get("additionalProperties") {
+                    Some(Value::Bool(_)) | None => {
+                        let closed = schema["properties"].is_object()
+                            && schema["additionalProperties"] != Value::Bool(true)
+                            && !is_open(schema);
+                        return if closed { Found::Missing } else { Found::Open };
+                    }
+                    additional => additional,
+                },
+            },
+        };
+        next.map_or(Found::Open, Found::Schema)
+    }
+
+    fn at(&self, path: &[Step]) -> Found<'_> {
+        let mut schema = &self.root;
+        for step in path {
+            match self.step(schema, step) {
+                Found::Schema(next) => schema = next,
+                other => return other,
+            }
+        }
+        Found::Schema(schema)
+    }
+
+    pub fn diagnostics(&self, text: &str) -> Vec<Diagnostic> {
+        let scanner = Scanner::scan(text);
+        let mut problems = scanner.problems;
+        let mut mappings: HashMap<&[Step], Vec<(&str, &Node)>> = HashMap::new();
+        for node in &scanner.nodes {
+            let mut report = |range: &Range<usize>, message: String| {
+                problems.push(Diagnostic {
+                    range: range.clone(),
+                    severity: Severity::Error,
+                    message: message.into(),
+                })
+            };
+            if let Some((Step::Key(name), parent)) = node.path.split_last() {
+                let siblings = mappings.entry(parent).or_default();
+                if siblings.iter().any(|(sibling, _)| sibling == name) {
+                    report(&node.key, format!("`{name}` is already set here"));
+                }
+                siblings.push((name, node));
+                // Only the first unknown field on a path is the mistake.
+                if let Found::Schema(parent) = self.at(parent)
+                    && let Found::Missing = self.step(parent, &node.path[node.path.len() - 1])
+                {
+                    report(&node.key, format!("Unknown field `{name}`"));
+                    continue;
+                }
+            }
+            if let Found::Schema(schema) = self.at(&node.path)
+                && let Some(problem) = self.check(schema, &text[node.value.clone()])
+            {
+                report(&node.value, problem);
+            }
+        }
+        for (path, children) in &mappings {
+            let Found::Schema(schema) = self.at(path) else {
+                continue;
+            };
+            let required = self.resolve(schema)["required"].as_array();
+            for name in required.into_iter().flatten().filter_map(Value::as_str) {
+                if !children.iter().any(|(child, _)| *child == name) {
+                    problems.push(Diagnostic {
+                        range: children[0].1.key.clone(),
+                        severity: Severity::Warning,
+                        message: format!("`{name}` is required here").into(),
+                    });
+                }
+            }
+        }
+        problems.sort_by_key(|problem| (problem.range.start, problem.range.end));
+        problems
+    }
+
+    fn check(&self, schema: &Value, value: &str) -> Option<String> {
+        let schema = self.resolve(schema);
+        // Nothing, null, references and tags say too little to judge.
+        if matches!(value, "" | "null" | "~") || value.starts_with(['&', '*', '!']) {
+            return None;
+        }
+        let first = value.chars().next();
+        let quoted = matches!(first, Some('"' | '\''));
+        let block = matches!(first, Some('|' | '>'));
+        let plain = !quoted && !block && !matches!(first, Some('[' | '{'));
+        let is_bool = plain && matches!(value, "true" | "false");
+        let is_integer = plain && value.parse::<i64>().is_ok();
+        let is_number = plain && value.parse::<f64>().is_ok();
+        if schema["x-kubernetes-int-or-string"] == Value::Bool(true) {
+            return None;
+        }
+        let wrong = match schema["type"].as_str()? {
+            "integer" => (!is_integer).then_some("Expected a whole number"),
+            "number" => (!is_number).then_some("Expected a number"),
+            "boolean" => (!is_bool).then_some("Expected `true` or `false`"),
+            "string" if is_bool || is_number => {
+                Some("Expected text. Put quotes around it to keep it as text")
+            }
+            "string" => (matches!(first, Some('[' | '{'))).then_some("Expected text"),
+            "object" => (first != Some('{')).then_some("Expected a set of fields"),
+            "array" => (first != Some('[')).then_some("Expected a list"),
+            _ => None,
+        };
+        if let Some(wrong) = wrong {
+            return Some(wrong.into());
+        }
+        let options: Vec<_> = schema["enum"].as_array()?.iter().filter_map(Value::as_str).collect();
+        let bare = if quoted { value.trim_matches(['"', '\'']) } else { value };
+        (!options.is_empty() && !options.contains(&bare))
+            .then(|| format!("Expected one of {}", options.join(", ")))
+    }
+
+    fn describe(&self, schema: &Value) -> (String, String) {
+        let resolved = self.resolve(schema);
+        let kind = if resolved["x-kubernetes-int-or-string"] == Value::Bool(true) {
+            "number or text".into()
+        } else {
+            match resolved["type"].as_str() {
+                Some("array") => format!("list of {}", self.describe(&resolved["items"]).0),
+                Some("object") if resolved["additionalProperties"].is_object() => "map".into(),
+                Some("string") => "text".into(),
+                Some(kind) => kind.into(),
+                None => "any".into(),
+            }
+        };
+        let text = schema["description"].as_str().or(resolved["description"].as_str());
+        (kind, text.unwrap_or_default().into())
+    }
+
+    pub fn complete(&self, text: &str, offset: usize, explicit: bool) -> Vec<Completion> {
+        let line_start = text[..offset].rfind('\n').map_or(0, |index| index + 1);
+        let mut scanner = Scanner::default();
+        let mut start = 0;
+        for line in text[..line_start].split_terminator('\n') {
+            scanner.line(line, start);
+            start += line.len() + 1;
+        }
+        let before = &text[line_start..offset];
+        let indent = before.len() - before.trim_start_matches(' ').len();
+        let inside = scanner.block.is_some_and(|block| indent > block || before.trim().is_empty());
+        if inside || scanner.open.is_some() || before.trim_start().starts_with('#') {
+            return Vec::new();
+        }
+        let start = scanner.enter_items(before, indent);
+        let typed = &before[start..];
+        let mut options = Vec::new();
+
+        if let Some((name, _, value)) = split_key(typed) {
+            scanner.enter_key(start, name);
+            let typed = &typed[value];
+            let Found::Schema(schema) = self.at(&scanner.path()) else {
+                return Vec::new();
+            };
+            let resolved = self.resolve(schema);
+            let replace = offset - typed.len()..offset;
+            let values: Vec<&str> = match (resolved["enum"].as_array(), resolved["type"].as_str()) {
+                (Some(values), _) => values.iter().filter_map(Value::as_str).collect(),
+                (None, Some("boolean")) => vec!["true", "false"],
+                _ => return Vec::new(),
+            };
+            // `key:` needs its space before a value.
+            let lead = if before.ends_with(':') { " " } else { "" };
+            for value in values {
+                if let Some(rank) = rank(value, typed).filter(|_| value != typed) {
+                    options.push((rank, Completion {
+                        label: value.to_string().into(),
+                        detail: "value".into(),
+                        documentation: self.describe(schema).1.into(),
+                        replace: replace.clone(),
+                        insert: format!("{lead}{value}"),
+                    }));
+                }
+            }
+            options.sort_by_key(|option| std::cmp::Reverse(option.0));
+            return options.into_iter().map(|option| option.1).collect();
+        }
+
+        if (typed.is_empty() && !explicit) || typed.contains(' ') {
+            return Vec::new();
+        }
+        scanner.enter_key(start, "");
+        let mut parent = scanner.path();
+        parent.pop();
+        let Found::Schema(schema) = self.at(&parent) else {
+            return Vec::new();
+        };
+        let Some(properties) = self.resolve(schema)["properties"].as_object() else {
+            return Vec::new();
+        };
+        let outline = Scanner::scan(text);
+        let line_end = text[offset..].find('\n').map_or(text.len(), |index| offset + index);
+        let taken: Vec<&str> = outline
+            .nodes
+            .iter()
+            .filter(|node| !(line_start..=line_end).contains(&node.key.start))
+            .filter_map(|node| match node.path.split_last() {
+                Some((Step::Key(key), ancestors)) if ancestors == parent => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        // Renaming a key shouldn't add a second colon.
+        let has_value = text[offset..line_end].trim_start().starts_with(':');
+        let inner = " ".repeat(start + 2);
+        for (name, property) in properties {
+            if taken.contains(&name.as_str()) || name == typed {
+                continue;
+            }
+            let Some(rank) = rank(name, typed) else {
+                continue;
+            };
+            let (kind, documentation) = self.describe(property);
+            let insert = match self.resolve(property)["type"].as_str() {
+                _ if has_value => name.clone(),
+                Some("object") => format!("{name}:\n{inner}"),
+                Some("array") => format!("{name}:\n{inner}- "),
+                _ => format!("{name}: "),
+            };
+            options.push((rank, Completion {
+                label: name.clone().into(),
+                detail: kind.into(),
+                documentation: documentation.into(),
+                replace: offset - typed.len()..offset,
+                insert,
+            }));
+        }
+        options.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
+        options.into_iter().map(|option| option.1).collect()
+    }
+
+    pub fn hover(&self, text: &str, offset: usize) -> Option<Hover> {
+        let scanner = Scanner::scan(text);
+        let node = scanner.nodes.iter().find(|node| node.key.contains(&offset))?;
+        let Found::Schema(schema) = self.at(&node.path) else {
+            return None;
+        };
+        let (kind, description) = self.describe(schema);
+        let name = text[node.key.clone()].to_string();
+        Some(Hover {
+            range: node.key.clone(),
+            title: format!("{name}: {kind}").into(),
+            text: description.into(),
+        })
+    }
+}
+
+fn rank(name: &str, typed: &str) -> Option<i32> {
+    score(&name.to_lowercase(), &typed.to_lowercase())
+}
+
+fn is_open(schema: &Value) -> bool {
+    schema["x-kubernetes-preserve-unknown-fields"] == Value::Bool(true)
+        || schema["x-kubernetes-embedded-resource"] == Value::Bool(true)
+}
+
+/// Every mistake that can be found without a schema.
+pub fn structural_problems(text: &str) -> Vec<Diagnostic> {
+    Schema::new(Value::Null).diagnostics(text)
+}
+
+pub struct SchemaAssist(pub Rc<Schema>);
+
+impl Assist for SchemaAssist {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        explicit: bool,
+        _: &mut App,
+    ) -> Task<Vec<Completion>> {
+        Task::ready(self.0.complete(&text.to_string(), offset, explicit))
+    }
+
+    fn hover(&self, text: &Rope, offset: usize, _: &mut App) -> Option<Hover> {
+        self.0.hover(&text.to_string(), offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn schema() -> Schema {
+        Schema::new(json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string"},
+                "spec": {"allOf": [{"$ref": "#/components/schemas/Spec"}], "description": "What you want."}
+            },
+            "components": {"schemas": {"Spec": {"type": "object", "properties": {
+                "replicas": {"type": "integer"},
+                "paused": {"type": "boolean"},
+                "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+                "containers": {"type": "array", "items": {"type": "object", "required": ["name"], "properties": {
+                    "name": {"type": "string"},
+                    "pullPolicy": {"type": "string", "enum": ["Always", "Never"]},
+                    "args": {"type": "array", "items": {"type": "string"}}
+                }}}
+            }}}}
+        }))
+    }
+
+    fn messages(text: &str) -> Vec<String> {
+        schema().diagnostics(text).into_iter().map(|problem| problem.message.to_string()).collect()
+    }
+
+    #[test]
+    fn accepts_a_correct_manifest() {
+        let text = "kind: Thing # why\nspec:\n  replicas: 2\n  labels:\n    a.b/c: \"1\"\n  containers:\n  - name: web\n    args:\n      - |\n        echo: hi\n      - --flag\n      - \"multi\n        line: text\"\n    pullPolicy: Always\n  - name: other\n  paused: true\n";
+        assert_eq!(messages(text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn finds_mistakes() {
+        assert_eq!(messages("spec:\n  replica: 2\n"), ["Unknown field `replica`"]);
+        assert_eq!(messages("spec:\n  replicas: two\n"), ["Expected a whole number"]);
+        assert_eq!(messages("spec:\n  labels:\n    on: true\n"), ["Expected text. Put quotes around it to keep it as text"]);
+        assert_eq!(messages("spec:\n  paused: true\n  paused: false\n"), ["`paused` is already set here"]);
+        assert_eq!(
+            messages("spec:\n  containers:\n    - pullPolicy: Sometimes\n"),
+            ["`name` is required here", "Expected one of Always, Never"]
+        );
+        assert_eq!(messages("spec:\n  oops\n"), ["Expected `key: value` or a list item"]);
+    }
+
+    fn labels(text: &str) -> Vec<String> {
+        let offset = text.find('^').unwrap();
+        schema()
+            .complete(&text.replace('^', ""), offset, true)
+            .into_iter()
+            .map(|option| option.label.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn completes_keys_and_values() {
+        assert_eq!(labels("spec:\n  re^\n"), ["replicas"]);
+        assert_eq!(labels("spec:\n  replicas: 1\n  ^\n"), ["containers", "labels", "paused"]);
+        assert_eq!(labels("spec:\n  containers:\n    - name: a\n      pull^"), ["pullPolicy"]);
+        assert_eq!(labels("spec:\n  containers:\n    - ^\n"), ["args", "name", "pullPolicy"]);
+        assert_eq!(labels("spec:\n  containers:\n    - pullPolicy: ^\n"), ["Always", "Never"]);
+        assert_eq!(labels("spec:\n  containers:\n    - args:\n        - |\n          re^"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inserting_a_key_leads_to_its_value() {
+        let options = schema().complete("spec:\n  con", 11, false);
+        assert_eq!(options[0].insert, "containers:\n    - ");
+        assert_eq!(options[0].replace, 8..11);
+    }
+
+    #[test]
+    fn explains_fields() {
+        let hover = schema().hover("spec:\n  replicas: 1\n", 1).unwrap();
+        assert_eq!((&*hover.title, &*hover.text), ("spec: object", "What you want."));
+    }
+}

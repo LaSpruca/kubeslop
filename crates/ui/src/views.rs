@@ -1,6 +1,10 @@
 pub mod clusters;
 pub mod filter_bar;
+pub mod logs_view;
 pub mod notifications;
 pub mod object_view;
 pub mod resource_table;
 pub mod sidebar;
+pub mod terminal_view;
+pub mod usage_charts;
+pub mod yaml_view;

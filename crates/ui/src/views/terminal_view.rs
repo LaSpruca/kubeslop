@@ -1,0 +1,533 @@
+use futures::StreamExt as _;
+use gpui::{
+    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
+    IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction,
+    ParentElement, Pixels, Point, Render, Rgba, ScrollEvent, Styled, StyledText, Task, TextRun,
+    UnderlineStyle, Window, actions, canvas, div, prelude::*, px, rgb,
+};
+use services_api::{Event, ObjectRef, Request, Topic};
+use vt100::{Color, Parser, Screen};
+
+use crate::{
+    assets::IconName,
+    components::{Button, MenuItem},
+    overlays,
+    stores::AppState,
+    theme,
+    time::now_ms,
+};
+
+actions!(terminal, [Copy, Paste]);
+
+const FONT_SIZE: Pixels = px(13.);
+const LINE_HEIGHT: Pixels = px(18.);
+const PADDING: Pixels = px(10.);
+const SCROLLBACK: usize = 5000;
+
+/// A shell in a running container.
+pub struct TerminalView {
+    pod: ObjectRef,
+    containers: Vec<String>,
+    container: Option<String>,
+    session: String,
+    parser: Parser,
+    bounds: Bounds<Pixels>,
+    cell_width: Pixels,
+    scroll: f32,
+    selection: Option<((u16, u16), (u16, u16))>,
+    ended: Option<String>,
+    focus_handle: FocusHandle,
+    stream: Task<()>,
+}
+
+pub fn bind_keys(cx: &mut App) {
+    let mut bindings: Vec<(&str, Box<dyn gpui::Action>)> = if cfg!(target_os = "macos") {
+        vec![("cmd-c", Box::new(Copy)), ("cmd-v", Box::new(Paste))]
+    } else {
+        vec![("ctrl-shift-c", Box::new(Copy)), ("ctrl-shift-v", Box::new(Paste))]
+    };
+    // Shells have their own uses for these.
+    if !cfg!(target_os = "macos") {
+        for key in ["ctrl-k", "ctrl-w", "ctrl-q", "ctrl-s"] {
+            bindings.push((key, Box::new(NoAction)));
+        }
+    }
+    editor::bind(cx, Some("Terminal"), bindings);
+}
+
+impl TerminalView {
+    pub fn new(
+        pod: ObjectRef,
+        containers: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let text_system = window.text_system();
+        let font_id = text_system.resolve_font(&gpui::font(theme::MONO));
+        let cell_width = text_system
+            .advance(font_id, FONT_SIZE, 'm')
+            .map_or(FONT_SIZE * 0.6, |advance| advance.width);
+        let mut view = Self {
+            pod,
+            container: containers.first().cloned(),
+            containers,
+            session: String::new(),
+            parser: Parser::new(24, 80, SCROLLBACK),
+            bounds: Bounds::default(),
+            cell_width,
+            scroll: 0.,
+            selection: None,
+            ended: None,
+            focus_handle: cx.focus_handle(),
+            stream: Task::ready(()),
+        };
+        view.start(cx);
+        view
+    }
+
+    #[cfg(test)]
+    pub fn contents(&self) -> String {
+        self.parser.screen().contents()
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let (rows, columns) = self.parser.screen().size();
+        self.parser = Parser::new(rows, columns, SCROLLBACK);
+        self.ended = None;
+        self.selection = None;
+        self.session = format!("{}-{}", cx.entity_id(), now_ms());
+        let mut events = AppState::get(cx).services.subscribe(Topic::Shell {
+            session: self.session.clone(),
+            context: self.pod.context.clone(),
+            namespace: self.pod.namespace.to_string(),
+            pod: self.pod.name.to_string(),
+            container: self.container.clone(),
+        });
+        self.send_size(cx);
+        self.stream = cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                if this.update(cx, |this, cx| this.receive(event, cx)).is_err() {
+                    return;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.ended.get_or_insert_with(|| "The session ended".into());
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::ShellOutput(data) => self.parser.process(&data),
+            Event::ShellExited(reason) => {
+                self.ended = Some(reason.unwrap_or_else(|| "The session ended".into()));
+            }
+            Event::Failed(error) => self.ended = Some(error.message),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn request(&self, request: Request, cx: &mut Context<Self>) {
+        let sent = AppState::get(cx).services.request(request);
+        cx.spawn(async move |_, _| {
+            if let Err(error) = sent.await {
+                log::warn!("the shell did not take input: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn send(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
+        if self.ended.is_some() || data.is_empty() {
+            return;
+        }
+        self.scroll = 0.;
+        self.parser.screen_mut().set_scrollback(0);
+        self.selection = None;
+        self.request(Request::ShellInput { session: self.session.clone(), data }, cx);
+        cx.notify();
+    }
+
+    fn send_size(&self, cx: &mut Context<Self>) {
+        let (rows, columns) = self.parser.screen().size();
+        self.request(Request::ShellResize { session: self.session.clone(), columns, rows }, cx);
+    }
+
+    fn fit(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.bounds = bounds;
+        let rows = (bounds.size.height / LINE_HEIGHT).floor().clamp(2., 500.) as u16;
+        let columns = (bounds.size.width / self.cell_width).floor().clamp(10., 1000.) as u16;
+        if (rows, columns) != self.parser.screen().size() {
+            self.parser.screen_mut().set_size(rows, columns);
+            self.selection = None;
+            self.send_size(cx);
+            cx.notify();
+        }
+    }
+
+    fn cell_at(&self, position: Point<Pixels>) -> (u16, u16) {
+        let (rows, columns) = self.parser.screen().size();
+        let offset = position - self.bounds.origin;
+        let row = (offset.y / LINE_HEIGHT).floor().clamp(0., f32::from(rows - 1));
+        let column = (offset.x / self.cell_width).round().clamp(0., f32::from(columns));
+        (row as u16, column as u16)
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let data = key_bytes(&event.keystroke, self.parser.screen().application_cursor());
+        if let Some(data) = data {
+            cx.stop_propagation();
+            self.send(data, cx);
+        }
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some((start, end)) = self.selection.map(ordered).filter(|(start, end)| start != end) {
+            let text = self.parser.screen().contents_between(start.0, start.1, end.0, end.1);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        let data = if self.parser.screen().bracketed_paste() {
+            // An escape in the text could otherwise end the paste early and run the rest.
+            format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
+        } else {
+            text
+        };
+        self.send(data.into_bytes(), cx);
+    }
+
+    fn render_row(&self, row: u16, focused: bool) -> StyledText {
+        let screen = self.parser.screen();
+        let (_, columns) = screen.size();
+        let cursor = (self.scroll == 0. && !screen.hide_cursor() && self.ended.is_none())
+            .then(|| screen.cursor_position());
+        let selection = self.selection.map(ordered);
+        let mut text = String::new();
+        let mut runs: Vec<TextRun> = Vec::new();
+        for column in 0..columns {
+            let Some(cell) = screen.cell(row, column) else {
+                break;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let contents = if cell.has_contents() { cell.contents() } else { " " };
+            let mut color = resolve(cell.fgcolor()).unwrap_or_else(theme::text);
+            let mut background = resolve(cell.bgcolor());
+            if cell.inverse() {
+                let under = background.unwrap_or_else(theme::background);
+                background = Some(color);
+                color = under;
+            }
+            if cell.dim() {
+                color = color.opacity(0.6);
+            }
+            if selection.is_some_and(|(start, end)| (start..end).contains(&(row, column))) {
+                background = Some(theme::accent().opacity(0.35));
+            }
+            if cursor == Some((row, column)) {
+                if focused {
+                    (color, background) = (theme::background(), Some(theme::text()));
+                } else {
+                    background = Some(theme::faint());
+                }
+            }
+            let run = TextRun {
+                len: contents.len(),
+                font: Font {
+                    weight: if cell.bold() { FontWeight::BOLD } else { FontWeight::NORMAL },
+                    style: if cell.italic() { FontStyle::Italic } else { FontStyle::Normal },
+                    ..gpui::font(theme::MONO)
+                },
+                color,
+                background_color: background,
+                underline: cell.underline().then(|| UnderlineStyle {
+                    thickness: px(1.),
+                    ..UnderlineStyle::default()
+                }),
+                strikethrough: None,
+            };
+            text.push_str(contents);
+            match runs.last_mut() {
+                Some(last)
+                    if last.font == run.font
+                        && last.color == run.color
+                        && last.background_color == run.background_color
+                        && last.underline == run.underline =>
+                {
+                    last.len += run.len
+                }
+                _ => runs.push(run),
+            }
+        }
+        StyledText::new(text).with_runs(runs)
+    }
+}
+
+fn ordered(selection: ((u16, u16), (u16, u16))) -> ((u16, u16), (u16, u16)) {
+    let (a, b) = selection;
+    (a.min(b), a.max(b))
+}
+
+/// The standard 256-colour palette, with the first sixteen matched to the theme.
+fn resolve(color: Color) -> Option<Hsla> {
+    const BASE: [u32; 16] = [
+        0x30353f, 0xec6a6a, 0x56c288, 0xe5b45a, 0x5aa9f7, 0xc58af0, 0x56c5c9, 0xc3c8d1,
+        0x646c7a, 0xff8f8f, 0x7fdca9, 0xf3cd85, 0x8cc4ff, 0xdaaef8, 0x86dde0, 0xf2f4f8,
+    ];
+    let value = match color {
+        Color::Default => return None,
+        Color::Rgb(red, green, blue) => {
+            u32::from(red) << 16 | u32::from(green) << 8 | u32::from(blue)
+        }
+        Color::Idx(index @ 0..16) => BASE[usize::from(index)],
+        Color::Idx(index @ 16..232) => {
+            let index = u32::from(index) - 16;
+            let level = |step: u32| if step == 0 { 0 } else { 55 + step * 40 };
+            level(index / 36) << 16 | level(index / 6 % 6) << 8 | level(index % 6)
+        }
+        Color::Idx(index) => (8 + (u32::from(index) - 232) * 10) * 0x01_01_01,
+    };
+    Some(Hsla::from(Rgba::from(rgb(value))))
+}
+
+/// What a real terminal would send for a key.
+fn key_bytes(keystroke: &Keystroke, application_cursor: bool) -> Option<Vec<u8>> {
+    let modifiers = keystroke.modifiers;
+    if modifiers.platform {
+        return None;
+    }
+    let code = 1
+        + u8::from(modifiers.shift)
+        + 2 * u8::from(modifiers.alt)
+        + 4 * u8::from(modifiers.control);
+    let cursor = |letter: char| match (code, application_cursor) {
+        (1, true) => format!("\x1bO{letter}"),
+        (1, false) => format!("\x1b[{letter}"),
+        _ => format!("\x1b[1;{code}{letter}"),
+    };
+    let tilde = |number: u8| match code {
+        1 => format!("\x1b[{number}~"),
+        _ => format!("\x1b[{number};{code}~"),
+    };
+    let text = match keystroke.key.as_str() {
+        "enter" if modifiers.alt => "\x1b\r".into(),
+        "enter" => "\r".into(),
+        "tab" if modifiers.shift => "\x1b[Z".into(),
+        "tab" => "\t".into(),
+        "escape" => "\x1b".into(),
+        "backspace" if modifiers.alt => "\x1b\x7f".into(),
+        "backspace" if modifiers.control => "\x08".into(),
+        "backspace" => "\x7f".into(),
+        "up" => cursor('A'),
+        "down" => cursor('B'),
+        "right" => cursor('C'),
+        "left" => cursor('D'),
+        "home" => cursor('H'),
+        "end" => cursor('F'),
+        "insert" => tilde(2),
+        "delete" => tilde(3),
+        "pageup" => tilde(5),
+        "pagedown" => tilde(6),
+        "f1" => "\x1bOP".into(),
+        "f2" => "\x1bOQ".into(),
+        "f3" => "\x1bOR".into(),
+        "f4" => "\x1bOS".into(),
+        "f5" => tilde(15),
+        "f6" => tilde(17),
+        "f7" => tilde(18),
+        "f8" => tilde(19),
+        "f9" => tilde(20),
+        "f10" => tilde(21),
+        "f11" => tilde(23),
+        "f12" => tilde(24),
+        "space" if modifiers.control => "\0".into(),
+        key if modifiers.control && !modifiers.alt => {
+            let byte = *key.as_bytes().first().filter(|_| key.len() == 1)?;
+            return match byte {
+                b'a'..=b'z' => Some(vec![byte - b'a' + 1]),
+                b'[' | b'\\' | b']' => Some(vec![byte - b'[' + 27]),
+                _ => None,
+            };
+        }
+        key => {
+            let typed = keystroke.key_char.clone().or_else(|| match key {
+                "space" => Some(" ".into()),
+                key if key.chars().count() == 1 => Some(key.into()),
+                _ => None,
+            })?;
+            // On a Mac the option key types symbols; elsewhere alt is a prefix.
+            if modifiers.alt && !cfg!(target_os = "macos") { format!("\x1b{key}") } else { typed }
+        }
+    };
+    Some(text.into_bytes())
+}
+
+fn scroll_lines(screen: &mut Screen, lines: f32) -> f32 {
+    screen.set_scrollback(lines.max(0.) as usize);
+    // It stops at the oldest line it has.
+    if screen.scrollback() < lines as usize { screen.scrollback() as f32 } else { lines.max(0.) }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus_handle.is_focused(window);
+        let (rows, _) = self.parser.screen().size();
+        let this = cx.entity();
+        let measure = canvas(
+            move |bounds, window, cx| {
+                // Resizing changes what is being drawn, so it waits for the next frame.
+                let this = this.clone();
+                window.defer(cx, move |_, cx| this.update(cx, |this, cx| this.fit(bounds, cx)));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let picker = (self.containers.len() > 1).then(|| {
+            let this = cx.entity();
+            let names = self.containers.clone();
+            let current = self.container.clone();
+            Button::new("container", current.clone().unwrap_or_default())
+                .icon(IconName::ChevronDown)
+                .tooltip("Open a shell in another container")
+                .on_click(move |event, window, cx| {
+                    let items = names
+                        .iter()
+                        .map(|name| {
+                            let (this, name) = (this.clone(), name.clone());
+                            let on = current.as_ref() == Some(&name);
+                            MenuItem::new(name.clone(), IconName::Workloads, move |_, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.container = Some(name.clone());
+                                    this.start(cx);
+                                })
+                            })
+                            .checked(on)
+                        })
+                        .collect();
+                    overlays::show_menu(items, event.position(), window, cx);
+                })
+        });
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("terminal")
+                    .key_context("Terminal")
+                    .track_focus(&self.focus_handle)
+                    .flex_1()
+                    .min_h_0()
+                    .p(PADDING)
+                    .cursor_text()
+                    .font_family(theme::MONO)
+                    .text_size(FONT_SIZE)
+                    .line_height(LINE_HEIGHT)
+                    .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
+                    .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
+                    .on_key_down(cx.listener(Self::key_down))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            let at = this.cell_at(event.position);
+                            this.selection = Some((at, at));
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            let at = this.cell_at(event.position);
+                            if let Some((_, end)) = &mut this.selection {
+                                *end = at;
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        let lines = event.delta.pixel_delta(LINE_HEIGHT).y / LINE_HEIGHT;
+                        this.scroll =
+                            scroll_lines(this.parser.screen_mut(), this.scroll + lines);
+                        this.selection = None;
+                        cx.notify();
+                    }))
+                    .child(div().relative().size_full().overflow_hidden().child(measure).children(
+                        (0..rows).map(|row| {
+                            div()
+                                .h(LINE_HEIGHT)
+                                .whitespace_nowrap()
+                                .child(self.render_row(row, focused))
+                        }),
+                    )),
+            )
+            .children(picker.map(|picker| div().absolute().top_2().right_3().child(picker)))
+            .children(self.ended.clone().map(|reason| {
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .text_color(theme::muted())
+                    .child(div().flex_1().child(reason))
+                    .child(Button::new("again", "Start again").icon(IconName::Restart).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.start(cx);
+                            window.focus(&this.focus_handle, cx);
+                        }),
+                    ))
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(keys: &'static str) -> Option<String> {
+        let keystroke = Keystroke::parse(keys).unwrap();
+        key_bytes(&keystroke, false).map(|bytes| String::from_utf8(bytes).unwrap())
+    }
+
+    #[test]
+    fn sends_what_terminals_send() {
+        assert_eq!(bytes("a").as_deref(), Some("a"));
+        assert_eq!(bytes("ctrl-c").as_deref(), Some("\x03"));
+        assert_eq!(bytes("enter").as_deref(), Some("\r"));
+        assert_eq!(bytes("up").as_deref(), Some("\x1b[A"));
+        assert_eq!(bytes("ctrl-left").as_deref(), Some("\x1b[1;5D"));
+        assert_eq!(bytes("shift-tab").as_deref(), Some("\x1b[Z"));
+        assert_eq!(bytes("cmd-c"), None);
+        let up = Keystroke::parse("up").unwrap();
+        assert_eq!(key_bytes(&up, true), Some(b"\x1bOA".to_vec()));
+    }
+
+    #[test]
+    fn maps_colours() {
+        assert_eq!(resolve(Color::Default), None);
+        assert_eq!(resolve(Color::Idx(196)), resolve(Color::Rgb(255, 0, 0)));
+        assert_eq!(resolve(Color::Idx(255)), resolve(Color::Rgb(238, 238, 238)));
+    }
+}

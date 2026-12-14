@@ -390,10 +390,15 @@ impl State {
                         app_of(&row.object) == app
                     })
                     && query.fields.as_deref().is_none_or(|fields| {
-                        fields
-                            .split(',')
-                            .filter_map(|field| field.strip_prefix("involvedObject.name="))
-                            .all(|name| row.object.name.starts_with(name))
+                        fields.split(',').all(|field| match field.split_once('=') {
+                            Some(("involvedObject.name", name)) => {
+                                row.object.name.starts_with(name)
+                            }
+                            Some(("spec.nodeName", node)) => {
+                                row.cells.get(1).is_some_and(|cell| cell == node)
+                            }
+                            _ => true,
+                        })
                     })
             })
             .map(|object| (object.row.uid.clone(), (object.changed, object.row.clone())))

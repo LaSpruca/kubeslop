@@ -222,7 +222,9 @@ impl ResourceTable {
         let mut items = vec![
             MenuItem::new("Open", IconName::File, {
                 let object = object.clone();
-                move |window, cx| shell::open_object(object.clone(), window, cx)
+                move |window, cx| {
+                    shell::open_object(object.clone(), window, cx);
+                }
             }),
             MenuItem::new("Copy name", IconName::Copy, move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(name.to_string()))
