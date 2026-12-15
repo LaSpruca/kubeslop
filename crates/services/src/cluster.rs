@@ -9,7 +9,7 @@ use std::{
 use kube::{
     Api, Client, Config,
     api::{ApiResource, DynamicObject, ListParams},
-    config::{KubeConfigOptions, Kubeconfig},
+    config::{ExecConfig, KubeConfigOptions, Kubeconfig},
     core::discovery::Scope,
     discovery::Discovery,
 };
@@ -30,6 +30,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(90);
 const CHECK_EVERY: Duration = Duration::from_secs(10);
 const LONGEST_RETRY: Duration = Duration::from_secs(30);
+
+/// The variable that holds the `PATH` outside the sandbox, when there is one.
+pub const HOST_PATH: &str = "KUBESLOP_HOST_PATH";
 
 /// Where the details of a cluster come from.
 #[derive(Clone)]
@@ -93,6 +96,27 @@ fn root_cause(error: &dyn std::error::Error) -> String {
         message if message.is_empty() => error.to_string(),
         message => message,
     }
+}
+
+/// Sign-in helpers are installed on the system, where a Flatpak can't see them.
+fn run_outside_sandbox(helper: &mut ExecConfig, path: Option<String>) {
+    let Some(program) = helper.command.take() else {
+        return;
+    };
+    // Variables don't cross over by themselves. This one is only set when the helper starts.
+    let script = "exec flatpak-spawn --host --watch-bus \
+                  \"--env=KUBERNETES_EXEC_INFO=$KUBERNETES_EXEC_INFO\" \"$@\"";
+    let mut arguments = vec!["-c".into(), script.into(), "sh".into()];
+    arguments.extend(path.map(|path| format!("--env=PATH={path}")));
+    for variable in helper.env.iter().flatten() {
+        if let (Some(name), Some(value)) = (variable.get("name"), variable.get("value")) {
+            arguments.push(format!("--env={name}={value}"));
+        }
+    }
+    arguments.push(program);
+    arguments.extend(helper.args.take().into_iter().flatten());
+    helper.command = Some("sh".into());
+    helper.args = Some(arguments);
 }
 
 /// The server and user of a context, which is all that connecting depends on: other contexts, the
@@ -202,6 +226,11 @@ impl Cluster {
                 config
             }
         };
+        if let Some(helper) = &mut config.auth_info.exec
+            && std::path::Path::new("/.flatpak-info").exists()
+        {
+            run_outside_sandbox(helper, std::env::var(HOST_PATH).ok());
+        }
         config.connect_timeout = Some(CONNECT_TIMEOUT);
         Ok(config)
     }
@@ -613,6 +642,29 @@ fn references(schema: &Value, found: &mut Vec<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sign_in_helpers_leave_the_sandbox() {
+        let mut helper: ExecConfig = serde_json::from_value(json!({
+            "command": "aws", "args": ["eks", "get-token"],
+            "env": [{"name": "AWS_PROFILE", "value": "shop"}],
+        }))
+        .unwrap();
+        run_outside_sandbox(&mut helper, Some("/opt/bin:/bin".into()));
+        assert_eq!(helper.command.as_deref(), Some("sh"));
+        let arguments = helper.args.unwrap();
+        assert!(arguments[1].starts_with("exec flatpak-spawn --host "));
+        assert_eq!(
+            arguments[3..],
+            [
+                "--env=PATH=/opt/bin:/bin",
+                "--env=AWS_PROFILE=shop",
+                "aws",
+                "eks",
+                "get-token"
+            ]
+        );
+    }
 
     #[test]
     fn keeps_only_the_schemas_a_kind_uses() {

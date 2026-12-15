@@ -3,6 +3,9 @@
 //! The whole application in one process: the interface calls the backend directly, so nothing
 //! listens on a port.
 
+#[cfg(unix)]
+mod environment;
+
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -145,6 +148,10 @@ fn follow_kubeconfigs(services: &KubeServices, cx: &mut App) {
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let demo = env::args().skip(1).any(|argument| argument == "--demo");
+    #[cfg(unix)]
+    if !demo {
+        environment::load_from_login_shell();
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("kubernetes")

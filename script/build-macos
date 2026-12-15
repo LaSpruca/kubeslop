@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Builds target/packages/kubeslop.app for this Mac. Usage: script/build-macos [--install]
+#
+# The signature is only good on the machine that made it, which is all that running it here takes.
+# Set CODESIGN_IDENTITY to sign with a certificate from the keychain instead. macOS then also
+# remembers permissions from one build to the next.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+install=false
+case "${1:-}" in
+  "") ;;
+  --install) install=true ;;
+  *) sed -n '2,6s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac
+if [[ "$(uname)" != Darwin ]]; then
+  echo "macOS applications can only be built on a Mac" >&2
+  exit 1
+fi
+command -v zig >/dev/null || { echo "zig not found: brew install zig" >&2; exit 1; }
+
+cargo build --locked --release -p app-desktop
+
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+binary=target/release/kubeslop
+oldest=$(vtool -show-build "$binary" | awk '$1 == "minos" || $1 == "version" { print $2; exit }')
+app=target/packages/kubeslop.app
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$binary" "$app/Contents/MacOS/kubeslop"
+cp assets/icon/kubeslop.icns "$app/Contents/Resources/"
+plist="$app/Contents/Info.plist"
+cp packaging/macos/Info.plist "$plist"
+plutil -replace CFBundleShortVersionString -string "$version" "$plist"
+plutil -replace CFBundleVersion -string "$version" "$plist"
+plutil -replace LSMinimumSystemVersion -string "$oldest" "$plist"
+
+codesign --force --sign "${CODESIGN_IDENTITY:--}" "$app"
+codesign --verify --strict "$app"
+
+if "$install"; then
+  rm -rf /Applications/kubeslop.app
+  ditto "$app" /Applications/kubeslop.app
+  app=/Applications/kubeslop.app
+fi
+echo "Built $app"

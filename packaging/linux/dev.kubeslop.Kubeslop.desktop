@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=kubeslop
+GenericName=Kubernetes Client
+Comment=Look after Kubernetes clusters
+Exec=kubeslop
+Icon=dev.kubeslop.Kubeslop
+Terminal=false
+Categories=Development;System;
+Keywords=kubernetes;k8s;cluster;pods;containers;
+StartupWMClass=dev.kubeslop.Kubeslop

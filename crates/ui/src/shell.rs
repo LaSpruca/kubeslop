@@ -78,6 +78,10 @@ pub fn init(services: ServicesHandle, host: Rc<dyn Host>, cx: &mut App) {
     AppState::init(services, host, cx);
 }
 
+/// Linux desktops find the icon of a window by looking for a desktop file of this name, so it has
+/// to match the one in `packaging/linux`.
+pub const APP_ID: &str = "dev.kubeslop.Kubeslop";
+
 pub fn window_options(cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
     WindowOptions {
@@ -88,7 +92,7 @@ pub fn window_options(cx: &App) -> WindowOptions {
             appears_transparent: true,
             traffic_light_position: Some(point(px(12.), px(12.))),
         }),
-        app_id: Some("kubeslop".into()),
+        app_id: Some(APP_ID.into()),
         ..Default::default()
     }
 }

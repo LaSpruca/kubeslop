@@ -32,6 +32,7 @@ use tokio::{
     time::sleep,
 };
 
+pub use cluster::HOST_PATH;
 use cluster::{Cluster, Source, error};
 use streams::{Heard, ShellInput, Shells};
 

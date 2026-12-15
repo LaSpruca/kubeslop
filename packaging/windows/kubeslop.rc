@@ -1,0 +1,25 @@
+// A template for build.rs. GPUI shows the icon with the number 1 on its windows.
+1 ICON "kubeslop.ico"
+
+1 VERSIONINFO
+FILEVERSION @NUMBERS@
+PRODUCTVERSION @NUMBERS@
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "kubeslop"
+      VALUE "FileVersion", "@VERSION@"
+      VALUE "OriginalFilename", "kubeslop.exe"
+      VALUE "ProductName", "kubeslop"
+      VALUE "ProductVersion", "@VERSION@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

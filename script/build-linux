@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Builds Linux packages into target/packages/.
+# Usage: script/build-linux [--here] [--arch x86_64|aarch64] [tar] [deb] [rpm] [flatpak]
+#
+# All four formats are built unless some are named. This happens in Docker, so it works on any
+# system and the packages run on older distributions than the one at hand. With --here it uses
+# the tools installed on this machine instead.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+usage() { sed -n '2,7s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+here=false
+arch=$(uname -m)
+formats=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --here) here=true ;;
+    --arch) [[ $# -gt 1 ]] || usage; arch=$2; shift ;;
+    tar | deb | rpm | flatpak) formats+=("$1") ;;
+    *) usage ;;
+  esac
+  shift
+done
+[[ ${#formats[@]} -gt 0 ]] || formats=(tar deb rpm flatpak)
+case "$arch" in
+  x86_64 | amd64) arch=x86_64 debian_arch=amd64 ;;
+  aarch64 | arm64) arch=aarch64 debian_arch=arm64 ;;
+  *) usage ;;
+esac
+
+packages=target/packages
+mkdir -p "$packages"
+if ! "$here"; then
+  exec docker build --platform "linux/$debian_arch" --build-arg "FORMATS=${formats[*]}" \
+    --file packaging/linux/Dockerfile --output "$packages" .
+fi
+if [[ "$(uname -s)" != Linux || "$(uname -m)" != "$arch" ]]; then
+  echo "--here only builds for the system it runs on" >&2
+  exit 1
+fi
+
+cargo build --locked --release -p app-desktop
+
+id=dev.kubeslop.Kubeslop
+summary="Look after Kubernetes clusters"
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+name="kubeslop-$version-linux-$arch"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+umask 022
+
+# Everything below the prefix is the same in every format.
+tree="$work/tree"
+install -D -m 755 target/release/kubeslop "$tree/bin/kubeslop"
+install -D -m 644 "packaging/linux/$id.desktop" "$tree/share/applications/$id.desktop"
+install -D -m 644 assets/icon/kubeslop.svg "$tree/share/icons/hicolor/scalable/apps/$id.svg"
+install -D -m 644 assets/icon/kubeslop-512.png "$tree/share/icons/hicolor/512x512/apps/$id.png"
+install -d "$tree/share/metainfo"
+sed "s/@VERSION@/$version/; s/@DATE@/$(date -u +%F)/" "packaging/linux/$id.metainfo.xml" \
+  > "$tree/share/metainfo/$id.metainfo.xml"
+if command -v desktop-file-validate >/dev/null; then
+  desktop-file-validate "$tree/share/applications/$id.desktop"
+fi
+if command -v appstreamcli >/dev/null; then
+  appstreamcli validate --no-net "$tree/share/metainfo/$id.metainfo.xml"
+fi
+
+# To be unpacked into ~/.local or /usr/local.
+build_tar() {
+  cp -r "$tree" "$work/$name"
+  tar -czf "$packages/$name.tar.gz" -C "$work" --owner=0 --group=0 "$name"
+}
+
+# The tools find the libraries the program is linked to. The ones it loads while running, for
+# Wayland and for Vulkan, have to be named.
+build_deb() {
+  local root="$work/deb" depends
+  mkdir -p "$root/DEBIAN" "$root/usr" "$work/shlibs/debian"
+  cp -r "$tree/." "$root/usr/"
+  touch "$work/shlibs/debian/control"
+  depends=$(cd "$work/shlibs" && dpkg-shlibdeps -O "$root/usr/bin/kubeslop" |
+    sed -n 's/^shlibs:Depends=//p')
+  cat > "$root/DEBIAN/control" <<CONTROL
+Package: kubeslop
+Version: $version
+Architecture: $debian_arch
+Maintainer: kubeslop <kubeslop@localhost>
+Installed-Size: $(du -sk "$root/usr" | cut -f1)
+Depends: $depends, libwayland-client0, libvulkan1
+Recommends: mesa-vulkan-drivers
+Section: admin
+Priority: optional
+Description: $summary
+ Browse the workloads of several clusters at once, follow their logs, open
+ shells in their pods and edit their manifests.
+CONTROL
+  dpkg-deb --root-owner-group --build "$root" "$packages/kubeslop_${version}_$debian_arch.deb"
+}
+
+build_rpm() {
+  cat > "$work/kubeslop.spec" <<SPEC
+Name: kubeslop
+Version: $version
+Release: 1
+Summary: $summary
+License: MIT
+Requires: libwayland-client.so.0()(64bit)
+Requires: libvulkan.so.1()(64bit)
+Recommends: mesa-vulkan-drivers
+
+%global debug_package %{nil}
+%global _build_id_links none
+%global __os_install_post %{nil}
+
+%description
+Browse the workloads of several clusters at once, follow their logs, open
+shells in their pods and edit their manifests.
+
+%install
+mkdir -p %{buildroot}/usr
+cp -r $tree/. %{buildroot}/usr/
+
+%files
+%attr(755, root, root) /usr/bin/kubeslop
+/usr/share/applications/$id.desktop
+/usr/share/icons/hicolor/*/apps/$id.*
+/usr/share/metainfo/$id.metainfo.xml
+SPEC
+  rpmbuild -bb --target "$arch" --define "_topdir $work/rpm" "$work/kubeslop.spec"
+  cp "$work/rpm/RPMS/$arch/"*.rpm "$packages/"
+}
+
+# Made from the finished program rather than from source. `flatpak build-init` would want the whole
+# SDK installed to write these few lines.
+build_flatpak() {
+  local app="$work/flatpak" branch=stable
+  mkdir -p "$app/files" "$app/var"
+  cat > "$app/metadata" <<METADATA
+[Application]
+name=$id
+runtime=org.freedesktop.Platform/$arch/25.08
+sdk=org.freedesktop.Sdk/$arch/25.08
+METADATA
+  cp -r "$tree/." "$app/files/"
+  # Kubeconfigs and the certificates they point to can be anywhere below the home folder, and
+  # sign-in helpers such as gke-gcloud-auth-plugin only exist outside the sandbox.
+  flatpak build-finish "$app" --command=kubeslop \
+    --share=network --share=ipc --socket=wayland --socket=fallback-x11 --device=dri \
+    --filesystem=home:ro --talk-name=org.freedesktop.Flatpak
+  flatpak build-export --arch="$arch" --disable-sandbox "$work/repo" "$app" "$branch"
+  flatpak build-bundle --arch="$arch" \
+    --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+    "$work/repo" "$packages/$name.flatpak" "$id" "$branch"
+}
+
+for format in "${formats[@]}"; do
+  echo "== $format"
+  "build_$format"
+done
+ls -l "$packages"

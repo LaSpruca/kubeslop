@@ -52,6 +52,7 @@ if [[ "$profile" == web ]] && command -v wasm-opt >/dev/null; then
   wasm-opt -Os --all-features dist/app_browser_bg.wasm -o dist/app_browser_bg.wasm
 fi
 cp crates/app-browser/www/* dist/
+cp assets/icon/kubeslop-small.svg dist/icon.svg
 # Servers send the precompressed copy, so the download is a fraction of the module size.
 gzip -9 -k -f dist/app_browser_bg.wasm dist/app_browser.js
 ls -l dist
