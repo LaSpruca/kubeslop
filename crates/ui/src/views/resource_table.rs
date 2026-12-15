@@ -367,9 +367,11 @@ impl ResourceTable {
                     })
                     .cursor_pointer()
                     .debug_selector(|| format!("row {}", entry.row.object.name))
-                    .children(prepared.columns.iter().map(|column| {
-                        cell(column).child(render_cell(&entry, column, &prepared.labels))
-                    }))
+                    .children(
+                        prepared.columns.iter().map(|column| {
+                            render_cell(cell(column), &entry, column, &prepared.labels)
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.selected = Some(uid.clone());
                         cx.notify();
@@ -493,33 +495,37 @@ fn cell(column: &TableColumn) -> gpui::Div {
     }
 }
 
-fn render_cell(entry: &Entry, column: &TableColumn, labels: &Labels) -> AnyElement {
+/// Fills in a cell. Styling the cell itself, rather than an element inside it, keeps the
+/// number of layout nodes down: a tall window shows thousands of cells.
+fn render_cell(
+    cell: gpui::Div,
+    entry: &Entry,
+    column: &TableColumn,
+    labels: &Labels,
+) -> AnyElement {
     let row = &entry.row;
-    let small = || div().truncate().font_family(theme::MONO).text_size(px(12.));
+    let small = |cell: gpui::Div| cell.truncate().font_family(theme::MONO).text_size(px(12.));
     match &*column.name {
-        "Name" => div()
+        "Name" => cell
             .truncate()
             .text_color(theme::accent())
-            .child(SharedString::from(row.object.name.clone()))
-            .into_any_element(),
-        "Status" => status_label(&row.status).into_any_element(),
+            .child(SharedString::from(row.object.name.clone())),
+        "Status" => status_label(cell, &row.status),
         "Pods" => match row.pods {
-            Some((ready, wanted)) => pods_bar(ready, wanted).into_any_element(),
-            None => div().into_any_element(),
+            Some((ready, wanted)) => cell.child(pods_bar(ready, wanted)),
+            None => cell,
         },
-        "Age" => small()
+        "Age" => small(cell)
             .text_color(theme::muted())
-            .child(time::age(row.created))
-            .into_any_element(),
-        "Type" | "Namespace" | "Cluster" => div()
+            .child(time::age(row.created)),
+        "Type" | "Namespace" | "Cluster" => cell
             .truncate()
-            .child(property(entry, &column.name, labels).into_owned())
-            .into_any_element(),
-        name => small()
+            .child(property(entry, &column.name, labels).into_owned()),
+        name => small(cell)
             .when(column.numeric, |this| this.text_right())
-            .child(entry.cell(name).to_string())
-            .into_any_element(),
+            .child(entry.cell(name).to_string()),
     }
+    .into_any_element()
 }
 
 fn prepare(

@@ -6,13 +6,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use futures::StreamExt as _;
+use http_body_util::BodyExt as _;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ListMeta;
 use kube::{
-    Api,
+    Api, Client,
     api::{DynamicObject, ListParams, WatchEvent, WatchParams},
+    client::Body,
+    core::{Request, Status},
 };
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Map, Value};
 use services_api::{Column, ErrorKind, Event, Kind, ResourceQuery, Row, ServiceError};
 use tokio::{
     sync::{broadcast, mpsc},
@@ -50,6 +59,172 @@ pub fn to_value(object: DynamicObject, kind: &Kind) -> Value {
     Value::Object(value)
 }
 
+/// An object as listed or watched, without its `managedFields`: they are often the largest
+/// part of it and nothing here reads them.
+#[derive(Clone, Debug)]
+pub struct Object(Map<String, Value>);
+
+impl Object {
+    /// The API server leaves the type out of the items of a list.
+    fn into_value(mut self, kind: &Kind) -> Value {
+        self.0["apiVersion"] = kind.id.api_version().into();
+        self.0["kind"] = kind.name.as_ref().into();
+        Value::Object(self.0)
+    }
+
+    fn resource_version(&self) -> Option<&str> {
+        self.0.get("metadata")?.get("resourceVersion")?.as_str()
+    }
+}
+
+impl<'de> Deserialize<'de> for Object {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Fields {
+            level: Level::Object,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Object,
+    Metadata,
+}
+
+struct Fields {
+    level: Level,
+}
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = Object;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a Kubernetes object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Object, A::Error> {
+        let mut fields = Map::new();
+        if self.level == Level::Object {
+            // Placed first, as every manifest has them.
+            fields.insert("apiVersion".into(), Value::Null);
+            fields.insert("kind".into(), Value::Null);
+        }
+        while let Some(key) = map.next_key::<String>()? {
+            match (self.level, key.as_str()) {
+                (Level::Object, "metadata") => {
+                    let metadata = map.next_value_seed(Fields {
+                        level: Level::Metadata,
+                    })?;
+                    fields.insert(key, Value::Object(metadata.0));
+                }
+                (Level::Metadata, "managedFields") => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+                _ => {
+                    let value = map.next_value()?;
+                    fields.insert(key, value);
+                }
+            }
+        }
+        Ok(Object(fields))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Fields {
+    type Value = Object;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Object, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+/// Reads a page of a list, handing over each item as soon as it is read. Building the whole page
+/// first would hold hundreds of objects at once, which is most of what a large list costs.
+struct Page<'a> {
+    each: &'a mut dyn FnMut(Object),
+}
+
+impl<'de> Visitor<'de> for Page<'_> {
+    type Value = ListMeta;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a Kubernetes list")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ListMeta, A::Error> {
+        let mut metadata = ListMeta::default();
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "metadata" => metadata = map.next_value()?,
+                "items" => map.next_value_seed(Items { each: self.each })?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(metadata)
+    }
+}
+
+struct Items<'a> {
+    each: &'a mut dyn FnMut(Object),
+}
+
+impl<'de> DeserializeSeed<'de> for Items<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Items<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a list of objects")
+    }
+
+    // Some aggregated APIs send null for no items.
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+        while let Some(object) = items.next_element::<Object>()? {
+            (self.each)(object);
+        }
+        Ok(())
+    }
+}
+
+/// The body of one page, as it came: the client's own text requests copy it once more.
+async fn list_page(
+    client: &Client,
+    request: &Request,
+    params: &ListParams,
+) -> Result<Bytes, kube::Error> {
+    let request = request.list(params).map_err(kube::Error::BuildRequest)?;
+    let response = client.send(request.map(Body::from)).await?;
+    let status = response.status();
+    let body = response.into_body().collect().await?.to_bytes();
+    if status.is_client_error() || status.is_server_error() {
+        let failure = serde_json::from_slice::<Status>(&body).unwrap_or_else(|_| {
+            let text = String::from_utf8_lossy(&body);
+            Status::failure(text.trim(), "").with_code(status.as_u16())
+        });
+        return Err(kube::Error::Api(failure.boxed()));
+    }
+    Ok(body)
+}
+
+fn read_page(body: &[u8], each: &mut dyn FnMut(Object)) -> Result<ListMeta, kube::Error> {
+    let mut parser = serde_json::Deserializer::from_slice(body);
+    parser
+        .deserialize_map(Page { each })
+        .map_err(kube::Error::SerdeError)
+}
+
 /// Lists, then watches from there, for ever. Only a full list is ever repeated, and only when
 /// the cluster no longer remembers where the watch left off.
 pub async fn follow(
@@ -60,6 +235,8 @@ pub async fn follow(
     mut recoveries: tokio::sync::watch::Receiver<u64>,
     mut on_change: impl FnMut(Change),
 ) {
+    let request = Request::new(api.resource_url());
+    let client = api.into_client();
     let mut retry = Duration::from_secs(1);
     'list: loop {
         let mut params = ListParams {
@@ -71,17 +248,20 @@ pub async fn follow(
         let mut version;
         let mut started = false;
         loop {
-            match api.list(&params).await {
+            if !started {
+                on_change(Change::ListStarted);
+                started = true;
+            }
+            let page = list_page(&client, &request, &params).await;
+            let page = page.and_then(|body| {
+                read_page(&body, &mut |object| {
+                    on_change(Change::Listed(object.into_value(kind)));
+                })
+            });
+            match page {
                 Ok(page) => {
-                    if !started {
-                        on_change(Change::ListStarted);
-                        started = true;
-                    }
-                    for object in page.items {
-                        on_change(Change::Listed(to_value(object, kind)));
-                    }
-                    version = page.metadata.resource_version.unwrap_or_default();
-                    match page.metadata.continue_.filter(|token| !token.is_empty()) {
+                    version = page.resource_version.unwrap_or_default();
+                    match page.continue_.filter(|token| !token.is_empty()) {
                         Some(token) => params = params.continue_token(&token),
                         None => break,
                     }
@@ -108,7 +288,13 @@ pub async fn follow(
         };
         loop {
             let opened = Instant::now();
-            let mut stream = match api.watch(&params, &version).await {
+            let watch = async {
+                let request = request
+                    .watch(&params, &version)
+                    .map_err(kube::Error::BuildRequest)?;
+                client.request_events::<Object>(request).await
+            };
+            let mut stream = match watch.await {
                 Ok(stream) => stream.boxed(),
                 Err(cause) if is_gone(&cause) => continue 'list,
                 Err(cause) => {
@@ -130,19 +316,19 @@ pub async fn follow(
                 let Some(event) = event else {
                     break;
                 };
-                let mut seen = |object: &DynamicObject| {
-                    if let Some(latest) = &object.metadata.resource_version {
-                        version.clone_from(latest);
+                let mut seen = |object: &Object| {
+                    if let Some(latest) = object.resource_version() {
+                        latest.clone_into(&mut version);
                     }
                 };
                 match event {
                     Ok(WatchEvent::Added(object) | WatchEvent::Modified(object)) => {
                         seen(&object);
-                        on_change(Change::Applied(to_value(object, kind)));
+                        on_change(Change::Applied(object.into_value(kind)));
                     }
                     Ok(WatchEvent::Deleted(object)) => {
                         seen(&object);
-                        on_change(Change::Deleted(to_value(object, kind)));
+                        on_change(Change::Deleted(object.into_value(kind)));
                     }
                     Ok(WatchEvent::Bookmark(bookmark)) => {
                         version = bookmark.metadata.resource_version;
@@ -181,7 +367,7 @@ pub struct SharedList {
 #[derive(Default)]
 struct State {
     columns: Vec<Column>,
-    rows: HashMap<Arc<str>, Row>,
+    rows: HashMap<Arc<str>, Arc<Row>>,
     listed: bool,
     error: Option<ServiceError>,
     /// Set once the watch stopped for want of an audience; nobody may join it after that.
@@ -337,7 +523,7 @@ async fn keep_current(list: &SharedList, cluster: &Cluster, query: &ResourceQuer
     };
     list.state.lock().columns = projector.columns();
 
-    let pending: Mutex<HashMap<Arc<str>, Option<Row>>> = Mutex::default();
+    let pending: Mutex<HashMap<Arc<str>, Option<Arc<Row>>>> = Mutex::default();
     let mut listing = HashMap::new();
     let following = follow(
         api,
@@ -349,7 +535,7 @@ async fn keep_current(list: &SharedList, cluster: &Cluster, query: &ResourceQuer
             Change::ListStarted => listing.clear(),
             Change::Listed(object) => {
                 let row = projector.row(&object);
-                listing.insert(row.uid.clone(), row);
+                listing.insert(row.uid.clone(), Arc::new(row));
             }
             Change::ListFinished => {
                 pending.lock().clear();
@@ -361,7 +547,7 @@ async fn keep_current(list: &SharedList, cluster: &Cluster, query: &ResourceQuer
             }
             Change::Applied(object) => {
                 let row = projector.row(&object);
-                pending.lock().insert(row.uid.clone(), Some(row));
+                pending.lock().insert(row.uid.clone(), Some(Arc::new(row)));
             }
             Change::Deleted(object) => {
                 let uid = object["metadata"]["uid"]
@@ -483,5 +669,127 @@ pub async fn object(
     tokio::select! {
         () = following => {}
         () = forward => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use kube::client::Body;
+    use services_api::KindId;
+
+    use super::*;
+    use crate::{cluster::resource, project};
+
+    fn deployment(name: &str, version: u32) -> Value {
+        serde_json::json!({
+            "metadata": {
+                "name": name, "namespace": "shop", "resourceVersion": version.to_string(),
+                "managedFields": [{"manager": "kubectl", "fieldsV1": {"f:spec": {}}}],
+            },
+            "spec": {"replicas": 2},
+        })
+    }
+
+    /// Answers as the API server would: a list in two pages, then a watch with one change.
+    async fn answer(request: http::Request<Body>) -> Result<http::Response<Body>, Infallible> {
+        let query = request.uri().query().unwrap_or_default().to_string();
+        let body = if query.contains("watch=true") {
+            assert!(query.contains("resourceVersion=20"), "{query}");
+            let mut changed = deployment("b", 21);
+            changed["apiVersion"] = "apps/v1".into();
+            changed["kind"] = "Deployment".into();
+            serde_json::json!({"type": "MODIFIED", "object": changed}).to_string() + "\n"
+        } else if query.contains("continue=next") {
+            serde_json::json!({"metadata": {"resourceVersion": "20"}, "items": [deployment("b", 2)]})
+                .to_string()
+        } else {
+            serde_json::json!({
+                "kind": "DeploymentList",
+                "items": [deployment("a", 1)],
+                "metadata": {"resourceVersion": "10", "continue": "next"},
+            })
+            .to_string()
+        };
+        Ok(http::Response::new(Body::from(body.into_bytes())))
+    }
+
+    #[tokio::test]
+    async fn lists_page_by_page_then_watches() {
+        let client = Client::new(tower::service_fn(answer), "default");
+        let kind = project::kind(KindId::new("apps", "v1", "deployments"), "Deployment", true);
+        let api = Api::all_with(client, &resource(&kind));
+        let (_recover, recoveries) = tokio::sync::watch::channel(0);
+        let mut seen = Vec::new();
+        let following = follow(api, &kind, None, None, recoveries, |change| {
+            seen.push(match change {
+                Change::ListStarted => "started".to_string(),
+                Change::Listed(object) => {
+                    // Placed first, as the editor shows them, and without managedFields.
+                    let keys: Vec<_> = object.as_object().unwrap().keys().cloned().collect();
+                    assert_eq!(keys, ["apiVersion", "kind", "metadata", "spec"]);
+                    assert_eq!(object["apiVersion"], "apps/v1");
+                    assert!(object["metadata"].get("managedFields").is_none());
+                    format!("listed {}", object["metadata"]["name"].as_str().unwrap())
+                }
+                Change::ListFinished => "finished".to_string(),
+                Change::Applied(object) => {
+                    assert!(object["metadata"].get("managedFields").is_none());
+                    format!(
+                        "applied {}",
+                        object["metadata"]["resourceVersion"].as_str().unwrap()
+                    )
+                }
+                Change::Deleted(_) => "deleted".to_string(),
+                Change::Failed(error) => format!("failed {}", error.message),
+                Change::Recovered => "recovered".to_string(),
+            });
+        });
+        tokio::time::timeout(Duration::from_millis(300), following)
+            .await
+            .ok();
+        assert_eq!(
+            seen[..5],
+            ["started", "listed a", "listed b", "finished", "applied 21"]
+        );
+    }
+
+    #[tokio::test]
+    async fn says_why_a_list_was_refused() {
+        let refuse = |_: http::Request<Body>| async {
+            let status = serde_json::json!({"kind": "Status", "status": "Failure", "code": 403,
+                "reason": "Forbidden", "message": "deployments is forbidden"});
+            let mut response = http::Response::new(Body::from(status.to_string().into_bytes()));
+            *response.status_mut() = http::StatusCode::FORBIDDEN;
+            Ok::<_, Infallible>(response)
+        };
+        let client = Client::new(tower::service_fn(refuse), "default");
+        let kind = project::kind(KindId::new("apps", "v1", "deployments"), "Deployment", true);
+        let api = Api::all_with(client, &resource(&kind));
+        let (_recover, recoveries) = tokio::sync::watch::channel(0);
+        let mut failure = None;
+        let following = follow(api, &kind, None, None, recoveries, |change| {
+            if let Change::Failed(error) = change {
+                failure.get_or_insert(error);
+            }
+        });
+        tokio::time::timeout(Duration::from_millis(100), following)
+            .await
+            .ok();
+        let failure = failure.expect("the refusal is reported");
+        assert_eq!(failure.kind, ErrorKind::Forbidden);
+        assert_eq!(failure.message, "deployments is forbidden");
+    }
+
+    #[test]
+    fn reads_a_list_without_items() {
+        let mut count = 0;
+        let meta = read_page(
+            br#"{"items": null, "metadata": {"resourceVersion": "5"}}"#,
+            &mut |_| count += 1,
+        )
+        .unwrap();
+        assert_eq!((count, meta.resource_version.as_deref()), (0, Some("5")));
     }
 }

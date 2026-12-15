@@ -99,9 +99,10 @@ pub fn connection_dot(connection: &Connection) -> gpui::AnyElement {
     }
 }
 
-pub fn status_label(status: &Status) -> Div {
+/// Shows a status in `container`, which can be a cell of its own.
+pub fn status_label(container: Div, status: &Status) -> Div {
     let color = theme::tone(status.tone);
-    div()
+    container
         .flex()
         .items_center()
         .gap_1p5()

@@ -25,7 +25,8 @@ actions!(terminal, [Copy, Paste]);
 const FONT_SIZE: Pixels = px(13.);
 const LINE_HEIGHT: Pixels = px(18.);
 const PADDING: Pixels = px(10.);
-const SCROLLBACK: usize = 5000;
+/// Each line kept costs a full row of 32-byte cells: 6 KB at 200 columns.
+const SCROLLBACK: usize = 2000;
 
 /// A shell in a running container.
 pub struct TerminalView {

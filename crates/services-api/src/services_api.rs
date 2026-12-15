@@ -87,7 +87,7 @@ pub enum Response {
     Contexts(Vec<ContextInfo>),
     Kinds(Vec<Kind>),
     Object(Box<ObjectDetail>),
-    Schema(serde_json::Value),
+    Schema(Arc<serde_json::Value>),
     Applied(Box<ObjectDetail>),
 }
 
@@ -121,10 +121,10 @@ pub enum Event {
     /// Replaces everything received before it on the same topic.
     Snapshot {
         columns: Vec<Column>,
-        rows: Vec<Row>,
+        rows: Vec<Arc<Row>>,
     },
     Changes {
-        upserted: Vec<Row>,
+        upserted: Vec<Arc<Row>>,
         removed: Vec<String>,
     },
     Object(Box<ObjectDetail>),

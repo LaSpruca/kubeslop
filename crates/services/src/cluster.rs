@@ -1,7 +1,7 @@
 //! One cluster: how to reach it and what it serves.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -14,7 +14,7 @@ use kube::{
     discovery::Discovery,
 };
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use services_api::{Column, Connection, ContextId, ErrorKind, Kind, KindId, ServiceError};
 use tokio::sync::{OnceCell, mpsc, watch};
 
@@ -285,8 +285,9 @@ impl Cluster {
         let client = self.client().await?;
         // One request on current clusters; one for each API group on older ones.
         let discovery = match Discovery::new(client.clone()).run_aggregated().await {
-            Ok(discovery) => discovery,
-            Err(_) => Discovery::new(client)
+            // Clusters too old for aggregated discovery can answer with an empty one.
+            Ok(discovery) if discovery.groups().next().is_some() => discovery,
+            _ => Discovery::new(client)
                 .run()
                 .await
                 .map_err(|cause| error(&cause))?,
@@ -391,7 +392,7 @@ impl Cluster {
             "" => format!("/openapi/v3/api/{}", kind.id.version),
             group => format!("/openapi/v3/apis/{group}/{}", kind.id.version),
         };
-        let document: Value = self.get(&path).await?;
+        let document = self.get_text(&path).await?;
         let schema = extract_schema(&document, &kind).ok_or_else(|| {
             let message = format!("The cluster has no schema for {}", kind.name);
             ServiceError::new(ErrorKind::NotFound, message)
@@ -409,6 +410,19 @@ impl Cluster {
         self.client()
             .await?
             .request(request)
+            .await
+            .map_err(|cause| error(&cause))
+    }
+
+    /// The body as it came, for documents too large to turn into values whole.
+    async fn get_text(&self, path: &str) -> Result<String, ServiceError> {
+        let request = http::Request::get(path)
+            .header(http::header::ACCEPT, "application/json")
+            .body(Vec::new())
+            .map_err(|error| ServiceError::new(ErrorKind::Other, error.to_string()))?;
+        self.client()
+            .await?
+            .request_text(request)
             .await
             .map_err(|cause| error(&cause))
     }
@@ -468,33 +482,64 @@ impl Cluster {
     }
 }
 
-/// Keeps only the definitions a kind refers to. The whole document can be megabytes.
-fn extract_schema(document: &Value, kind: &Kind) -> Option<Value> {
-    let schemas = document["components"]["schemas"].as_object()?;
-    let (root, _) = schemas.iter().find(|(_, schema)| {
-        schema["x-kubernetes-group-version-kind"]
-            .as_array()
-            .into_iter()
-            .flatten()
+/// Keeps only the definitions a kind refers to. The whole document can be megabytes, so the
+/// rest is never turned into values: as values it would take ten times as much.
+fn extract_schema(document: &str, kind: &Kind) -> Option<Value> {
+    #[derive(serde::Deserialize)]
+    struct Document<'a> {
+        #[serde(borrow)]
+        components: Components<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Components<'a> {
+        #[serde(borrow)]
+        schemas: BTreeMap<String, &'a RawValue>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Kinds {
+        #[serde(rename = "x-kubernetes-group-version-kind", default)]
+        kinds: Vec<GroupVersionKind>,
+    }
+    #[derive(serde::Deserialize)]
+    struct GroupVersionKind {
+        group: String,
+        version: String,
+        kind: String,
+    }
+
+    let schemas = serde_json::from_str::<Document>(document)
+        .ok()?
+        .components
+        .schemas;
+    let root = schemas.iter().find_map(|(name, schema)| {
+        // Only the definitions of whole kinds name one, near their start.
+        if !schema.get().contains("x-kubernetes-group-version-kind") {
+            return None;
+        }
+        let kinds = serde_json::from_str::<Kinds>(schema.get()).ok()?.kinds;
+        kinds
+            .iter()
             .any(|known| {
-                known["group"] == *kind.id.group
-                    && known["version"] == *kind.id.version
-                    && known["kind"] == *kind.name
+                known.group == *kind.id.group
+                    && known.version == *kind.id.version
+                    && known.kind == *kind.name
             })
+            .then(|| name.clone())
     })?;
     let mut wanted = vec![root.clone()];
-    let mut kept = BTreeSet::new();
+    let mut kept = serde_json::Map::new();
     while let Some(name) = wanted.pop() {
-        if let Some(schema) = schemas.get(&name)
-            && kept.insert(name)
-        {
-            references(schema, &mut wanted);
+        if kept.contains_key(&name) {
+            continue;
         }
+        let Some(schema) = schemas.get(&name) else {
+            continue;
+        };
+        let schema: Value = serde_json::from_str(schema.get()).ok()?;
+        references(&schema, &mut wanted);
+        kept.insert(name, schema);
     }
-    let kept: serde_json::Map<_, _> = kept
-        .into_iter()
-        .filter_map(|name| Some((name.clone(), schemas.get(&name)?.clone())))
-        .collect();
+    kept.sort_keys();
     Some(serde_json::json!({
         "$ref": format!("#/components/schemas/{root}"),
         "components": { "schemas": kept },
@@ -533,7 +578,7 @@ mod tests {
             "Other": {}
         }}});
         let kind = project::kind(KindId::new("shop.example.com", "v1", "webs"), "Web", true);
-        let schema = extract_schema(&document, &kind).unwrap();
+        let schema = extract_schema(&document.to_string(), &kind).unwrap();
         assert_eq!(schema["$ref"], "#/components/schemas/Web");
         let names: Vec<_> = schema["components"]["schemas"]
             .as_object()

@@ -3,7 +3,7 @@
 //! Positions come from a line scanner rather than a YAML parser, because a manifest is mostly
 //! looked at while it is half typed and a parser has nothing to say about those.
 
-use std::{collections::HashMap, ops::Range, rc::Rc};
+use std::{collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 use editor::{Assist, Completion, Diagnostic, Hover, Severity};
 use gpui::{App, Task};
@@ -265,7 +265,7 @@ fn strip_comment(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 pub struct Schema {
-    root: Value,
+    root: Arc<Value>,
 }
 
 /// What the schema says about a place in the document.
@@ -278,7 +278,7 @@ enum Found<'a> {
 }
 
 impl Schema {
-    pub fn new(root: Value) -> Self {
+    pub fn new(root: Arc<Value>) -> Self {
         Self { root }
     }
 
@@ -321,7 +321,7 @@ impl Schema {
     }
 
     fn at(&self, path: &[Step]) -> Found<'_> {
-        let mut schema = &self.root;
+        let mut schema = &*self.root;
         for step in path {
             match self.step(schema, step) {
                 Found::Schema(next) => schema = next,
@@ -586,7 +586,7 @@ fn is_open(schema: &Value) -> bool {
 
 /// Every mistake that can be found without a schema.
 pub fn structural_problems(text: &str) -> Vec<Diagnostic> {
-    Schema::new(Value::Null).diagnostics(text)
+    Schema::new(Arc::new(Value::Null)).diagnostics(text)
 }
 
 pub struct SchemaAssist(pub Rc<Schema>);
@@ -613,7 +613,7 @@ mod tests {
     use serde_json::json;
 
     fn schema() -> Schema {
-        Schema::new(json!({
+        Schema::new(Arc::new(json!({
             "type": "object",
             "properties": {
                 "kind": {"type": "string"},
@@ -629,7 +629,7 @@ mod tests {
                     "args": {"type": "array", "items": {"type": "string"}}
                 }}}
             }}}}
-        }))
+        })))
     }
 
     fn messages(text: &str) -> Vec<String> {

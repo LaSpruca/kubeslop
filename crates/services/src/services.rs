@@ -246,7 +246,7 @@ impl KubeServices {
             ))),
             Request::Schema { context, kind } => {
                 let schema = self.cluster(&context)?.schema(&kind).await?;
-                Ok(Response::Schema(Value::clone(&schema)))
+                Ok(Response::Schema(schema))
             }
             Request::Apply {
                 object,

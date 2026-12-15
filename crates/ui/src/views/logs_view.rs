@@ -22,6 +22,8 @@ use crate::{
 };
 
 const LIMIT: usize = 20_000;
+/// Lines can be long, such as JSON logs, so the count alone doesn't bound the memory.
+const LIMIT_BYTES: usize = 16 << 20;
 const TAIL: u32 = 1000;
 const LINE_HEIGHT: f32 = 18.;
 
@@ -32,6 +34,8 @@ pub struct LogsView {
     /// Positions of matching lines, counted from the first line ever received.
     matching: VecDeque<usize>,
     dropped: usize,
+    /// The length of the text of every line kept.
+    bytes: usize,
     filter: Entity<Editor>,
     needle: String,
     timestamps: bool,
@@ -69,6 +73,7 @@ impl LogsView {
             lines: VecDeque::new(),
             matching: VecDeque::new(),
             dropped: 0,
+            bytes: 0,
             filter,
             needle: String::new(),
             timestamps: false,
@@ -86,6 +91,7 @@ impl LogsView {
         self.lines.clear();
         self.matching.clear();
         self.dropped = 0;
+        self.bytes = 0;
         self.error = None;
         let mut events = AppState::get(cx)
             .services
@@ -108,10 +114,14 @@ impl LogsView {
                     if self.matches(&line) {
                         self.matching.push_back(self.dropped + self.lines.len());
                     }
+                    self.bytes += line.text.len();
                     self.lines.push_back(line);
                 }
-                while self.lines.len() > LIMIT {
-                    self.lines.pop_front();
+                while self.lines.len() > LIMIT || self.bytes > LIMIT_BYTES {
+                    let Some(line) = self.lines.pop_front() else {
+                        break;
+                    };
+                    self.bytes -= line.text.len();
                     self.dropped += 1;
                 }
                 while self

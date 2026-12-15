@@ -9,7 +9,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use futures::StreamExt as _;
 use services::KubeServices;
@@ -65,7 +65,7 @@ async fn wait<T>(stream: &mut EventStream, mut found: impl FnMut(Event) -> Optio
 
 struct Table {
     stream: EventStream,
-    rows: HashMap<String, Row>,
+    rows: HashMap<String, Arc<Row>>,
 }
 
 impl Table {
@@ -85,7 +85,7 @@ impl Table {
 
     async fn until(&mut self, done: impl Fn(&[&Row]) -> bool) {
         let rows = &mut self.rows;
-        if done(&rows.values().collect::<Vec<_>>()) {
+        if done(&rows.values().map(|row| &**row).collect::<Vec<_>>()) {
             return;
         }
         wait(&mut self.stream, |event| {
@@ -103,7 +103,7 @@ impl Table {
                 Event::Failed(error) => panic!("{error:?}"),
                 _ => {}
             }
-            done(&rows.values().collect::<Vec<_>>()).then_some(())
+            done(&rows.values().map(|row| &**row).collect::<Vec<_>>()).then_some(())
         })
         .await
     }

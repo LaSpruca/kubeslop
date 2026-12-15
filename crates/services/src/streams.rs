@@ -504,10 +504,9 @@ async fn sample(
         .iter()
         .filter_map(|pod| pod.metadata.name.as_deref())
         .collect();
-    let single = [measured.clone()];
     let items = measured["items"]
         .as_array()
-        .map_or(single.as_slice(), Vec::as_slice);
+        .map_or(std::slice::from_ref(&measured), Vec::as_slice);
     let mut sample = Sample {
         time: 0,
         cpu: 0.,

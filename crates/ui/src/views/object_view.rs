@@ -585,7 +585,10 @@ impl ObjectView {
                 };
                 table_row()
                     .child(cell(1.2).child(name))
-                    .child(cell(1.).children(container.status.as_ref().map(status_label)))
+                    .child(match &container.status {
+                        Some(status) => status_label(cell(1.), status),
+                        None => cell(1.),
+                    })
                     .child(
                         cell(3.)
                             .font_family(theme::MONO)
@@ -841,7 +844,7 @@ fn rows_table(id: &'static str, entries: &[Entry], columns: &[Column], show_stat
                     table_row()
                         .child(cell(2.2).child(object_link((id, index), object, name)))
                         .when(show_status, |this| {
-                            this.child(cell(1.).child(status_label(&entry.row.status)))
+                            this.child(status_label(cell(1.), &entry.row.status))
                         })
                         .children(columns.iter().map(|column| {
                             cell(width(column)).child(entry.cell(&column.name).to_string())
@@ -949,7 +952,7 @@ impl Render for ObjectView {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(SharedString::from(self.object.name.clone())),
             )
-            .child(status_label(&detail.row.status).flex_none())
+            .child(status_label(div(), &detail.row.status).flex_none())
             .child(div().flex_1())
             .child(div().flex_none().flex().gap_2().children(actions));
         let bar = div()

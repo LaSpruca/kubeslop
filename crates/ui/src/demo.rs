@@ -928,7 +928,10 @@ impl DemoServices {
         let first = lock(&self.state).matches(&query);
         let snapshot = Event::Snapshot {
             columns: columns(&query.kind.plural),
-            rows: first.values().map(|(_, row)| row.clone()).collect(),
+            rows: first
+                .values()
+                .map(|(_, row)| Arc::new(row.clone()))
+                .collect(),
         };
         let (state, executor) = (self.state.clone(), self.executor.clone());
         let changes = stream::unfold(first, move |mut seen| {
@@ -942,7 +945,7 @@ impl DemoServices {
                         .filter(|(uid, (changed, _))| {
                             seen.get(*uid).is_none_or(|old| old.0 != *changed)
                         })
-                        .map(|(_, (_, row))| row.clone())
+                        .map(|(_, (_, row))| Arc::new(row.clone()))
                         .collect();
                     let removed: Vec<_> = seen
                         .keys()
@@ -1165,7 +1168,7 @@ fn answer(state: &mut State, request: Request) -> Result<Response, ServiceError>
                 .collect(),
         )),
         Request::GetObject { object } => Ok(Response::Object(Box::new(state.detail(&object)?))),
-        Request::Schema { .. } => Ok(Response::Schema(schema())),
+        Request::Schema { .. } => Ok(Response::Schema(Arc::new(schema()))),
         Request::Apply {
             object,
             manifest,

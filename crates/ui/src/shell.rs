@@ -93,6 +93,7 @@ pub fn window_options(cx: &App) -> WindowOptions {
 
 pub fn open_window(cx: &mut App) -> gpui::Task<anyhow::Result<WindowHandle<Shell>>> {
     cx.open_window(window_options(cx), |window, cx| {
+        AppState::get(cx).host.clone().prepare_window(window);
         cx.new(|cx| Shell::new(window, cx))
     })
 }

@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, path::PathBuf, rc::Rc};
 
-use gpui::{App, Context, Task};
+use gpui::{App, Context, Task, Window};
 use serde::{Deserialize, Serialize};
 use services_api::{ContextId, ServiceError};
 
@@ -26,6 +26,9 @@ pub trait Host: 'static {
     fn has_files(&self) -> bool {
         false
     }
+
+    /// Adjusts a window the platform made, before anything is drawn in it.
+    fn prepare_window(&self, _window: &mut Window) {}
 }
 
 /// Everything the user arranged. It lives apart from kubeconfig, which is only ever read.

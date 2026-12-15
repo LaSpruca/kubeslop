@@ -228,10 +228,7 @@ impl ResourceList {
         match event {
             Event::Snapshot { columns, rows } => {
                 feed.columns = columns.into();
-                feed.rows = rows
-                    .into_iter()
-                    .map(|row| (row.uid.clone(), Arc::new(row)))
-                    .collect();
+                feed.rows = rows.into_iter().map(|row| (row.uid.clone(), row)).collect();
                 feed.state = FeedState::Live;
             }
             Event::Changes { upserted, removed } => {
@@ -242,7 +239,7 @@ impl ResourceList {
                 let now = Instant::now();
                 for row in upserted {
                     self.changed.insert(row.uid.clone(), now);
-                    feed.rows.insert(row.uid.clone(), Arc::new(row));
+                    feed.rows.insert(row.uid.clone(), row);
                 }
                 self.fade_highlights(cx);
             }
