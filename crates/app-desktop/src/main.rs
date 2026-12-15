@@ -70,42 +70,6 @@ impl Host for Desktop {
     fn has_files(&self) -> bool {
         self.services.is_some()
     }
-
-    fn prepare_window(&self, window: &mut gpui::Window) {
-        #[cfg(target_os = "macos")]
-        macos::draw_with_two_images(window);
-        #[cfg(not(target_os = "macos"))]
-        let _ = window;
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod macos {
-    use objc2::{msg_send, runtime::AnyObject, sel};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    /// GPUI asks for three images the size of the window to draw into, which on a large
-    /// display is over 100 MB. Two are plenty for a window that redraws when something changes:
-    /// one on screen and one being drawn.
-    pub fn draw_with_two_images(window: &gpui::Window) {
-        let view = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
-            Ok(RawWindowHandle::AppKit(handle)) => handle.ns_view.as_ptr().cast::<AnyObject>(),
-            _ => return,
-        };
-        // SAFETY: The view is the window's own, alive while the window is. The layer is only
-        // touched through selectors it is checked to answer.
-        unsafe {
-            let layer: *mut AnyObject = msg_send![view, layer];
-            let Some(layer) = layer.as_ref() else {
-                return log::warn!("the window has no layer to configure");
-            };
-            let answers: bool =
-                msg_send![layer, respondsToSelector: sel!(setMaximumDrawableCount:)];
-            if answers {
-                let _: () = msg_send![layer, setMaximumDrawableCount: 2usize];
-            }
-        }
-    }
 }
 
 /// Where each system keeps the settings of its applications.

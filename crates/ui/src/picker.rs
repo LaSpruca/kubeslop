@@ -11,7 +11,8 @@ use gpui::{
 
 use crate::{
     assets::IconName,
-    components::{Icon, popover},
+    components::{Icon, checkbox, popover},
+    stores::contexts::Selected,
     theme,
 };
 
@@ -21,6 +22,29 @@ pub struct PickerItem {
     pub detail: SharedString,
     pub icon: Option<IconName>,
     pub handler: Rc<dyn Fn(&mut Window, &mut App)>,
+    /// Makes the item a tick box: the picker stays open, so several can be chosen. Asked each
+    /// time it is drawn, since choosing one item can change others.
+    pub ticked: Option<Rc<dyn Fn(&App) -> bool>>,
+}
+
+impl PickerItem {
+    pub fn new(
+        label: impl Into<SharedString>,
+        handler: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            detail: SharedString::default(),
+            icon: None,
+            handler: Rc::new(handler),
+            ticked: None,
+        }
+    }
+
+    pub fn ticked(mut self, ticked: impl Fn(&App) -> bool + 'static) -> Self {
+        self.ticked = Some(Rc::new(ticked));
+        self
+    }
 }
 
 pub struct Picker {
@@ -105,8 +129,17 @@ impl Picker {
             .matches
             .get(self.selected)
             .and_then(|index| self.items.get(*index));
-        if let Some(item) = item {
-            let handler = item.handler.clone();
+        let Some(item) = item else {
+            return;
+        };
+        let handler = item.handler.clone();
+        if item.ticked.is_some() {
+            let picker = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                handler(window, cx);
+                picker.update(cx, |_, cx| cx.notify()).ok();
+            });
+        } else {
             cx.emit(DismissEvent);
             window.defer(cx, move |window, cx| handler(window, cx));
         }
@@ -134,6 +167,14 @@ impl Picker {
                         .cursor_pointer()
                         .when(row == self.selected, |this| this.bg(theme::selected()))
                         .hover(|this| this.bg(theme::selected()))
+                        .children(item.ticked.as_ref().map(|ticked| {
+                            let state = if ticked(cx) {
+                                Selected::All
+                            } else {
+                                Selected::None
+                            };
+                            checkbox(("tick", row), state)
+                        }))
                         .children(item.icon.map(Icon::new))
                         .child(
                             div()

@@ -93,7 +93,6 @@ pub fn window_options(cx: &App) -> WindowOptions {
 
 pub fn open_window(cx: &mut App) -> gpui::Task<anyhow::Result<WindowHandle<Shell>>> {
     cx.open_window(window_options(cx), |window, cx| {
-        AppState::get(cx).host.clone().prepare_window(window);
         cx.new(|cx| Shell::new(window, cx))
     })
 }
@@ -405,13 +404,15 @@ impl Shell {
                     .bg(theme::raised())
                     .cursor_pointer()
                     .hover(|this| this.border_color(theme::faint()))
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .child(Icon::new(IconName::Bell).size(14.))
+                    // Inside the button rather than over its corner: the button sits in the
+                    // window's corner, which is rounded and cuts off anything poking out.
                     .when(unread > 0, |this| {
-                        this.child(
+                        this.border_color(theme::accent()).child(
                             div()
-                                .absolute()
-                                .top(px(-5.))
-                                .right(px(-6.))
                                 .h(px(15.))
                                 .min_w(px(15.))
                                 .px_1()
@@ -488,6 +489,7 @@ fn palette_items(cx: &App) -> Vec<PickerItem> {
             handler: Rc::new(move |window, cx| {
                 navigate(entry.destination.clone(), false, window, cx)
             }),
+            ticked: None,
         });
     }
     for context in contexts.list(cx).filter(|context| !context.hidden) {
@@ -498,6 +500,7 @@ fn palette_items(cx: &App) -> Vec<PickerItem> {
             detail: "Work in this context".into(),
             icon: Some(IconName::Contexts),
             handler: Rc::new(move |_, cx| store.update(cx, |store, cx| store.solo(&id, cx))),
+            ticked: None,
         });
     }
     items.push(PickerItem {
@@ -505,6 +508,7 @@ fn palette_items(cx: &App) -> Vec<PickerItem> {
         detail: "Action".into(),
         icon: Some(IconName::Bell),
         handler: Rc::new(show_notifications),
+        ticked: None,
     });
     let store = state.contexts.clone();
     items.push(PickerItem {
@@ -512,6 +516,7 @@ fn palette_items(cx: &App) -> Vec<PickerItem> {
         detail: "Action".into(),
         icon: Some(IconName::Restart),
         handler: Rc::new(move |_, cx| store.update(cx, |store, cx| store.reload(cx))),
+        ticked: None,
     });
     let mut seen = std::collections::HashSet::new();
     for list in state.resources.read(cx).open_lists() {
@@ -535,6 +540,7 @@ fn palette_items(cx: &App) -> Vec<PickerItem> {
                 detail: format!("{} · {place}", object.kind_name).into(),
                 icon: None,
                 handler: Rc::new(move |window, cx| show_object(object.clone(), window, cx)),
+                ticked: None,
             });
         }
     }

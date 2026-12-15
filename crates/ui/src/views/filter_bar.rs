@@ -47,7 +47,8 @@ impl Filter {
 pub struct Filters {
     pub chips: Vec<Filter>,
     pub text: String,
-    pub namespace: Option<Arc<str>>,
+    /// The namespaces to show; none chosen means every namespace.
+    pub namespaces: BTreeSet<Arc<str>>,
 }
 
 impl Default for Filters {
@@ -55,7 +56,7 @@ impl Default for Filters {
         Self {
             chips: vec![Filter::new(SYSTEM, "False")],
             text: String::new(),
-            namespace: None,
+            namespaces: BTreeSet::new(),
         }
     }
 }
@@ -79,14 +80,12 @@ pub fn property<'a>(entry: &'a Entry, name: &str, labels: &'a Labels) -> Cow<'a,
 impl Filters {
     pub fn matches(&self, entry: &Entry, labels: &Labels) -> bool {
         let text = self.text.trim().to_lowercase();
-        self.namespace.as_ref().is_none_or(|namespace| {
-            // Cluster-scoped objects aren't in any namespace, so the choice doesn't apply.
-            entry.row.object.namespace.is_empty() || entry.row.object.namespace == *namespace
-        }) && self
-            .chips
-            .iter()
-            .filter(|chip| chip.enabled)
-            .all(|chip| property(entry, &chip.property, labels).eq_ignore_ascii_case(&chip.value))
+        let namespace = &entry.row.object.namespace;
+        // Cluster-scoped objects aren't in any namespace, so the choice doesn't apply.
+        (self.namespaces.is_empty() || namespace.is_empty() || self.namespaces.contains(namespace))
+            && self.chips.iter().filter(|chip| chip.enabled).all(|chip| {
+                property(entry, &chip.property, labels).eq_ignore_ascii_case(&chip.value)
+            })
             && (text.is_empty() || entry.row.object.name.to_lowercase().contains(&text))
     }
 
@@ -100,7 +99,7 @@ impl Filters {
                 .cloned()
                 .collect(),
             text: String::new(),
-            namespace: self.namespace.clone(),
+            namespaces: self.namespaces.clone(),
         }
     }
 }
@@ -187,8 +186,16 @@ impl FilterBar {
         self.changed(cx);
     }
 
-    pub fn set_namespace(&mut self, namespace: Option<Arc<str>>, cx: &mut Context<Self>) {
-        self.filters.namespace = namespace;
+    pub fn set_namespaces(&mut self, namespaces: BTreeSet<Arc<str>>, cx: &mut Context<Self>) {
+        self.filters.namespaces = namespaces;
+        self.changed(cx);
+    }
+
+    /// Adds the namespace to those shown, or takes it away.
+    pub fn toggle_namespace(&mut self, namespace: Arc<str>, cx: &mut Context<Self>) {
+        if !self.filters.namespaces.remove(&namespace) {
+            self.filters.namespaces.insert(namespace);
+        }
         self.changed(cx);
     }
 

@@ -278,8 +278,6 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "log",
- "objc2 0.6.5",
- "raw-window-handle",
  "serde_json",
  "services",
  "services-api",

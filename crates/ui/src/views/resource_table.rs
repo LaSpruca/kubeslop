@@ -1,4 +1,10 @@
-use std::{cmp::Ordering, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui::{
     AnyElement, App, Axis, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement,
@@ -217,25 +223,32 @@ impl ResourceTable {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let item = |label: String, namespace: Option<Arc<str>>| {
-            let bar = self.filter_bar.clone();
-            PickerItem {
-                label: label.into(),
-                detail: "".into(),
-                icon: None,
-                handler: Rc::new(move |_, cx| {
-                    bar.update(cx, |bar, cx| bar.set_namespace(namespace.clone(), cx))
-                }),
-            }
-        };
-        let items = std::iter::once(item("All namespaces".into(), None))
-            .chain(
-                self.list
-                    .read(cx)
-                    .namespaces()
-                    .into_iter()
-                    .map(|namespace| item(namespace.to_string(), Some(namespace))),
-            )
+        let bar = self.filter_bar.clone();
+        let every = PickerItem::new("All namespaces", {
+            let bar = bar.clone();
+            move |_, cx| bar.update(cx, |bar, cx| bar.set_namespaces(BTreeSet::new(), cx))
+        })
+        .ticked({
+            let bar = bar.clone();
+            move |cx| bar.read(cx).filters().namespaces.is_empty()
+        });
+        // Those chosen stay in the list even once nothing in them is left to show, so they can
+        // be taken away again.
+        let mut namespaces = self.list.read(cx).namespaces();
+        namespaces.extend(bar.read(cx).filters().namespaces.iter().cloned());
+        let items = std::iter::once(every)
+            .chain(namespaces.into_iter().map(|namespace| {
+                PickerItem::new(namespace.to_string(), {
+                    let (bar, namespace) = (bar.clone(), namespace.clone());
+                    move |_, cx| {
+                        bar.update(cx, |bar, cx| bar.toggle_namespace(namespace.clone(), cx))
+                    }
+                })
+                .ticked({
+                    let bar = bar.clone();
+                    move |cx| bar.read(cx).filters().namespaces.contains(&namespace)
+                })
+            }))
             .collect();
         let picker = cx.new(|cx| Picker::new("Find a namespace", 280., items, window, cx));
         overlays::show_popover(
@@ -273,7 +286,8 @@ impl ResourceTable {
             let namespace = object.namespace.clone();
             let label = format!("Only show {namespace}");
             items.push(MenuItem::new(label, IconName::Search, move |_, cx| {
-                bar.update(cx, |bar, cx| bar.set_namespace(Some(namespace.clone()), cx))
+                let only = BTreeSet::from([namespace.clone()]);
+                bar.update(cx, |bar, cx| bar.set_namespaces(only, cx))
             }));
         }
         overlays::show_menu(items, position, window, cx);
@@ -703,7 +717,16 @@ impl Render for ResourceTable {
             };
             banner(Tone::Error, format!("{label}: {error}{more}"))
         });
-        let namespace = self.filter_bar.read(cx).filters().namespace.clone();
+        let namespaces = &self.filter_bar.read(cx).filters().namespaces;
+        let namespace: SharedString = match namespaces.len() {
+            0 => "All namespaces".into(),
+            1 => namespaces
+                .iter()
+                .map(|namespace| namespace.to_string())
+                .collect::<String>()
+                .into(),
+            count => format!("{count} namespaces").into(),
+        };
         let count = match prepared.rows.len() {
             1 => "1 item".to_string(),
             count => format!("{count} items"),
@@ -732,12 +755,7 @@ impl Render for ResourceTable {
                     .bg(theme::panel())
                     .cursor_pointer()
                     .hover(|this| this.border_color(theme::faint()))
-                    .child(
-                        div()
-                            .max_w(px(180.))
-                            .truncate()
-                            .child(namespace.map_or("All namespaces".into(), SharedString::from)),
-                    )
+                    .child(div().max_w(px(180.)).truncate().child(namespace))
                     .child(Icon::new(IconName::Chevron).size(10.).open(true))
                     .on_click(cx.listener(Self::pick_namespace)),
             )
@@ -883,7 +901,9 @@ mod tests {
         filters.text = "WEB".into();
         assert_eq!(names(&filters, "Name", false), ["web-10"]);
         filters.text.clear();
-        filters.namespace = Some("kube-system".into());
+        filters.namespaces = BTreeSet::from(["kube-system".into()]);
         assert_eq!(names(&filters, "Name", false), ["dns-100"]);
+        filters.namespaces.insert("shop".into());
+        assert_eq!(names(&filters, "Name", false), ["dns-100", "web-10"]);
     }
 }
