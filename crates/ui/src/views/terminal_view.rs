@@ -11,7 +11,12 @@ use gpui::{
 use services_api::{Event, ObjectRef, Request, Topic};
 
 use super::object_view::running_pods;
-use vt100::{Parser, Screen};
+use vt100::Screen;
+
+mod replies;
+use replies::Replies;
+
+type Parser = vt100::Parser<Replies>;
 
 use crate::{
     ansi::resolve,
@@ -87,7 +92,7 @@ impl TerminalView {
             container: containers.first().cloned(),
             containers,
             session: String::new(),
-            parser: Parser::new(24, 80, SCROLLBACK),
+            parser: Parser::new_with_callbacks(24, 80, SCROLLBACK, Replies::default()),
             bounds: Bounds::default(),
             cell_width,
             scroll: 0.,
@@ -118,7 +123,7 @@ impl TerminalView {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         let (rows, columns) = self.parser.screen().size();
-        self.parser = Parser::new(rows, columns, SCROLLBACK);
+        self.parser = Parser::new_with_callbacks(rows, columns, SCROLLBACK, Replies::default());
         self.ended = None;
         self.selection = None;
         self.session = format!("{}-{}", cx.entity_id(), now_ms());
@@ -147,7 +152,20 @@ impl TerminalView {
 
     fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::ShellOutput(data) => self.parser.process(&data),
+            Event::ShellOutput(data) => {
+                self.parser.process(&data);
+                let replies = self.parser.callbacks_mut().take();
+                if !replies.is_empty() {
+                    // Answers are not typing, so they leave the scroll position and selection be.
+                    self.request(
+                        Request::ShellInput {
+                            session: self.session.clone(),
+                            data: replies,
+                        },
+                        cx,
+                    );
+                }
+            }
             Event::ShellExited(reason) => {
                 self.ended = Some(reason.unwrap_or_else(|| "The session ended".into()));
             }
