@@ -224,6 +224,10 @@ impl Render for Menu {
                         let icon_color = if *danger { color } else { theme::muted() };
                         div()
                             .id(index)
+                            .debug_selector({
+                                let label = label.clone();
+                                move || format!("menu {label}")
+                            })
                             .flex()
                             .items_center()
                             .gap_2()

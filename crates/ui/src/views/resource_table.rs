@@ -281,6 +281,16 @@ impl ResourceTable {
                 cx.write_to_clipboard(ClipboardItem::new_string(name.to_string()))
             }),
         ];
+        if object.kind.runs_pods() && AppState::get(cx).capabilities.read(cx).shell {
+            let object = object.clone();
+            items.push(MenuItem::new(
+                "Open shell",
+                IconName::Terminal,
+                move |window, cx| {
+                    shell::show_object_tab_beside(list, object.clone(), "Shell", window, cx)
+                },
+            ));
+        }
         if !object.namespace.is_empty() {
             let bar = self.filter_bar.clone();
             let namespace = object.namespace.clone();

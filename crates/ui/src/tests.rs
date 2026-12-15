@@ -293,6 +293,64 @@ fn tabs_move_between_panes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn log_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    let view = open(checkout(), "Logs", cx);
+    let logs = view.read_with(cx, |view, _| view.logs().unwrap());
+    let shown = |index, cx: &mut VisualTestContext| {
+        logs.read_with(cx, |logs, _| logs.shown(index).unwrap().to_string())
+    };
+    let text = |index: usize, cx: &mut VisualTestContext| {
+        let selector: &'static str = Box::leak(format!("log text {index}").into_boxed_str());
+        cx.debug_bounds(selector).expect("the line is on screen")
+    };
+    let copied = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("secondary-c");
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    };
+    // The view follows the end, so the first lines on screen are some way down.
+    let first = (0..1000)
+        .find(|index| {
+            let selector: &'static str = Box::leak(format!("log text {index}").into_boxed_str());
+            cx.debug_bounds(selector).is_some()
+        })
+        .expect("some lines are on screen");
+    // The first can be half hidden under the toolbar.
+    let first = first + 3;
+
+    // Dragged from the start of one line to past the end of the next.
+    let from = text(first, cx).origin + point(px(1.), px(9.));
+    let to = text(first + 1, cx).top_right() + point(px(80.), px(9.));
+    drag(from, to, cx);
+    let expected = format!("{}\n{}", shown(first, cx), shown(first + 1, cx));
+    assert_eq!(copied(cx), expected);
+
+    // A double click takes a word.
+    let word = text(first, cx).origin + point(px(2.), px(9.));
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: word,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(word, MouseButton::Left, Modifiers::default());
+    let word_shown = shown(first, cx);
+    // As in key=value logs: the key alone.
+    let word_shown = word_shown.split([' ', '=']).next().unwrap_or_default();
+    assert_eq!(copied(cx), word_shown);
+
+    // Colour codes are drawn, not copied.
+    let coloured = shown(5, cx);
+    assert_eq!(coloured, "INFO cache warmed in 42ms");
+    cx.simulate_keystrokes("secondary-a");
+    assert!(copied(cx).contains("\nINFO cache warmed in 42ms\n"));
+}
+
+#[gpui::test]
 fn a_gesture_scrolls_one_way(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
     cx.simulate_resize(size(px(700.), px(300.)));
@@ -386,6 +444,39 @@ fn completion_comes_from_the_schema(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     let text = editor.read_with(cx, |editor, _| editor.text());
     assert!(text.contains("  minReadySeconds: \n"), "{text}");
+}
+
+#[gpui::test]
+fn a_workload_opens_a_shell_in_one_of_its_pods(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let row = cx
+        .debug_bounds("row checkout")
+        .expect("the row is on screen");
+    let at = row.origin + point(px(40.), px(10.));
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+    settle(cx);
+    let item = cx
+        .debug_bounds("menu Open shell")
+        .expect("the menu offers a shell");
+    cx.simulate_click(item.center(), Modifiers::default());
+    settle(cx);
+
+    assert_eq!(panes(cx), [vec!["All workloads"], vec!["checkout"]]);
+    let view = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view().downcast::<ObjectView>().unwrap()
+    });
+    let terminal = view
+        .read_with(cx, |view, _| view.terminal())
+        .expect("the shell tab is open");
+    let pod = terminal.read_with(cx, |terminal, _| terminal.pod().clone());
+    assert_eq!(&*pod.kind_name, "Pod");
+    assert!(pod.name.starts_with("checkout-"), "{}", pod.name);
+    cx.simulate_keystrokes("w h o a m i enter");
+    settle(cx);
+    let screen = terminal.read_with(cx, |terminal, _| terminal.contents());
+    assert!(screen.contains("whoami\napp\n"), "{screen}");
 }
 
 #[gpui::test]

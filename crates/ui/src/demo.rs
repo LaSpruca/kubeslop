@@ -1002,6 +1002,8 @@ impl DemoServices {
             let text = match index % 11 {
                 3 => "level=warn msg=\"slow query\" duration=812ms table=orders".to_string(),
                 7 => "level=error msg=\"upstream timed out\" upstream=ledger attempt=1".into(),
+                // Many loggers colour their output, whether or not anyone is looking.
+                5 => "\x1b[32mINFO\x1b[0m cache warmed in \x1b[1m42ms\x1b[0m".into(),
                 _ => format!(
                     "level=info msg=\"request completed\" status=200 duration={}ms request_id={}",
                     4 + index * 7 % 60,

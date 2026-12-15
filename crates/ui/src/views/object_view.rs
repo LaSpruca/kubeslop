@@ -129,6 +129,11 @@ impl ObjectView {
     }
 
     #[cfg(test)]
+    #[cfg(test)]
+    pub fn logs(&self) -> Option<Entity<LogsView>> {
+        self.logs.clone()
+    }
+
     pub fn terminal(&self) -> Option<Entity<TerminalView>> {
         self.terminal.clone()
     }
@@ -261,9 +266,29 @@ impl ObjectView {
                 self.logs = Some(cx.new(|cx| LogsView::new(object, containers(true), window, cx)));
             }
             Tab::Shell if self.terminal.is_none() => {
-                let object = self.object.clone();
-                self.terminal =
-                    Some(cx.new(|cx| TerminalView::new(object, containers(false), window, cx)));
+                // A workload has no shell of its own: it opens in one of its pods, which can be
+                // switched between.
+                let pods = (!self.object.kind.is("", "pods"))
+                    .then(|| self.pods.as_ref().map(|(_, list)| list.clone()))
+                    .flatten();
+                let pod = match &pods {
+                    None => Some(self.object.clone()),
+                    Some(pods) => running_pods(pods, cx).into_iter().next(),
+                };
+                if let Some(pod) = pod {
+                    let containers = containers(false);
+                    let terminal = cx.new(|cx| {
+                        let view = TerminalView::new(pod, containers, window, cx);
+                        match pods {
+                            Some(pods) => view.with_pods(pods),
+                            None => view,
+                        }
+                    });
+                    // The shell can turn up after the tab was chosen, once there is a pod to
+                    // open it in; the keyboard is meant for it either way.
+                    window.focus(&terminal.focus_handle(cx), cx);
+                    self.terminal = Some(terminal);
+                }
             }
             _ => {}
         }
@@ -928,14 +953,26 @@ impl Render for ObjectView {
         if kind.runs_pods() {
             tabs.push((Tab::Logs, "Logs"));
         }
-        if kind.is("", "pods") && capabilities.shell {
+        let shell = kind.runs_pods() && capabilities.shell;
+        if shell {
             tabs.push((Tab::Shell, "Shell"));
         }
         let unsaved = self.has_unsaved_changes(cx);
-        let actions = match capabilities.edit && !self.deleted {
+        let mut actions = match capabilities.edit && !self.deleted {
             true => self.render_actions(&detail, cx),
             false => Vec::new(),
         };
+        if shell && !self.deleted && self.tab != Tab::Shell {
+            actions.insert(
+                0,
+                Button::new("open-shell", "Shell")
+                    .icon(IconName::Terminal)
+                    .tooltip("Open a shell in a container")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.select(Tab::Shell, window, cx)),
+                    ),
+            );
+        }
         let header = div()
             .flex_none()
             .px_4()
@@ -999,11 +1036,18 @@ impl Render for ObjectView {
                 .min_h_0()
                 .children(self.logs.clone())
                 .into_any_element(),
-            Tab::Shell => div()
-                .flex_1()
-                .min_h_0()
-                .children(self.terminal.clone())
-                .into_any_element(),
+            Tab::Shell => match (&self.terminal, &self.pods) {
+                (Some(terminal), _) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(terminal.clone())
+                    .into_any_element(),
+                (None, Some((_, pods))) if pods.read(cx).is_loading() => {
+                    empty("Looking for a running pod…").into_any_element()
+                }
+                (None, _) => empty("No pod is running, so there is nowhere to open a shell.")
+                    .into_any_element(),
+            },
         };
         page.child(header)
             .child(bar)
@@ -1025,6 +1069,16 @@ impl Render for ObjectView {
             )
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
     }
+}
+
+/// The pods in a list that a shell can be opened in.
+pub fn running_pods(pods: &Entity<ResourceList>, cx: &App) -> Vec<ObjectRef> {
+    pods.read(cx)
+        .entries()
+        .into_iter()
+        .filter(|entry| &*entry.row.status.text == "Running")
+        .map(|entry| entry.row.object.clone())
+        .collect()
 }
 
 #[doc(hidden)]

@@ -1,6 +1,7 @@
 //! The interface, written against [`services_api::Services`] and nothing else, so that it runs
 //! the same on the desktop and in the browser.
 
+mod ansi;
 pub mod assets;
 pub mod components;
 pub mod demo;

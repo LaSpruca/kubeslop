@@ -21,6 +21,7 @@ use crate::{
     views::{
         clusters::{self, Clusters},
         filter_bar::{Filter, Filters},
+        logs_view,
         notifications::{CloseDrawer, NotificationDrawer},
         object_view::{self, ObjectView},
         resource_table::{self, ResourceTable},
@@ -63,6 +64,7 @@ pub fn init(services: ServicesHandle, host: Rc<dyn Host>, cx: &mut App) {
     workspace::bind_keys(cx);
     resource_table::bind_keys(cx);
     terminal_view::bind_keys(cx);
+    logs_view::bind_keys(cx);
     yaml_view::bind_keys(cx);
     editor::bind(
         cx,
@@ -149,6 +151,32 @@ pub fn show_object_beside(list: EntityId, object: ObjectRef, window: &mut Window
                 cx.new(|cx| ObjectView::new(object, window, cx))
             })
         });
+    });
+}
+
+/// Like `show_object_beside`, on one of the object's tabs, such as "Shell".
+pub fn show_object_tab_beside(
+    list: EntityId,
+    object: ObjectRef,
+    tab: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.defer(cx, move |window, cx| {
+        let key = object_view::key(&object);
+        let view = workspace(cx).update(cx, |workspace, cx| {
+            workspace.open_beside(list, &key, window, cx, |window, cx| {
+                cx.new(|cx| ObjectView::new(object, window, cx))
+            });
+            workspace
+                .active_item(cx)?
+                .view()
+                .downcast::<ObjectView>()
+                .ok()
+        });
+        if let Some(view) = view {
+            object_view::show_tab(&view, tab, window, cx);
+        }
     });
 }
 

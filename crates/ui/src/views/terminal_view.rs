@@ -2,20 +2,23 @@ use std::ops::Range;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Focusable, Font, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent, Keystroke,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, Font, FontStyle, FontWeight, IntoElement, KeyDownEvent, Keystroke,
     MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, ParentElement, Pixels, Point, Render,
     ScrollEvent, Styled, StyledText, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
-    actions, canvas, div, point, prelude::*, px, rgb, size,
+    actions, canvas, div, point, prelude::*, px, size,
 };
 use services_api::{Event, ObjectRef, Request, Topic};
-use vt100::{Color, Parser, Screen};
+
+use super::object_view::running_pods;
+use vt100::{Parser, Screen};
 
 use crate::{
+    ansi::resolve,
     assets::IconName,
     components::{Button, MenuItem},
     overlays,
-    stores::AppState,
+    stores::{AppState, resources::ResourceList},
     theme,
     time::now_ms,
 };
@@ -31,6 +34,8 @@ const SCROLLBACK: usize = 2000;
 /// A shell in a running container.
 pub struct TerminalView {
     pod: ObjectRef,
+    /// For a workload's shell, its pods, to choose between.
+    pods: Option<Entity<ResourceList>>,
     containers: Vec<String>,
     container: Option<String>,
     session: String,
@@ -78,6 +83,7 @@ impl TerminalView {
             .map_or(FONT_SIZE * 0.6, |advance| advance.width);
         let mut view = Self {
             pod,
+            pods: None,
             container: containers.first().cloned(),
             containers,
             session: String::new(),
@@ -93,6 +99,16 @@ impl TerminalView {
         };
         view.start(cx);
         view
+    }
+
+    pub fn with_pods(mut self, pods: Entity<ResourceList>) -> Self {
+        self.pods = Some(pods);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn pod(&self) -> &ObjectRef {
+        &self.pod
     }
 
     #[cfg(test)]
@@ -340,28 +356,6 @@ fn ordered(selection: ((u16, u16), (u16, u16))) -> ((u16, u16), (u16, u16)) {
     (a.min(b), a.max(b))
 }
 
-/// The standard 256-colour palette, with the first sixteen matched to the theme.
-fn resolve(color: Color) -> Option<Hsla> {
-    const BASE: [u32; 16] = [
-        0x30353f, 0xec6a6a, 0x56c288, 0xe5b45a, 0x5aa9f7, 0xc58af0, 0x56c5c9, 0xc3c8d1, 0x646c7a,
-        0xff8f8f, 0x7fdca9, 0xf3cd85, 0x8cc4ff, 0xdaaef8, 0x86dde0, 0xf2f4f8,
-    ];
-    let value = match color {
-        Color::Default => return None,
-        Color::Rgb(red, green, blue) => {
-            u32::from(red) << 16 | u32::from(green) << 8 | u32::from(blue)
-        }
-        Color::Idx(index @ 0..16) => BASE[usize::from(index)],
-        Color::Idx(index @ 16..232) => {
-            let index = u32::from(index) - 16;
-            let level = |step: u32| if step == 0 { 0 } else { 55 + step * 40 };
-            level(index / 36) << 16 | level(index / 6 % 6) << 8 | level(index % 6)
-        }
-        Color::Idx(index) => (8 + (u32::from(index) - 232) * 10) * 0x01_01_01,
-    };
-    Some(Hsla::from(rgb(value)))
-}
-
 /// What a real terminal would send for a key.
 fn key_bytes(keystroke: &Keystroke, application_cursor: bool) -> Option<Vec<u8>> {
     let modifiers = keystroke.modifiers;
@@ -576,6 +570,34 @@ impl Render for TerminalView {
                     overlays::show_menu(items, event.position(), window, cx);
                 })
         });
+        let pod_picker = self.pods.clone().map(|pods| {
+            let this = cx.entity();
+            let current = self.pod.clone();
+            Button::new("pod", current.name.to_string())
+                .icon(IconName::ChevronDown)
+                .tooltip("Open a shell in another pod")
+                .on_click(move |event, window, cx| {
+                    let items = running_pods(&pods, cx)
+                        .into_iter()
+                        .map(|pod| {
+                            let this = this.clone();
+                            let on = pod == current;
+                            MenuItem::new(
+                                pod.name.to_string(),
+                                IconName::Workloads,
+                                move |_, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.pod = pod.clone();
+                                        this.start(cx);
+                                    })
+                                },
+                            )
+                            .checked(on)
+                        })
+                        .collect();
+                    overlays::show_menu(items, event.position(), window, cx);
+                })
+        });
         div()
             .relative()
             .size_full()
@@ -648,7 +670,16 @@ impl Render for TerminalView {
                             }),
                     ),
             )
-            .children(picker.map(|picker| div().absolute().top_2().right_3().child(picker)))
+            .child(
+                div()
+                    .absolute()
+                    .top_2()
+                    .right_3()
+                    .flex()
+                    .gap_2()
+                    .children(pod_picker)
+                    .children(picker),
+            )
             .children(self.ended.clone().map(|reason| {
                 div()
                     .flex_none()
@@ -693,12 +724,5 @@ mod tests {
         assert_eq!(bytes("cmd-c"), None);
         let up = Keystroke::parse("up").unwrap();
         assert_eq!(key_bytes(&up, true), Some(b"\x1bOA".to_vec()));
-    }
-
-    #[test]
-    fn maps_colours() {
-        assert_eq!(resolve(Color::Default), None);
-        assert_eq!(resolve(Color::Idx(196)), resolve(Color::Rgb(255, 0, 0)));
-        assert_eq!(resolve(Color::Idx(255)), resolve(Color::Rgb(238, 238, 238)));
     }
 }

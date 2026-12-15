@@ -1,15 +1,18 @@
-use std::{collections::VecDeque, ops::Range};
+use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
 
 use editor::{Editor, EditorEvent};
 use futures::StreamExt as _;
 use gpui::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla, IntoElement, ParentElement,
-    Render, ScrollEvent, ScrollStrategy, Styled, Task, UniformListScrollHandle, Window, div,
-    prelude::*, px, uniform_list,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle, FontWeight,
+    Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
+    Render, ScrollEvent, ScrollStrategy, SharedString, Styled, StyledText, Task, TextRun,
+    UnderlineStyle, UniformListScrollHandle, Window, actions, canvas, div, prelude::*, px,
+    uniform_list,
 };
 use services_api::{Event, LogLine, LogQuery, ObjectRef, ServiceError, Tone, Topic};
 
 use crate::{
+    ansi::{self, Emphasis, Span},
     assets::IconName,
     components::{
         Button, Icon, IconButton, MenuItem, OneWayScroll as _, ScrollbarState, banner, checkbox,
@@ -26,11 +29,36 @@ const LIMIT: usize = 20_000;
 const LIMIT_BYTES: usize = 16 << 20;
 const TAIL: u32 = 1000;
 const LINE_HEIGHT: f32 = 18.;
+const FONT_SIZE: f32 = 12.;
+
+actions!(logs, [Copy, SelectAll]);
+
+pub fn bind_keys(cx: &mut App) {
+    let bindings: Vec<(&str, Box<dyn gpui::Action>)> = if cfg!(target_os = "macos") {
+        vec![("cmd-c", Box::new(Copy)), ("cmd-a", Box::new(SelectAll))]
+    } else {
+        vec![("ctrl-c", Box::new(Copy)), ("ctrl-a", Box::new(SelectAll))]
+    };
+    editor::bind(cx, Some("Logs"), bindings);
+}
+
+/// A line as shown: its text without escape codes, and how its parts are drawn.
+struct Line {
+    log: LogLine,
+    spans: Vec<Span>,
+}
+
+/// A place in the text: the line, counted from the first line ever received, and a byte in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Position {
+    line: usize,
+    offset: usize,
+}
 
 pub struct LogsView {
     query: LogQuery,
     containers: Vec<String>,
-    lines: VecDeque<LogLine>,
+    lines: VecDeque<Line>,
     /// Positions of matching lines, counted from the first line ever received.
     matching: VecDeque<usize>,
     dropped: usize,
@@ -44,6 +72,14 @@ pub struct LogsView {
     scroll: UniformListScrollHandle,
     scrollbars: [ScrollbarState; 2],
     stream: Task<()>,
+    /// Where the selection started, and where it has got to.
+    selection: Option<(Position, Position)>,
+    selecting: bool,
+    /// Where the text of each line drawn last starts, to find what the mouse is over.
+    drawn: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
+    /// The width of a character: logs are in a monospaced font.
+    advance: Pixels,
+    lines_focus: FocusHandle,
 }
 
 impl LogsView {
@@ -62,6 +98,11 @@ impl LogsView {
             }
         })
         .detach();
+        let text_system = window.text_system();
+        let font_id = text_system.resolve_font(&gpui::font(theme::MONO));
+        let advance = text_system
+            .advance(font_id, px(FONT_SIZE), 'm')
+            .map_or(px(FONT_SIZE * 0.6), |advance| advance.width);
         let mut view = Self {
             query: LogQuery {
                 object,
@@ -82,6 +123,11 @@ impl LogsView {
             scroll: UniformListScrollHandle::new(),
             scrollbars: Default::default(),
             stream: Task::ready(()),
+            selection: None,
+            selecting: false,
+            drawn: Rc::default(),
+            advance,
+            lines_focus: cx.focus_handle(),
         };
         view.restart(cx);
         view
@@ -93,6 +139,7 @@ impl LogsView {
         self.dropped = 0;
         self.bytes = 0;
         self.error = None;
+        self.selection = None;
         let mut events = AppState::get(cx)
             .services
             .subscribe(Topic::Logs(self.query.clone()));
@@ -110,18 +157,20 @@ impl LogsView {
         match event {
             Event::Logs(lines) => {
                 self.error = None;
-                for line in lines {
+                for mut log in lines {
+                    let spans = ansi::strip(&mut log.text);
+                    let line = Line { log, spans };
                     if self.matches(&line) {
                         self.matching.push_back(self.dropped + self.lines.len());
                     }
-                    self.bytes += line.text.len();
+                    self.bytes += line.log.text.len();
                     self.lines.push_back(line);
                 }
                 while self.lines.len() > LIMIT || self.bytes > LIMIT_BYTES {
                     let Some(line) = self.lines.pop_front() else {
                         break;
                     };
-                    self.bytes -= line.text.len();
+                    self.bytes -= line.log.text.len();
                     self.dropped += 1;
                 }
                 while self
@@ -147,10 +196,186 @@ impl LogsView {
         }
     }
 
-    fn matches(&self, line: &LogLine) -> bool {
+    fn matches(&self, line: &Line) -> bool {
         self.needle.is_empty()
-            || line.text.to_lowercase().contains(&self.needle)
-            || line.pod.contains(&self.needle)
+            || line.log.text.to_lowercase().contains(&self.needle)
+            || line.log.pod.contains(&self.needle)
+    }
+
+    /// The text of a line as shown, counting the lines the filter lets through.
+    #[cfg(test)]
+    pub fn shown(&self, index: usize) -> Option<&str> {
+        let line = self.line(*self.matching.get(index)?)?;
+        Some(&line.log.text)
+    }
+
+    fn line(&self, absolute: usize) -> Option<&Line> {
+        self.lines.get(absolute.checked_sub(self.dropped)?)
+    }
+
+    /// The place under the mouse, going by the lines drawn last. Above or below them, the
+    /// nearest line drawn.
+    fn position_at(&self, point: Point<Pixels>) -> Option<Position> {
+        let drawn = self.drawn.borrow();
+        let distance = |bounds: &Bounds<Pixels>| {
+            if point.y < bounds.top() {
+                bounds.top() - point.y
+            } else if point.y > bounds.bottom() {
+                point.y - bounds.bottom()
+            } else {
+                px(0.)
+            }
+        };
+        let (line, bounds) = drawn.iter().min_by_key(|(_, bounds)| distance(bounds))?;
+        let text = &self.line(*line)?.log.text;
+        let column = ((point.x - bounds.left()) / self.advance).round().max(0.) as usize;
+        let offset = text
+            .char_indices()
+            .nth(column)
+            .map_or(text.len(), |(at, _)| at);
+        Some(Position {
+            line: *line,
+            offset,
+        })
+    }
+
+    fn ordered_selection(&self) -> Option<(Position, Position)> {
+        let (anchor, head) = self.selection?;
+        Some((anchor.min(head), anchor.max(head)))
+    }
+
+    /// The part of a line that is selected, if any.
+    fn selected_in(&self, absolute: usize, length: usize) -> Option<Range<usize>> {
+        let (start, end) = self.ordered_selection()?;
+        if absolute < start.line || absolute > end.line {
+            return None;
+        }
+        let from = if absolute == start.line {
+            start.offset
+        } else {
+            0
+        };
+        let to = if absolute == end.line {
+            end.offset
+        } else {
+            length
+        };
+        (from < to).then(|| from.min(length)..to.min(length))
+    }
+
+    /// The selected text, from the lines the filter lets through.
+    fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.ordered_selection()?;
+        let lines: Vec<_> = self
+            .matching
+            .iter()
+            .filter(|absolute| (start.line..=end.line).contains(absolute))
+            .filter_map(|absolute| {
+                let text = &self.line(*absolute)?.log.text;
+                let from = if *absolute == start.line {
+                    start.offset
+                } else {
+                    0
+                };
+                let to = if *absolute == end.line {
+                    end.offset
+                } else {
+                    text.len()
+                };
+                text.get(from.min(text.len())..to.min(text.len()))
+            })
+            .collect();
+        Some(lines.join("\n")).filter(|text| !text.is_empty())
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        let (Some(first), Some(last)) = (self.matching.front(), self.matching.back()) else {
+            return;
+        };
+        let length = self.line(*last).map_or(0, |line| line.log.text.len());
+        self.selection = Some((
+            Position {
+                line: *first,
+                offset: 0,
+            },
+            Position {
+                line: *last,
+                offset: length,
+            },
+        ));
+        self.follow = false;
+        cx.notify();
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.lines_focus, cx);
+        let Some(at) = self.position_at(event.position) else {
+            return;
+        };
+        let text = self.line(at.line).map_or("", |line| line.log.text.as_str());
+        self.selection = Some(match event.click_count {
+            1 if event.modifiers.shift => match self.selection {
+                Some((anchor, _)) => (anchor, at),
+                None => (at, at),
+            },
+            1 => (at, at),
+            2 => {
+                let words = word_around(text, at.offset);
+                let place = |offset| Position {
+                    line: at.line,
+                    offset,
+                };
+                (place(words.start), place(words.end))
+            }
+            _ => (
+                Position {
+                    line: at.line,
+                    offset: 0,
+                },
+                Position {
+                    line: at.line,
+                    offset: text.len(),
+                },
+            ),
+        });
+        self.selecting = true;
+        if event.click_count > 1 {
+            // A selection is something to read: the text holds still for it.
+            self.follow = false;
+        }
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(at) = self.position_at(event.position) else {
+            return;
+        };
+        if let Some((anchor, head)) = &mut self.selection
+            && *head != at
+        {
+            *head = at;
+            if *anchor != at {
+                self.follow = false;
+            }
+            cx.notify();
+        }
+    }
+
+    fn mouse_up(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.selecting = false;
+        if self.selection.is_some_and(|(anchor, head)| anchor == head) {
+            self.selection = None;
+            cx.notify();
+        }
     }
 
     fn refilter(&mut self) {
@@ -172,8 +397,17 @@ impl LogsView {
         let many_pods = !self.query.object.kind.is("", "pods");
         range
             .filter_map(|index| {
-                let line = self.lines.get(self.matching.get(index)? - self.dropped)?;
+                let absolute = *self.matching.get(index)?;
+                let Line { log: line, spans } = self.line(absolute)?;
                 let time = line.time.filter(|_| self.timestamps);
+                let selected = self.selected_in(absolute, line.text.len());
+                let text = StyledText::new(SharedString::from(line.text.clone())).with_runs(runs(
+                    &line.text,
+                    spans,
+                    selected,
+                    level_color(&line.text),
+                ));
+                let drawn = self.drawn.clone();
                 Some(
                     div()
                         .h(px(LINE_HEIGHT))
@@ -199,13 +433,98 @@ impl LogsView {
                         })
                         .child(
                             div()
-                                .text_color(level_color(&line.text))
-                                .child(line.text.clone()),
+                                .debug_selector(move || format!("log text {index}"))
+                                .relative()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .child(text)
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            drawn.borrow_mut().push((absolute, bounds));
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .size_full(),
+                                ),
                         ),
                 )
             })
             .collect()
     }
+}
+
+/// The runs to draw a line with: its own colours where it has them, the colour for its level
+/// elsewhere, and the selection behind.
+fn runs(text: &str, spans: &[Span], selected: Option<Range<usize>>, color: Hsla) -> Vec<TextRun> {
+    let mut cuts = vec![0, text.len()];
+    for span in spans {
+        cuts.extend([span.range.start, span.range.end]);
+    }
+    if let Some(selected) = &selected {
+        cuts.extend([selected.start, selected.end]);
+    }
+    cuts.retain(|cut| *cut <= text.len());
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .map(|pair| {
+            let (start, end) = (pair[0], pair[1]);
+            let emphasis = spans
+                .iter()
+                .find(|span| span.range.contains(&start))
+                .map_or_else(Emphasis::default, |span| span.emphasis);
+            let mut font = gpui::font(theme::MONO);
+            if emphasis.bold {
+                font.weight = FontWeight::BOLD;
+            }
+            if emphasis.italic {
+                font.style = FontStyle::Italic;
+            }
+            let mut color = emphasis.color.unwrap_or(color);
+            if emphasis.faint {
+                color = color.opacity(0.6);
+            }
+            let selected = selected
+                .as_ref()
+                .is_some_and(|range| range.contains(&start));
+            TextRun {
+                len: end - start,
+                font,
+                color,
+                background_color: if selected {
+                    Some(theme::accent().opacity(0.35))
+                } else {
+                    emphasis.background
+                },
+                underline: emphasis.underline.then(|| UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(color),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            }
+        })
+        .collect()
+}
+
+/// The word around a byte of `text`, for a double click.
+fn word_around(text: &str, offset: usize) -> Range<usize> {
+    let is_word = |character: char| character.is_alphanumeric() || "_-./:@".contains(character);
+    let offset = offset.min(text.len());
+    let start = text[..offset]
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| is_word(*character))
+        .last()
+        .map_or(offset, |(at, _)| at);
+    let end = text[offset..]
+        .char_indices()
+        .find(|(_, character)| !is_word(*character))
+        .map_or(text.len(), |(at, _)| offset + at);
+    start..end
 }
 
 /// Colours lines that announce themselves as a warning or an error, in the common formats:
@@ -252,6 +571,7 @@ impl Focusable for LogsView {
 
 impl Render for LogsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn.borrow_mut().clear();
         let toggle = |id: &'static str, label: &'static str, on: bool| {
             let state = if on { Selected::All } else { Selected::None };
             div()
@@ -359,8 +679,8 @@ impl Render for LogsView {
                         let text: Vec<_> = this
                             .matching
                             .iter()
-                            .filter_map(|index| this.lines.get(index - this.dropped))
-                            .map(|line| line.text.as_str())
+                            .filter_map(|index| this.line(*index))
+                            .map(|line| line.log.text.as_str())
                             .collect();
                         cx.write_to_clipboard(ClipboardItem::new_string(text.join("\n")));
                     },
@@ -386,11 +706,19 @@ impl Render for LogsView {
             } else {
                 div()
                     .id("lines")
+                    .track_focus(&self.lines_focus)
+                    .key_context("Logs")
+                    .on_action(cx.listener(Self::copy))
+                    .on_action(cx.listener(Self::select_all))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_move(cx.listener(Self::mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+                    .cursor_text()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .font_family(theme::MONO)
-                    .text_size(px(12.))
+                    .text_size(px(FONT_SIZE))
                     // Scrolling back is how people ask for the text to hold still.
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                         if this.follow && event.delta.pixel_delta(px(LINE_HEIGHT)).y > px(0.) {
@@ -446,5 +774,33 @@ mod tests {
             assert_eq!(level_color(line), theme::text(), "{line}");
         }
         assert_eq!(level_color("WARN disk"), theme::warning());
+    }
+
+    #[test]
+    fn finds_words() {
+        let text = "GET /api/v1/pods 200 in 3ms";
+        assert_eq!(&text[word_around(text, 6)], "/api/v1/pods");
+        assert_eq!(&text[word_around(text, 0)], "GET");
+        assert_eq!(&text[word_around(text, text.len())], "3ms");
+        assert_eq!(word_around(text, 3), 0..3);
+    }
+
+    #[test]
+    fn runs_cover_the_line() {
+        let text = "ERROR disk full";
+        let spans = [Span {
+            range: 0..5,
+            emphasis: Emphasis {
+                bold: true,
+                ..Emphasis::default()
+            },
+        }];
+        let runs = runs(text, &spans, Some(3..9), theme::text());
+        let lengths: Vec<_> = runs.iter().map(|run| run.len).collect();
+        assert_eq!(lengths, [3, 2, 4, 6]);
+        assert_eq!(runs[1].font.weight, FontWeight::BOLD);
+        assert!(runs[1].background_color.is_some());
+        assert!(runs[3].background_color.is_none());
+        assert!(super::runs("", &[], None, theme::text()).is_empty());
     }
 }
