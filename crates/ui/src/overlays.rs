@@ -17,6 +17,9 @@ use crate::{
 
 actions!(dialog, [ConfirmDialog]);
 
+/// How many names a dialog lists, since each is laid out whether it is in view or not.
+const MOST_ITEMS: usize = 200;
+
 #[derive(Default)]
 pub struct Overlays {
     menu: Option<(AnyView, Point<Pixels>, Subscription)>,
@@ -136,6 +139,8 @@ impl Render for Overlays {
 pub struct Confirmation {
     title: SharedString,
     body: SharedString,
+    /// What is affected, when that is more than fits in a sentence.
+    items: Vec<SharedString>,
     action: SharedString,
     danger: bool,
     input: Option<Entity<Editor>>,
@@ -163,9 +168,23 @@ pub fn confirm(
     cx: &mut App,
     handler: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    confirm_all(title, body, Vec::new(), action, window, cx, handler);
+}
+
+/// Asks before doing something to several things, and names them.
+pub fn confirm_all(
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    items: Vec<SharedString>,
+    action: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    handler: impl Fn(&mut Window, &mut App) + 'static,
+) {
     let view = cx.new(|cx| Confirmation {
         title: title.into(),
         body: body.into(),
+        items,
         action: action.into(),
         danger: true,
         input: None,
@@ -193,6 +212,7 @@ pub fn prompt(
     let view = cx.new(|cx| Confirmation {
         title: title.into(),
         body: body.into(),
+        items: Vec::new(),
         action: action.into(),
         danger: false,
         input: Some(input),
@@ -237,6 +257,25 @@ impl Render for Confirmation {
             )
             .when(!self.body.is_empty(), |this| {
                 this.child(div().text_color(theme::muted()).child(self.body.clone()))
+            })
+            .when(!self.items.is_empty(), |this| {
+                let more = self.items.len().saturating_sub(MOST_ITEMS);
+                let shown = self.items.iter().take(MOST_ITEMS);
+                this.child(
+                    div()
+                        .id("items")
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .px_2()
+                        .py_1()
+                        .bg(theme::background())
+                        .border_1()
+                        .border_color(theme::border())
+                        .rounded_md()
+                        .text_size(px(12.))
+                        .children(shown.map(|item| div().truncate().child(item.clone())))
+                        .when(more > 0, |this| this.child(format!("and {more} more"))),
+                )
             })
             .children(self.input.clone().map(|input| {
                 div()

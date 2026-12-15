@@ -13,6 +13,7 @@ use ui::{
         resources::{ListKey, ResourceList},
         settings::Host,
     },
+    views::resource_table,
 };
 
 struct DemoHost;
@@ -147,6 +148,14 @@ fn main() -> anyhow::Result<()> {
     screens.save("object-shell")?;
     screens.act(|window, cx| window.dispatch_action(Box::new(ui::workspace::SplitRight), cx))?;
     screens.save("split")?;
+
+    screens.act(|window, cx| shell::open_list(ListKey::kind("", "pods"), None, window, cx))?;
+    for _ in 0..4 {
+        screens.act(|window, cx| window.dispatch_action(Box::new(resource_table::MarkNext), cx))?;
+    }
+    screens.save("selection")?;
+    screens.act(|window, cx| window.dispatch_action(Box::new(resource_table::DeleteMarked), cx))?;
+    screens.save("selection-delete")?;
     screens.act(|window, cx| window.dispatch_action(Box::new(shell::OpenPalette), cx))?;
     screens.save("palette")?;
 

@@ -1,30 +1,36 @@
+mod marks;
+
 use std::{
     cmp::Ordering,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     rc::Rc,
     sync::Arc,
 };
 
+use futures::StreamExt as _;
 use gpui::{
     AnyElement, App, Axis, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement,
     MouseButton, ParentElement, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, Styled,
     Task, UniformListScrollHandle, Window, actions, div, point, prelude::*, px, uniform_list,
 };
-use services_api::{Column, Tone};
+use services_api::{Column, ErrorKind, Request, Tone};
+
+use marks::Marks;
 
 use super::filter_bar::{FilterBar, Filters, FiltersChanged, Labels, labels, property};
 use crate::{
     assets::IconName,
     components::{
-        Icon, MenuItem, OneWayScroll as _, ScrollbarState, banner, empty, pods_bar, scrollbar,
-        spinner, status_label,
+        Button, Icon, MenuItem, OneWayScroll as _, ScrollbarState, banner, checkbox, empty,
+        pods_bar, scrollbar, spinner, status_label,
     },
     nav, overlays,
     picker::{Picker, PickerItem},
     shell,
     stores::{
         AppState,
+        contexts::Selected,
         resources::{Entry, ListKey, ResourceList},
     },
     theme, time,
@@ -33,11 +39,25 @@ use crate::{
 
 actions!(
     table,
-    [SelectNext, SelectPrevious, OpenSelected, FocusFilter]
+    [
+        SelectNext,
+        SelectPrevious,
+        OpenSelected,
+        FocusFilter,
+        ToggleMark,
+        MarkNext,
+        MarkPrevious,
+        MarkAll,
+        ClearMarks,
+        DeleteMarked
+    ]
 );
 
 const ROW_HEIGHT: f32 = 30.;
 const PADDING: f32 = 12.;
+const TICK_WIDTH: f32 = 26.;
+/// Enough to get through a long list quickly without flooding the API server.
+const DELETE_AT_ONCE: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 struct TableColumn {
@@ -71,7 +91,12 @@ pub struct ResourceTable {
     prepare: Option<Task<()>>,
     /// The inputs changed while `prepare` was running.
     stale: bool,
+    /// The row the keyboard is on, or that was opened last.
     selected: Option<Arc<str>>,
+    /// The rows ticked to do something to all of them.
+    marks: Marks,
+    deleting: bool,
+    delete_error: Option<SharedString>,
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
     horizontal: ScrollHandle,
@@ -100,6 +125,8 @@ impl ResourceTable {
         cx.observe(&list, |this, _, cx| this.prepare(cx)).detach();
         cx.observe(&state.contexts, |this, _, cx| this.prepare(cx))
             .detach();
+        cx.observe(&state.capabilities, |_, _, cx| cx.notify())
+            .detach();
         cx.subscribe(&filter_bar, |this, _, _: &FiltersChanged, cx| {
             this.prepare(cx)
         })
@@ -116,6 +143,9 @@ impl ResourceTable {
             prepare: None,
             stale: false,
             selected: None,
+            marks: Marks::default(),
+            deleting: false,
+            delete_error: None,
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             horizontal: ScrollHandle::new(),
@@ -159,6 +189,7 @@ impl ResourceTable {
             this.update(cx, |this, cx| {
                 this.prepare = None;
                 this.prepared = Rc::new(prepared);
+                this.marks.keep_only(&this.prepared.rows);
                 cx.notify();
                 if std::mem::take(&mut this.stale) {
                     this.prepare(cx);
@@ -180,7 +211,7 @@ impl ResourceTable {
         self.prepare(cx);
     }
 
-    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn step(&mut self, forward: bool, mark: bool, cx: &mut Context<Self>) {
         let rows = &self.prepared.rows;
         if rows.is_empty() {
             return;
@@ -194,9 +225,30 @@ impl ResourceTable {
             (Some(index), true) => (index + 1).min(rows.len() - 1),
             (Some(index), false) => index.saturating_sub(1),
         };
+        if mark && can_edit(cx) {
+            self.delete_error = None;
+            self.marks.step(current.unwrap_or(next), next, rows);
+        } else {
+            self.marks.forget_anchor();
+        }
         self.selected = Some(rows[next].row.uid.clone());
         self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn marked_names(&self) -> Vec<String> {
+        let rows = self.marked();
+        rows.iter()
+            .map(|entry| entry.row.object.name.to_string())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown_names(&self) -> Vec<String> {
+        let rows = self.prepared.rows.iter();
+        rows.map(|entry| entry.row.object.name.to_string())
+            .collect()
     }
 
     /// How far the rows have been moved, across and down.
@@ -215,6 +267,175 @@ impl ResourceTable {
         if let Some(entry) = entry {
             shell::show_object_beside(cx.entity_id(), entry.row.object.clone(), window, cx);
         }
+    }
+
+    fn change_marks(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Marks, &[Entry], Option<&Arc<str>>),
+    ) {
+        if !can_edit(cx) {
+            return;
+        }
+        self.delete_error = None;
+        change(&mut self.marks, &self.prepared.rows, self.selected.as_ref());
+        cx.notify();
+    }
+
+    fn mark_row(&mut self, uid: &Arc<str>, range: bool, cx: &mut Context<Self>) {
+        self.change_marks(cx, |marks, rows, selected| match range {
+            true => marks.extend_to(uid, selected, rows),
+            false => marks.toggle(uid),
+        });
+        self.selected = Some(uid.clone());
+    }
+
+    fn marked(&self) -> Vec<Entry> {
+        let rows = self.prepared.rows.iter();
+        rows.filter(|entry| self.marks.contains(&entry.row.uid))
+            .cloned()
+            .collect()
+    }
+
+    /// The ticked rows, or the one the keyboard is on if there are none.
+    fn delete_marked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut entries = self.marked();
+        if entries.is_empty() {
+            let rows = self.prepared.rows.iter();
+            entries.extend(
+                rows.filter(|entry| Some(&entry.row.uid) == self.selected.as_ref())
+                    .cloned(),
+            );
+        }
+        self.confirm_delete(entries, window, cx);
+    }
+
+    fn confirm_delete(&self, entries: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
+        if entries.is_empty() || self.deleting || !can_edit(cx) {
+            return;
+        }
+        let contexts = AppState::get(cx).contexts.read(cx);
+        let place = |entry: &Entry| {
+            let object = &entry.row.object;
+            let cluster = contexts.label(&object.context, cx);
+            match &*object.namespace {
+                "" => cluster,
+                namespace => format!("{namespace} on {cluster}"),
+            }
+        };
+        let (title, body, items) = match entries.as_slice() {
+            [entry] => {
+                let object = &entry.row.object;
+                let place = place(entry);
+                (
+                    format!("Delete {}?", object.name),
+                    format!(
+                        "This removes the {} from {place}. It can't be undone.",
+                        object.kind_name
+                    ),
+                    Vec::new(),
+                )
+            }
+            _ => {
+                let workloads = self.key == ListKey::Workloads;
+                let what = match workloads {
+                    true => "workloads".into(),
+                    false => nav::list_label(&self.key, &shell::kinds(cx)),
+                };
+                let clusters: BTreeSet<_> = entries
+                    .iter()
+                    .map(|entry| contexts.label(&entry.row.object.context, cx))
+                    .collect();
+                let clusters = clusters.into_iter().collect::<Vec<_>>().join(", ");
+                let items = entries.iter().map(|entry| {
+                    let object = &entry.row.object;
+                    let kind = match workloads {
+                        true => format!("{} ", object.kind_name),
+                        false => String::new(),
+                    };
+                    format!("{kind}{} in {}", object.name, place(entry)).into()
+                });
+                (
+                    format!("Delete {} {what}?", entries.len()),
+                    format!("This removes all of these from {clusters}. It can't be undone."),
+                    items.collect(),
+                )
+            }
+        };
+        let this = cx.entity();
+        overlays::confirm_all(title, body, items, "Delete", window, cx, move |_, cx| {
+            this.update(cx, |this, cx| this.delete(entries.clone(), cx))
+        });
+    }
+
+    fn delete(&mut self, mut entries: Vec<Entry>, cx: &mut Context<Self>) {
+        // One that went away while the question was open may have been replaced by another of
+        // the same name, as in a StatefulSet, which nobody agreed to delete.
+        let current: HashSet<_> = self.list.read(cx).uids().cloned().collect();
+        entries.retain(|entry| current.contains(&entry.row.uid));
+        if entries.is_empty() || self.deleting {
+            return;
+        }
+        self.deleting = true;
+        self.delete_error = None;
+        cx.notify();
+        let state = AppState::get(cx).clone();
+        let total = entries.len();
+        // Not tied to the table, since closing its tab shouldn't leave the job half done.
+        cx.spawn(async move |this, cx| {
+            let services = state.services.clone();
+            let mut results = futures::stream::iter(entries)
+                .map(|entry| {
+                    let object = entry.row.object.clone();
+                    let request = services.request(Request::Delete { object });
+                    async move { (entry, request.await) }
+                })
+                .buffer_unordered(DELETE_AT_ONCE);
+            let mut failures = Vec::new();
+            while let Some((entry, result)) = results.next().await {
+                let error = match result {
+                    // It went along with its owner, as the jobs of a cron job do.
+                    Err(error) if error.kind == ErrorKind::NotFound => None,
+                    result => result.err(),
+                };
+                this.update(cx, |this, cx| {
+                    match &error {
+                        Some(_) => this.marks.add(entry.row.uid.clone()),
+                        None => this.marks.remove(&entry.row.uid),
+                    }
+                    cx.notify();
+                })
+                .ok();
+                if let Some(error) = error {
+                    failures.push(format!("{}: {}", entry.row.object.name, error.message));
+                }
+            }
+            let title = match total {
+                1 => "Delete failed".to_string(),
+                _ => format!("{} of {total} could not be deleted", failures.len()),
+            };
+            let more = failures.len().saturating_sub(5);
+            let mut message = failures.iter().take(5).cloned().collect::<Vec<_>>();
+            if more > 0 {
+                message.push(format!("and {more} more"));
+            }
+            let message = message.join("\n");
+            this.update(cx, |this, cx| {
+                this.deleting = false;
+                this.delete_error =
+                    (!failures.is_empty()).then(|| format!("{title}. {message}").into());
+                // The rows may have gone before the last answer came.
+                this.marks.keep_only(&this.prepared.rows);
+                cx.notify();
+            })
+            .ok();
+            if !failures.is_empty() {
+                state.notifications.update(cx, |notifications, cx| {
+                    notifications.push(Tone::Error, title, message, cx)
+                });
+            }
+        })
+        .detach();
     }
 
     fn pick_namespace(
@@ -267,6 +488,30 @@ impl ResourceTable {
         cx: &mut Context<Self>,
     ) {
         self.selected = Some(entry.row.uid.clone());
+        cx.notify();
+        let this = cx.entity();
+        if self.marks.len() > 1 && self.marks.contains(&entry.row.uid) {
+            let count = self.marks.len();
+            let names: Vec<_> = self
+                .marked()
+                .iter()
+                .map(|entry| entry.row.object.name.to_string())
+                .collect();
+            let items = vec![
+                MenuItem::new(
+                    format!("Copy {count} names"),
+                    IconName::Copy,
+                    move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n"))),
+                ),
+                MenuItem::new(
+                    format!("Delete {count} items…"),
+                    IconName::Trash,
+                    move |window, cx| this.update(cx, |this, cx| this.delete_marked(window, cx)),
+                )
+                .danger(),
+            ];
+            return overlays::show_menu(items, position, window, cx);
+        }
         let object = entry.row.object.clone();
         let name = object.name.clone();
         let list = cx.entity_id();
@@ -300,8 +545,19 @@ impl ResourceTable {
                 bar.update(cx, |bar, cx| bar.set_namespaces(only, cx))
             }));
         }
+        if can_edit(cx) {
+            let entry = entry.clone();
+            items.push(MenuItem::Separator);
+            items.push(
+                MenuItem::new("Delete…", IconName::Trash, move |window, cx| {
+                    this.update(cx, |this, cx| {
+                        this.confirm_delete(vec![entry.clone()], window, cx)
+                    })
+                })
+                .danger(),
+            );
+        }
         overlays::show_menu(items, position, window, cx);
-        cx.notify();
     }
 
     fn render_header(
@@ -348,6 +604,16 @@ impl ResourceTable {
             .border_color(theme::border())
             .text_size(px(12.))
             .text_color(theme::muted())
+            .when(can_edit(cx), |this| {
+                let state = self.marks.state(&prepared.rows);
+                this.child(
+                    tick_cell("all", state)
+                        .debug_selector(|| "tick all".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.change_marks(cx, |marks, rows, _| marks.toggle_all(rows))
+                        })),
+                )
+            })
             .children(cells)
     }
 
@@ -359,6 +625,7 @@ impl ResourceTable {
     ) -> Vec<AnyElement> {
         let prepared = self.prepared.clone();
         let list = self.list.read(cx);
+        let editable = can_edit(cx);
         let rows: Vec<_> = range
             .filter_map(|index| {
                 let entry = prepared.rows.get(index)?.clone();
@@ -371,6 +638,20 @@ impl ResourceTable {
                 let selected = self.selected.as_ref() == Some(&entry.row.uid);
                 let object = entry.row.object.clone();
                 let uid = entry.row.uid.clone();
+                let marked = self.marks.contains(&uid);
+                let tick = editable.then(|| {
+                    let uid = uid.clone();
+                    let state = match marked {
+                        true => Selected::All,
+                        false => Selected::None,
+                    };
+                    tick_cell("tick", state)
+                        .debug_selector(|| format!("tick {}", entry.row.object.name))
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.mark_row(&uid, event.modifiers().shift, cx);
+                        }))
+                });
                 div()
                     .id(index)
                     .w_full()
@@ -381,26 +662,35 @@ impl ResourceTable {
                     .border_b_1()
                     .border_color(theme::row_border())
                     .when(changed, |this| this.bg(theme::accent().opacity(0.1)))
+                    .when(marked, |this| this.bg(theme::accent().opacity(0.14)))
                     .when(selected, |this| this.bg(theme::selected()))
                     .hover(|this| {
-                        this.bg(if selected {
-                            theme::selected()
-                        } else {
-                            theme::hover()
+                        this.bg(match (selected, marked) {
+                            (true, _) => theme::selected(),
+                            (_, true) => theme::accent().opacity(0.2),
+                            _ => theme::hover(),
                         })
                     })
                     .cursor_pointer()
                     .debug_selector(|| format!("row {}", entry.row.object.name))
+                    .children(tick)
                     .children(
                         prepared.columns.iter().map(|column| {
                             render_cell(cell(column), &entry, column, &prepared.labels)
                         }),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.selected = Some(uid.clone());
-                        cx.notify();
-                        shell::show_object_beside(cx.entity_id(), object.clone(), window, cx);
-                    }))
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            let modifiers = event.modifiers();
+                            if editable && (modifiers.secondary(cx) || modifiers.shift) {
+                                return this.mark_row(&uid, modifiers.shift, cx);
+                            }
+                            this.marks.forget_anchor();
+                            this.selected = Some(uid.clone());
+                            cx.notify();
+                            shell::show_object_beside(cx.entity_id(), object.clone(), window, cx);
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -444,6 +734,7 @@ impl ResourceTable {
             .iter()
             .map(|column| column.width)
             .sum::<f32>()
+            + if can_edit(cx) { TICK_WIDTH } else { 0. }
             + 12.;
         div()
             .relative()
@@ -496,6 +787,24 @@ impl ResourceTable {
             ))
             .into_any_element()
     }
+}
+
+fn can_edit(cx: &App) -> bool {
+    AppState::get(cx).capabilities.read(cx).edit
+}
+
+/// Larger than the box in it, so that a near miss doesn't open the row instead.
+fn tick_cell(id: &'static str, state: Selected) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(TICK_WIDTH))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .child(checkbox("box", state))
 }
 
 fn connecting(cx: &App) -> bool {
@@ -777,6 +1086,49 @@ impl Render for ResourceTable {
                     .text_color(theme::muted())
                     .child(count),
             );
+        // Below the rows, which would otherwise move from under the mouse between two clicks.
+        let selection = (!self.marks.is_empty() || self.deleting).then(|| {
+            let label = if self.deleting {
+                "Deleting…"
+            } else {
+                "Delete…"
+            };
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(theme::panel())
+                .border_t_1()
+                .border_color(theme::border())
+                .debug_selector(|| "selection".into())
+                .child(div().flex_1().min_w_0().truncate().child(format!(
+                    "{} of {} selected",
+                    self.marks.len(),
+                    prepared.rows.len()
+                )))
+                .child(Button::new("clear", "Clear").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.change_marks(cx, |marks, _, _| marks.clear())
+                    }),
+                ))
+                .child(
+                    Button::new("delete", label)
+                        .icon(IconName::Trash)
+                        .danger()
+                        .busy(self.deleting)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.delete_marked(window, cx)),
+                        ),
+                )
+        });
+        let delete_error = self
+            .delete_error
+            .clone()
+            .filter(|_| !self.marks.is_empty())
+            .map(|error| banner(Tone::Error, error));
         let body = self.render_body(&prepared, cx);
         div()
             .size_full()
@@ -784,8 +1136,30 @@ impl Render for ResourceTable {
             .flex_col()
             .key_context("Table")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(true, cx)))
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(false, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(true, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(false, false, cx)))
+            .on_action(cx.listener(|this, _: &MarkNext, _, cx| this.step(true, true, cx)))
+            .on_action(cx.listener(|this, _: &MarkPrevious, _, cx| this.step(false, true, cx)))
+            .on_action(cx.listener(|this, _: &ToggleMark, _, cx| {
+                this.change_marks(cx, |marks, _, selected| {
+                    if let Some(uid) = selected {
+                        marks.toggle(uid);
+                    }
+                })
+            }))
+            .on_action(cx.listener(|this, _: &MarkAll, _, cx| {
+                this.change_marks(cx, |marks, rows, _| {
+                    if marks.state(rows) != Selected::All {
+                        marks.toggle_all(rows);
+                    }
+                })
+            }))
+            .on_action(cx.listener(|this, _: &ClearMarks, _, cx| {
+                this.change_marks(cx, |marks, _, _| marks.clear())
+            }))
+            .on_action(
+                cx.listener(|this, _: &DeleteMarked, window, cx| this.delete_marked(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &OpenSelected, window, cx| this.open_selected(window, cx)),
             )
@@ -805,6 +1179,8 @@ impl Render for ResourceTable {
                     .border_color(theme::border())
                     .child(body),
             )
+            .children(delete_error)
+            .children(selection)
     }
 }
 
@@ -820,6 +1196,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
             ("k", Box::new(SelectPrevious)),
             ("enter", Box::new(OpenSelected)),
             ("/", Box::new(FocusFilter)),
+            ("space", Box::new(ToggleMark)),
+            ("shift-down", Box::new(MarkNext)),
+            ("shift-up", Box::new(MarkPrevious)),
+            ("secondary-a", Box::new(MarkAll)),
+            ("escape", Box::new(ClearMarks)),
+            ("delete", Box::new(DeleteMarked)),
+            ("secondary-backspace", Box::new(DeleteMarked)),
         ],
     );
     editor::bind(

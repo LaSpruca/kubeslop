@@ -271,6 +271,10 @@ impl ResourceList {
             .is_some_and(|at| at.elapsed() < HIGHLIGHT)
     }
 
+    pub fn uids(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.feeds.values().flat_map(|feed| feed.rows.keys())
+    }
+
     pub fn entries(&self) -> Vec<Entry> {
         self.feeds
             .values()

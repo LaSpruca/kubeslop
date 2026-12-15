@@ -1,13 +1,21 @@
 //! The whole interface against the made-up clusters, driven the way a person would.
 
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use editor::Editor;
+use futures::future::BoxFuture;
 use gpui::{
     Bounds, Entity, EntityInputHandler as _, Modifiers, MouseButton, Pixels, Point, ScrollDelta,
     ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
-use services_api::{ContextId, KindId, ObjectRef, Request, Response, ServicesHandle};
+use services_api::{
+    ContextId, ErrorKind, EventStream, KindId, ObjectRef, Request, Response, ServiceError,
+    Services, ServicesHandle, Topic,
+};
 
 use crate::{
     demo::DemoServices,
@@ -137,6 +145,169 @@ fn rows_open_with_the_mouse_and_the_keyboard(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     settle(cx);
     assert_eq!(front(cx), "checkout");
+}
+
+/// The demo backend, except that deleting some objects is refused.
+struct Guarded {
+    demo: DemoServices,
+    refused: &'static [&'static str],
+    deleted: Arc<Mutex<Vec<String>>>,
+}
+
+impl Services for Guarded {
+    fn request(&self, request: Request) -> BoxFuture<'static, Result<Response, ServiceError>> {
+        if let Request::Delete { object } = &request {
+            if self.refused.contains(&&*object.name) {
+                let error = ServiceError::new(ErrorKind::Forbidden, "You may not delete this");
+                return Box::pin(async move { Err(error) });
+            }
+            self.deleted.lock().unwrap().push(object.name.to_string());
+        }
+        self.demo.request(request)
+    }
+
+    fn subscribe(&self, topic: Topic) -> EventStream {
+        self.demo.subscribe(topic)
+    }
+}
+
+fn start_guarded<'a>(
+    refused: &'static [&'static str],
+    cx: &'a mut TestAppContext,
+) -> (Arc<Mutex<Vec<String>>>, &'a mut VisualTestContext) {
+    let deleted = Arc::<Mutex<Vec<String>>>::default();
+    let services = Arc::new(Guarded {
+        demo: DemoServices::new(cx.executor(), false),
+        refused,
+        deleted: deleted.clone(),
+    });
+    cx.update(|cx| shell::init(services, Rc::new(TestHost), cx));
+    let (_, cx) = cx.add_window_view(Shell::new);
+    settle(cx);
+    (deleted, cx)
+}
+
+fn click(name: &'static str, modifiers: Modifiers, cx: &mut VisualTestContext) {
+    let bounds = cx.debug_bounds(name).expect("it is on screen");
+    // Past the tick box, for a row.
+    let across = if name.starts_with("row") { 60. } else { 13. };
+    cx.simulate_click(bounds.origin + point(px(across), px(10.)), modifiers);
+    settle(cx);
+}
+
+fn table(cx: &mut VisualTestContext) -> Entity<ResourceTable> {
+    cx.update(|_, cx| {
+        let pane = shell::workspace(cx).read(cx).panes()[0].clone();
+        let item = pane.read(cx).items().next().cloned().unwrap();
+        item.view().downcast::<ResourceTable>().unwrap()
+    })
+}
+
+fn marked(cx: &mut VisualTestContext) -> Vec<String> {
+    let table = table(cx);
+    cx.update(|_, cx| table.read(cx).marked_names())
+}
+
+fn shown(cx: &mut VisualTestContext) -> Vec<String> {
+    let table = table(cx);
+    cx.update(|_, cx| table.read(cx).shown_names())
+}
+
+#[gpui::test]
+fn several_rows_are_deleted_together(cx: &mut TestAppContext) {
+    let (deleted, cx) = start_guarded(&[], cx);
+    let before = cx.debug_bounds("row checkout");
+    click("tick cart", Modifiers::default(), cx);
+    assert_eq!(cx.debug_bounds("row checkout"), before, "rows stay put");
+    click("tick checkout", Modifiers::default(), cx);
+    assert_eq!(panes(cx), [["All workloads"]], "ticking doesn't open");
+    assert!(cx.debug_bounds("selection").is_some());
+    assert_eq!(marked(cx), ["cart", "checkout"]);
+
+    cx.simulate_keystrokes("delete");
+    settle(cx);
+    assert!(deleted.lock().unwrap().is_empty(), "it asks first");
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(deleted.lock().unwrap().is_empty());
+    assert_eq!(marked(cx), ["cart", "checkout"]);
+
+    cx.simulate_keystrokes("delete enter");
+    settle(cx);
+    assert_eq!(*deleted.lock().unwrap(), ["cart", "checkout"]);
+    assert!(marked(cx).is_empty());
+    let left = shown(cx);
+    assert!(!left.is_empty() && !left.contains(&"cart".into()));
+}
+
+#[gpui::test]
+fn what_could_not_be_deleted_stays_selected(cx: &mut TestAppContext) {
+    let (deleted, cx) = start_guarded(&["checkout"], cx);
+    click("tick cart", Modifiers::default(), cx);
+    click("tick checkout", Modifiers::default(), cx);
+    cx.simulate_keystrokes("delete enter");
+    settle(cx);
+    assert_eq!(*deleted.lock().unwrap(), ["cart"]);
+    assert_eq!(marked(cx), ["checkout"]);
+    let unread = cx.update(|_, cx| AppState::get(cx).notifications.read(cx).unread());
+    assert_eq!(unread, 1);
+}
+
+#[gpui::test]
+fn rows_are_selected_in_ranges(cx: &mut TestAppContext) {
+    let (deleted, cx) = start_guarded(&[], cx);
+    let all = shown(cx);
+    let position = |name: &str| all.iter().position(|shown| shown == name).unwrap();
+    let range = all[position("cart")..=position("checkout")].to_vec();
+    assert!(range.len() >= 2);
+
+    let secondary = cx.update(|_, cx| Modifiers::secondary_key(cx));
+    click("row cart", secondary, cx);
+    assert_eq!(marked(cx), ["cart"]);
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    click("row checkout", shift, cx);
+    assert_eq!(marked(cx), range);
+
+    cx.simulate_keystrokes("escape");
+    assert!(marked(cx).is_empty());
+    click("tick all", Modifiers::default(), cx);
+    assert_eq!(marked(cx), all);
+    click("tick all", Modifiers::default(), cx);
+    assert!(marked(cx).is_empty());
+
+    // From the row clicked last, down two and back up one.
+    cx.simulate_keystrokes("k k k k k k k k k k k k k k k k k k k k k k k k");
+    cx.simulate_keystrokes("shift-down shift-down");
+    assert_eq!(marked(cx), all[..3]);
+    cx.simulate_keystrokes("shift-up");
+    assert_eq!(marked(cx), all[..2]);
+    cx.simulate_keystrokes("space");
+    assert_eq!(marked(cx), all[..1]);
+    assert_eq!(panes(cx), [["All workloads"]]);
+    assert!(deleted.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn rows_out_of_sight_are_not_deleted(cx: &mut TestAppContext) {
+    let (deleted, cx) = start_guarded(&[], cx);
+    click("tick cart", Modifiers::default(), cx);
+    click("tick checkout", Modifiers::default(), cx);
+    let table = table(cx);
+    cx.update(|_, cx| {
+        table.update(cx, |table, cx| {
+            let mut filters = table.filters(cx);
+            filters.text = "checkout".into();
+            table.set_filters(filters, cx);
+        })
+    });
+    settle(cx);
+    assert_eq!(marked(cx), ["checkout"]);
+    cx.simulate_keystrokes("delete enter");
+    settle(cx);
+    assert_eq!(*deleted.lock().unwrap(), ["checkout"]);
 }
 
 /// The titles of the tabs in each pane.
