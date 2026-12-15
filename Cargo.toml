@@ -11,7 +11,7 @@ publish = false
 services-api = { path = "crates/services-api" }
 services = { path = "crates/services" }
 editor = { path = "crates/editor" }
-ui = { path = "crates/ui" }
+ui = { path = "crates/ui", default-features = false }
 
 anyhow = "1"
 futures = "0.3"

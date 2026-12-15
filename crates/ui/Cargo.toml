@@ -24,7 +24,9 @@ libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "675952
 web-time = "1"
 
 [features]
-# Ghostty's terminal core in place of vt100. Building it needs Zig and fetches Ghostty's source.
+default = ["ghostty"]
+# Ghostty's terminal core. Building it needs Zig 0.17 and fetches Ghostty's source. Without it,
+# shells use vt100, which needs neither.
 ghostty = ["dep:libghostty-vt"]
 
 [dev-dependencies]

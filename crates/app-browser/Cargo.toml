@@ -9,6 +9,7 @@ path = "src/app_browser.rs"
 crate-type = ["cdylib", "rlib"]
 
 [features]
+default = ["ghostty"]
 ghostty = ["ui/ghostty"]
 
 [lints]

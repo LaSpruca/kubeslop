@@ -21,6 +21,7 @@ tokio.workspace = true
 ui.workspace = true
 
 [features]
+default = ["ghostty"]
 ghostty = ["ui/ghostty"]
 
 [lints]
