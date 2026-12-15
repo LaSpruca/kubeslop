@@ -11,9 +11,10 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::{Duration, SystemTime},
 };
 
-use futures::{FutureExt as _, Stream, future::BoxFuture};
+use futures::{FutureExt as _, Stream, future::BoxFuture, stream::BoxStream};
 use kube::{
     api::{DeleteParams, DynamicObject, Patch, PatchParams},
     config::Kubeconfig,
@@ -28,11 +29,15 @@ use tokio::{
     runtime::Handle,
     sync::mpsc,
     task::{AbortHandle, JoinHandle},
+    time::sleep,
 };
 
 use cluster::{Cluster, Source, error};
-use streams::{Recordings, ShellInput, Shells};
-use watch::Lists;
+use streams::{Heard, ShellInput, Shells};
+
+const CHECK_FILES_EVERY: Duration = Duration::from_secs(1);
+/// kubectl empties the file before writing it, so one that just changed may not be complete.
+const SETTLE: Duration = Duration::from_millis(250);
 
 /// A user to act as, with the cluster deciding what they may do.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -47,11 +52,10 @@ pub struct KubeServices {
     capabilities: Capabilities,
     files: Arc<Mutex<Vec<PathBuf>>>,
     contexts: Arc<RwLock<Vec<KnownContext>>>,
-    lists: Lists,
     shells: Shells,
-    recordings: Recordings,
 }
 
+#[derive(Clone)]
 struct KnownContext {
     info: ContextInfo,
     cluster: Arc<Cluster>,
@@ -98,9 +102,7 @@ impl KubeServices {
             capabilities,
             files: Arc::default(),
             contexts: Arc::default(),
-            lists: Arc::default(),
             shells: Arc::default(),
-            recordings: Arc::default(),
         }
     }
 
@@ -125,23 +127,93 @@ impl KubeServices {
         Ok(())
     }
 
-    /// Reads the files again, keeping the connections of contexts that stayed the same.
-    fn reload(&self) -> Result<(), ServiceError> {
+    /// Reads the files again each time one of them is written, and says how that went. The
+    /// contexts have changed by then; what is open has moved to the new connections.
+    ///
+    /// Looking at the files now and then, unlike being told by the system, also works for links,
+    /// for files on a network and for files that don't exist yet.
+    pub fn kubeconfig_changes(&self) -> BoxStream<'static, Result<(), ServiceError>> {
+        let services = self.clone();
+        let mut known = stamps(self.files.lock().clone());
+        let (sender, changes) = mpsc::channel(1);
+        let task = self.runtime.spawn(async move {
+            loop {
+                sleep(CHECK_FILES_EVERY).await;
+                let mut found = services.file_stamps().await;
+                if found == known {
+                    continue;
+                }
+                loop {
+                    sleep(SETTLE).await;
+                    let latest = services.file_stamps().await;
+                    if latest == found {
+                        break;
+                    }
+                    found = latest;
+                }
+                known = found;
+                let services = services.clone();
+                let read = tokio::task::spawn_blocking(move || services.read_files());
+                let result = match read.await {
+                    Ok(Some(error)) => Err(error),
+                    Ok(None) => Ok(()),
+                    Err(error) => {
+                        log::error!("reading kubeconfig stopped unexpectedly: {error}");
+                        continue;
+                    }
+                };
+                if sender.send(result).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Box::pin(Subscription {
+            events: changes,
+            _task: AbortOnDrop(task.abort_handle()),
+        })
+    }
+
+    async fn file_stamps(&self) -> Vec<(PathBuf, Option<Stamp>)> {
         let files = self.files.lock().clone();
+        // A file on a network that stopped answering must not hold up everything else.
+        let stamps = tokio::task::spawn_blocking(move || stamps(files));
+        stamps.await.unwrap_or_default()
+    }
+
+    fn reload(&self) -> Result<(), ServiceError> {
+        match self.read_files() {
+            Some(error) if self.contexts.read().is_empty() => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Reads the files again, keeping the connections of contexts that stayed the same. Returns
+    /// what was wrong with a file that can't be read, whose contexts stay as they were.
+    fn read_files(&self) -> Option<ServiceError> {
+        // Held to the end, so that an older reading can't overwrite a newer one.
+        let files = self.files.lock();
         if files.is_empty() {
-            return Ok(());
+            return None;
         }
         let mut found: Vec<KnownContext> = Vec::new();
         let mut failure = None;
-        for path in files {
+        for path in files.iter() {
             if !path.exists() {
                 continue;
             }
-            let config = match read_kubeconfig(&path) {
+            let config = match read_kubeconfig(path) {
                 Ok(config) => Arc::new(config),
                 Err(error) => {
                     log::warn!("{}", error.message);
                     failure = Some(error);
+                    let source = path.display().to_string();
+                    for known in self.contexts.read().iter() {
+                        if known.info.source == source
+                            && !found.iter().any(|other| other.info.id == known.info.id)
+                        {
+                            found.push(known.clone());
+                        }
+                    }
                     continue;
                 }
             };
@@ -174,19 +246,22 @@ impl KubeServices {
                 });
             }
         }
-        if let Some(error) = failure.filter(|_| found.is_empty()) {
-            return Err(error);
-        }
         let mut contexts = self.contexts.write();
         for context in &mut found {
-            if let Some(known) = contexts.iter().find(|known| {
-                known.info == context.info && known.cluster.same_access(&context.cluster)
-            }) {
+            let Some(known) = contexts
+                .iter()
+                .find(|known| known.info.id == context.info.id)
+            else {
+                continue;
+            };
+            if known.cluster.same_access(&context.cluster) {
                 context.cluster = known.cluster.clone();
+            } else {
+                known.cluster.replace_with(context.cluster.clone());
             }
         }
         *contexts = found;
-        Ok(())
+        failure
     }
 
     fn cluster(&self, context: &ContextId) -> Result<Arc<Cluster>, ServiceError> {
@@ -349,6 +424,28 @@ impl KubeServices {
             _task: AbortOnDrop(task),
         })
     }
+
+    /// Runs `task`, starting it again whenever kubeconfig changes how to reach the cluster.
+    fn stream_latest<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        mut cluster: Arc<Cluster>,
+        task: impl Fn(Arc<Cluster>, mpsc::Sender<Event>) -> F + Send + Sync + 'static,
+    ) -> EventStream {
+        self.stream(|events| async move {
+            loop {
+                let run = async {
+                    task(cluster.clone(), events.clone()).await;
+                    // It may have given up on credentials that are about to be fixed.
+                    events.closed().await;
+                };
+                let successor = tokio::select! {
+                    () = run => return,
+                    successor = cluster.replaced() => successor,
+                };
+                cluster = successor;
+            }
+        })
+    }
 }
 
 async fn join<T>(task: JoinHandle<Result<T, ServiceError>>) -> Result<T, ServiceError> {
@@ -359,6 +456,23 @@ async fn join<T>(task: JoinHandle<Result<T, ServiceError>>) -> Result<T, Service
             "The backend failed to answer",
         ))
     })
+}
+
+/// Changes whenever a file is written, replaced, created or deleted.
+type Stamp = (SystemTime, u64);
+
+fn stamps(files: Vec<PathBuf>) -> Vec<(PathBuf, Option<Stamp>)> {
+    let stamp = |path: &Path| {
+        let metadata = path.metadata().ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    };
+    files
+        .into_iter()
+        .map(|path| {
+            let stamp = stamp(&path);
+            (path, stamp)
+        })
+        .collect()
 }
 
 fn read_kubeconfig(path: &Path) -> Result<Kubeconfig, ServiceError> {
@@ -443,21 +557,24 @@ impl Services for KubeServices {
             }
         };
         match topic {
-            Topic::Connection { .. } => {
-                self.stream(|events| async move { cluster.monitor(events).await })
+            Topic::Connection { .. } => self.stream_latest(cluster, |cluster, events| async move {
+                cluster.monitor(events).await
+            }),
+            Topic::Resources(query) => self.stream_latest(cluster, move |cluster, events| {
+                watch::subscribe(cluster, query.clone(), events)
+            }),
+            Topic::Object { object } => self.stream_latest(cluster, move |cluster, events| {
+                watch::object(cluster, object.clone(), events)
+            }),
+            Topic::Logs(query) => {
+                let heard = Heard::default();
+                self.stream_latest(cluster, move |cluster, events| {
+                    streams::logs(cluster, query.clone(), heard.clone(), events)
+                })
             }
-            Topic::Resources(query) => {
-                let lists = self.lists.clone();
-                self.stream(|events| watch::subscribe(lists, cluster, query, events))
-            }
-            Topic::Object { object } => {
-                self.stream(|events| watch::object(cluster, object, events))
-            }
-            Topic::Logs(query) => self.stream(|events| streams::logs(cluster, query, events)),
-            Topic::Metrics { object } => {
-                let recordings = self.recordings.clone();
-                self.stream(|events| streams::metrics(recordings, cluster, object, events))
-            }
+            Topic::Metrics { object } => self.stream_latest(cluster, move |cluster, events| {
+                streams::metrics(cluster, object.clone(), events)
+            }),
             Topic::Shell { .. } if !self.capabilities.shell => {
                 let error = ServiceError::new(ErrorKind::Forbidden, "Shells are turned off here");
                 Box::pin(futures::stream::iter([Event::Failed(error)]))
@@ -475,6 +592,7 @@ impl Services for KubeServices {
                     shells: self.shells.clone(),
                 };
                 self.shells.lock().insert(session, sender);
+                // An open shell outlives a change of credentials, so it stays where it is.
                 self.stream(|events| async move {
                     let _open = open;
                     streams::shell(cluster, namespace, pod, container, input, events).await
@@ -503,15 +621,15 @@ impl Drop for AbortOnDrop {
     }
 }
 
-struct Subscription {
-    events: mpsc::Receiver<Event>,
+struct Subscription<T> {
+    events: mpsc::Receiver<T>,
     _task: AbortOnDrop,
 }
 
-impl Stream for Subscription {
-    type Item = Event;
+impl<T> Stream for Subscription<T> {
+    type Item = T;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         self.events.poll_recv(cx)
     }
 }

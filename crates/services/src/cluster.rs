@@ -21,6 +21,8 @@ use tokio::sync::{OnceCell, mpsc, watch};
 use crate::{
     Identity,
     project::{self, PrinterColumn, Projector},
+    streams::Recordings,
+    watch::Lists,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -52,6 +54,11 @@ pub struct Cluster {
     /// Counts the times the cluster came back, because a connection that died while the
     /// computer slept can look open for minutes.
     recovered: watch::Sender<u64>,
+    /// What is being watched through this connection.
+    pub lists: Lists,
+    pub recordings: Recordings,
+    /// Set once kubeconfig says to reach this context in another way.
+    successor: watch::Sender<Option<Arc<Cluster>>>,
 }
 
 pub fn error(error: &kube::Error) -> ServiceError {
@@ -88,6 +95,31 @@ fn root_cause(error: &dyn std::error::Error) -> String {
     }
 }
 
+/// The server and user of a context, which is all that connecting depends on: other contexts, the
+/// current one and its namespace can change without disturbing anything.
+///
+/// Only for comparing in memory. This holds credentials and is never shown.
+fn access(config: &Kubeconfig, context: &str) -> Option<(Value, Value)> {
+    let context = config.contexts.iter().find(|known| known.name == context)?;
+    let context = context.context.as_ref()?;
+    let cluster = config
+        .clusters
+        .iter()
+        .find(|cluster| cluster.name == context.cluster)
+        .and_then(|cluster| cluster.cluster.as_ref());
+    let user = config
+        .auth_infos
+        .iter()
+        .find(|user| Some(&user.name) == context.user.as_ref())
+        .and_then(|user| user.auth_info.as_ref());
+    let mut cluster = serde_json::to_value(cluster).ok()?;
+    // Notes by other tools, such as when minikube last wrote the file.
+    if let Some(cluster) = cluster.as_object_mut() {
+        cluster.remove("extensions");
+    }
+    Some((cluster, serde_json::to_value(user).ok()?))
+}
+
 pub fn resource(kind: &Kind) -> ApiResource {
     ApiResource {
         group: kind.id.group.to_string(),
@@ -108,6 +140,27 @@ impl Cluster {
             printers: Mutex::default(),
             schemas: Mutex::default(),
             recovered: watch::Sender::new(0),
+            lists: Lists::default(),
+            recordings: Recordings::default(),
+            successor: watch::Sender::new(None),
+        }
+    }
+
+    pub fn replace_with(&self, successor: Arc<Cluster>) {
+        self.successor.send_replace(Some(successor));
+    }
+
+    /// Resolves once this connection is out of date, with the one to use instead.
+    pub async fn replaced(&self) -> Arc<Cluster> {
+        let mut successor = self.successor.subscribe();
+        loop {
+            let current = successor.borrow_and_update().clone();
+            if let Some(cluster) = current {
+                return cluster;
+            }
+            if successor.changed().await.is_err() {
+                futures::future::pending::<()>().await;
+            }
         }
     }
 
@@ -123,15 +176,7 @@ impl Cluster {
                     config: b,
                     context: second,
                 },
-            ) => {
-                // Only for comparing in memory; this holds credentials and is never shown.
-                let same = |a: Option<_>, b: Option<_>| a == b;
-                first == second
-                    && same(
-                        serde_json::to_value(&**a).ok(),
-                        serde_json::to_value(&**b).ok(),
-                    )
-            }
+            ) => first == second && access(a, first) == access(b, second),
             (Source::InCluster { identity: a }, Source::InCluster { identity: b }) => a == b,
             _ => false,
         }

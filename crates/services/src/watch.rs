@@ -414,23 +414,14 @@ impl State {
 }
 
 /// Sends a query's rows to one listener until it goes away.
-pub async fn subscribe(
-    lists: Lists,
-    cluster: Arc<Cluster>,
-    query: ResourceQuery,
-    events: mpsc::Sender<Event>,
-) {
+pub async fn subscribe(cluster: Arc<Cluster>, query: ResourceQuery, events: mpsc::Sender<Event>) {
+    let lists = &cluster.lists;
     'join: loop {
         let joined = {
             let mut open = lists.lock();
             let list = open.entry(query.clone()).or_insert_with(|| {
                 let list = Arc::new(SharedList::new());
-                tokio::spawn(run(
-                    lists.clone(),
-                    list.clone(),
-                    cluster.clone(),
-                    query.clone(),
-                ));
+                tokio::spawn(run(list.clone(), cluster.clone(), query.clone()));
                 list
             });
             let joined = list.join().map(|joined| (list.clone(), joined));
@@ -462,11 +453,12 @@ pub async fn subscribe(
     }
 }
 
-async fn run(lists: Lists, list: Arc<SharedList>, cluster: Arc<Cluster>, query: ResourceQuery) {
+async fn run(list: Arc<SharedList>, cluster: Arc<Cluster>, query: ResourceQuery) {
     tokio::select! {
         () = keep_current(&list, &cluster, &query) => {}
+        _ = cluster.replaced() => {}
         () = abandoned(&list) => {
-            let mut open = lists.lock();
+            let mut open = cluster.lists.lock();
             if open.get(&query).is_some_and(|current| Arc::ptr_eq(current, &list)) {
                 open.remove(&query);
             }

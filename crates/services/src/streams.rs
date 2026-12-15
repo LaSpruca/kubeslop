@@ -35,8 +35,18 @@ const LOG_BATCH: Duration = Duration::from_millis(80);
 
 type Source = (Arc<str>, Arc<str>);
 
+/// When each container last said something that was passed on.
+pub type Heard = Arc<Mutex<HashMap<Source, i64>>>;
+
 /// Follows the logs of every pod of an object, including pods that start later.
-pub async fn logs(cluster: Arc<Cluster>, query: LogQuery, events: mpsc::Sender<Event>) {
+///
+/// Starting again with the same `heard` carries on from there instead of repeating lines.
+pub async fn logs(
+    cluster: Arc<Cluster>,
+    query: LogQuery,
+    heard: Heard,
+    events: mpsc::Sender<Event>,
+) {
     let client = match cluster.client().await {
         Ok(client) => client,
         Err(error) => {
@@ -90,12 +100,17 @@ pub async fn logs(cluster: Arc<Cluster>, query: LogQuery, events: mpsc::Sender<E
             while streams.try_join_next().is_some() {}
         }
     };
+    let before = heard.lock().clone();
     let forward = async {
         while let Some(received) = incoming.recv().await {
             let mut batch = Vec::new();
             let mut failure = None;
-            let mut take = |received| match received {
-                Ok(line) => batch.push(line),
+            let mut take = |received: Result<LogLine, ServiceError>| match received {
+                Ok(line) => {
+                    if is_news(&line, &before, &mut heard.lock()) {
+                        batch.push(line);
+                    }
+                }
                 Err(error) => failure = Some(error),
             };
             take(received);
@@ -125,6 +140,23 @@ pub async fn logs(cluster: Arc<Cluster>, query: LogQuery, events: mpsc::Sender<E
         () = discover => {}
         () = forward => {}
     }
+}
+
+/// Whether a line came after those of an earlier run, taking note of it for the next one.
+fn is_news(
+    line: &LogLine,
+    before: &HashMap<Source, i64>,
+    heard: &mut HashMap<Source, i64>,
+) -> bool {
+    let Some(time) = line.time else {
+        return true;
+    };
+    let source = (line.pod.clone(), line.container.clone());
+    if before.get(&source).is_some_and(|last| time <= *last) {
+        return false;
+    }
+    heard.insert(source, time);
+    true
 }
 
 fn log_sources(pod: &DynamicObject, container: Option<&str>) -> Vec<Source> {
@@ -340,25 +372,21 @@ pub struct Recording {
 
 pub type Recordings = Arc<Mutex<HashMap<ObjectRef, Arc<Recording>>>>;
 
-pub async fn metrics(
-    recordings: Recordings,
-    cluster: Arc<Cluster>,
-    object: ObjectRef,
-    events: mpsc::Sender<Event>,
-) {
+pub async fn metrics(cluster: Arc<Cluster>, object: ObjectRef, events: mpsc::Sender<Event>) {
     let (recording, mut updates) = {
-        let mut open = recordings.lock();
+        let mut open = cluster.recordings.lock();
         let recording = open.entry(object.clone()).or_insert_with(|| {
             let recording = Arc::new(Recording {
                 latest: Mutex::default(),
                 updates: broadcast::channel(4).0,
             });
-            tokio::spawn(record(
-                recordings.clone(),
-                recording.clone(),
-                cluster,
-                object,
-            ));
+            let (kept, cluster) = (recording.clone(), cluster.clone());
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = record(kept, &cluster, object) => {}
+                    _ = cluster.replaced() => {}
+                }
+            });
             recording
         });
         (recording.clone(), recording.updates.subscribe())
@@ -376,16 +404,11 @@ pub async fn metrics(
     }
 }
 
-async fn record(
-    recordings: Recordings,
-    recording: Arc<Recording>,
-    cluster: Arc<Cluster>,
-    object: ObjectRef,
-) {
+async fn record(recording: Arc<Recording>, cluster: &Cluster, object: ObjectRef) {
     let mut samples = VecDeque::new();
     let mut unwatched = Duration::ZERO;
     loop {
-        let mut snapshot = match sample(&cluster, &object).await {
+        let mut snapshot = match sample(cluster, &object).await {
             Ok((sample, limits)) => {
                 // Metrics servers answer with the same measurement until they have a new one.
                 if let Some(sample) = sample
@@ -442,7 +465,7 @@ async fn record(
         }
         unwatched += SAMPLE_EVERY;
         if unwatched >= KEEP_RECORDING {
-            let mut open = recordings.lock();
+            let mut open = cluster.recordings.lock();
             // Joining happens under the same lock, so nobody can slip in between.
             if recording.updates.receiver_count() == 0 {
                 open.remove(&object);
@@ -562,6 +585,27 @@ fn total(pods: &[&DynamicObject], which: &str, resource: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restarted_log_does_not_repeat_itself() {
+        let line = |container: &str, time| LogLine {
+            pod: "checkout".into(),
+            container: container.into(),
+            time,
+            text: "".into(),
+        };
+        let mut heard = HashMap::new();
+        assert!(is_news(&line("app", Some(5)), &HashMap::new(), &mut heard));
+        // Lines of the same moment all belong to the first run.
+        assert!(is_news(&line("app", Some(5)), &HashMap::new(), &mut heard));
+
+        let before = heard.clone();
+        assert!(!is_news(&line("app", Some(4)), &before, &mut heard));
+        assert!(!is_news(&line("app", Some(5)), &before, &mut heard));
+        assert!(is_news(&line("app", Some(6)), &before, &mut heard));
+        assert!(is_news(&line("proxy", Some(1)), &before, &mut heard));
+        assert!(is_news(&line("app", None), &before, &mut heard));
+    }
 
     #[test]
     fn separates_the_time_from_the_line() {

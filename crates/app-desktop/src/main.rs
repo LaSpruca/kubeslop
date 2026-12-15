@@ -11,13 +11,17 @@ use std::{
 };
 
 use anyhow::Context as _;
+use futures::StreamExt as _;
 use gpui::{App, Task};
 use services::KubeServices;
-use services_api::{ServiceError, ServicesHandle};
+use services_api::{ServiceError, ServicesHandle, Tone};
 use ui::{
     demo::DemoServices,
     shell,
-    stores::settings::{Host, Settings},
+    stores::{
+        AppState,
+        settings::{Host, Settings},
+    },
 };
 
 struct Desktop {
@@ -116,6 +120,28 @@ fn kubeconfigs(settings: Option<&Path>) -> Vec<PathBuf> {
     files
 }
 
+/// Keeps the list of contexts up to date with the files it comes from.
+fn follow_kubeconfigs(services: &KubeServices, cx: &mut App) {
+    let mut changes = services.kubeconfig_changes();
+    cx.spawn(async move |cx| {
+        while let Some(read) = changes.next().await {
+            cx.update(|cx| {
+                let state = AppState::get(cx).clone();
+                state
+                    .contexts
+                    .update(cx, |contexts, cx| contexts.reload(cx));
+                if let Err(error) = read {
+                    state.notifications.update(cx, |notifications, cx| {
+                        let title = "Could not read your kubeconfig";
+                        notifications.push(Tone::Error, title, error.message, cx)
+                    });
+                }
+            });
+        }
+    })
+    .detach();
+}
+
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let demo = env::args().skip(1).any(|argument| argument == "--demo");
@@ -151,6 +177,10 @@ fn main() -> anyhow::Result<()> {
                     },
                 )
             };
+            // Before the interface first reads the files, so that no change falls in between.
+            if let Some(services) = &desktop.services {
+                follow_kubeconfigs(services, cx);
+            }
             shell::init(services, Rc::new(desktop), cx);
             shell::run(cx);
         });
