@@ -8,6 +8,9 @@ publish.workspace = true
 path = "src/app_browser.rs"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+ghostty = ["ui/ghostty"]
+
 [lints]
 workspace = true
 

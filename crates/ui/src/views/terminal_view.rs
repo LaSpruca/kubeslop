@@ -3,23 +3,28 @@ use std::ops::Range;
 use futures::StreamExt as _;
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, Font, FontStyle, FontWeight, IntoElement, KeyDownEvent, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, ParentElement, Pixels, Point, Render,
-    ScrollEvent, Styled, StyledText, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
-    actions, canvas, div, point, prelude::*, px, size,
+    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, ParentElement, Pixels, Point,
+    Render, ScrollEvent, StrikethroughStyle, Styled, StyledText, Task, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, canvas, div, point, prelude::*, px, size,
 };
 use services_api::{Event, ObjectRef, Request, Topic};
 
 use super::object_view::running_pods;
-use vt100::Screen;
 
+#[cfg(feature = "ghostty")]
+mod ghostty_emulator;
+#[cfg(not(feature = "ghostty"))]
 mod replies;
-use replies::Replies;
+#[cfg(not(feature = "ghostty"))]
+mod vt100_emulator;
 
-type Parser = vt100::Parser<Replies>;
+#[cfg(feature = "ghostty")]
+use ghostty_emulator::Emulator;
+#[cfg(not(feature = "ghostty"))]
+use vt100_emulator::Emulator;
 
 use crate::{
-    ansi::resolve,
     assets::IconName,
     components::{Button, MenuItem},
     overlays,
@@ -36,6 +41,20 @@ const PADDING: Pixels = px(10.);
 /// Each line kept costs a full row of 32-byte cells: 6 KB at 200 columns.
 const SCROLLBACK: usize = 2000;
 
+/// One character on screen, as either terminal core describes it.
+struct Cell<'a> {
+    text: &'a str,
+    /// `None` for the theme's own colours.
+    color: Option<Hsla>,
+    background: Option<Hsla>,
+    bold: bool,
+    italic: bool,
+    faint: bool,
+    inverse: bool,
+    underline: bool,
+    strikethrough: bool,
+}
+
 /// A shell in a running container.
 pub struct TerminalView {
     pod: ObjectRef,
@@ -44,7 +63,7 @@ pub struct TerminalView {
     containers: Vec<String>,
     container: Option<String>,
     session: String,
-    parser: Parser,
+    terminal: Emulator,
     bounds: Bounds<Pixels>,
     cell_width: Pixels,
     scroll: f32,
@@ -92,7 +111,7 @@ impl TerminalView {
             container: containers.first().cloned(),
             containers,
             session: String::new(),
-            parser: Parser::new_with_callbacks(24, 80, SCROLLBACK, Replies::default()),
+            terminal: Emulator::new(24, 80, SCROLLBACK),
             bounds: Bounds::default(),
             cell_width,
             scroll: 0.,
@@ -118,12 +137,12 @@ impl TerminalView {
 
     #[cfg(test)]
     pub fn contents(&self) -> String {
-        self.parser.screen().contents()
+        self.terminal.contents()
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        let (rows, columns) = self.parser.screen().size();
-        self.parser = Parser::new_with_callbacks(rows, columns, SCROLLBACK, Replies::default());
+        let (rows, columns) = self.terminal.size();
+        self.terminal = Emulator::new(rows, columns, SCROLLBACK);
         self.ended = None;
         self.selection = None;
         self.session = format!("{}-{}", cx.entity_id(), now_ms());
@@ -153,8 +172,7 @@ impl TerminalView {
     fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::ShellOutput(data) => {
-                self.parser.process(&data);
-                let replies = self.parser.callbacks_mut().take();
+                let replies = self.terminal.process(&data);
                 if !replies.is_empty() {
                     // Answers are not typing, so they leave the scroll position and selection be.
                     self.request(
@@ -190,7 +208,7 @@ impl TerminalView {
             return;
         }
         self.scroll = 0.;
-        self.parser.screen_mut().set_scrollback(0);
+        self.terminal.scroll_back(0);
         self.selection = None;
         self.request(
             Request::ShellInput {
@@ -203,7 +221,7 @@ impl TerminalView {
     }
 
     fn send_size(&self, cx: &mut Context<Self>) {
-        let (rows, columns) = self.parser.screen().size();
+        let (rows, columns) = self.terminal.size();
         self.request(
             Request::ShellResize {
                 session: self.session.clone(),
@@ -220,8 +238,13 @@ impl TerminalView {
         let columns = (bounds.size.width / self.cell_width)
             .floor()
             .clamp(10., 1000.) as u16;
-        if (rows, columns) != self.parser.screen().size() {
-            self.parser.screen_mut().set_size(rows, columns);
+        if (rows, columns) != self.terminal.size() {
+            self.terminal.resize(
+                rows,
+                columns,
+                (self.cell_width / px(1.)) as u32,
+                (LINE_HEIGHT / px(1.)) as u32,
+            );
             self.selection = None;
             self.send_size(cx);
             cx.notify();
@@ -229,7 +252,7 @@ impl TerminalView {
     }
 
     fn cell_at(&self, position: Point<Pixels>) -> (u16, u16) {
-        let (rows, columns) = self.parser.screen().size();
+        let (rows, columns) = self.terminal.size();
         let offset = position - self.bounds.origin;
         let row = (offset.y / LINE_HEIGHT)
             .floor()
@@ -246,7 +269,7 @@ impl TerminalView {
         if !self.composing.is_empty() {
             return;
         }
-        let data = key_bytes(&event.keystroke, self.parser.screen().application_cursor());
+        let data = key_bytes(&event.keystroke, self.terminal.application_cursor());
         if let Some(data) = data {
             cx.stop_propagation();
             self.send(data, cx);
@@ -254,7 +277,7 @@ impl TerminalView {
     }
 
     fn cursor_offset(&self) -> Point<Pixels> {
-        let (row, column) = self.parser.screen().cursor_position();
+        let (row, column) = self.terminal.cursor_position();
         point(
             self.cell_width * f32::from(column),
             LINE_HEIGHT * f32::from(row),
@@ -267,10 +290,7 @@ impl TerminalView {
             .map(ordered)
             .filter(|(start, end)| start != end)
         {
-            let text = self
-                .parser
-                .screen()
-                .contents_between(start.0, start.1, end.0, end.1);
+            let text = self.terminal.text_between(start, end);
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -280,7 +300,7 @@ impl TerminalView {
             return;
         };
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        let data = if self.parser.screen().bracketed_paste() {
+        let data = if self.terminal.bracketed_paste() {
             // An escape in the text could otherwise end the paste early and run the rest.
             format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
         } else {
@@ -289,34 +309,26 @@ impl TerminalView {
         self.send(data.into_bytes(), cx);
     }
 
-    fn render_row(&self, row: u16, focused: bool) -> StyledText {
-        let screen = self.parser.screen();
-        let (_, columns) = screen.size();
-        let cursor = (self.scroll == 0. && !screen.hide_cursor() && self.ended.is_none())
-            .then(|| screen.cursor_position());
+    fn render_lines(&mut self, focused: bool) -> Vec<StyledText> {
+        let (rows, _) = self.terminal.size();
+        let cursor = (self.scroll == 0. && self.ended.is_none())
+            .then(|| self.terminal.cursor())
+            .flatten();
         let selection = self.selection.map(ordered);
-        let mut text = String::new();
-        let mut runs: Vec<TextRun> = Vec::new();
-        for column in 0..columns {
-            let Some(cell) = screen.cell(row, column) else {
-                break;
+        let mut lines: Vec<(String, Vec<TextRun>)> =
+            (0..rows).map(|_| Default::default()).collect();
+        self.terminal.for_each_cell(|row, column, cell| {
+            let Some((text, runs)) = lines.get_mut(usize::from(row)) else {
+                return;
             };
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            let contents = if cell.has_contents() {
-                cell.contents()
-            } else {
-                " "
-            };
-            let mut color = resolve(cell.fgcolor()).unwrap_or_else(theme::text);
-            let mut background = resolve(cell.bgcolor());
-            if cell.inverse() {
+            let mut color = cell.color.unwrap_or_else(theme::text);
+            let mut background = cell.background;
+            if cell.inverse {
                 let under = background.unwrap_or_else(theme::background);
                 background = Some(color);
                 color = under;
             }
-            if cell.dim() {
+            if cell.faint {
                 color = color.opacity(0.6);
             }
             if selection.is_some_and(|(start, end)| (start..end).contains(&(row, column))) {
@@ -330,14 +342,14 @@ impl TerminalView {
                 }
             }
             let run = TextRun {
-                len: contents.len(),
+                len: cell.text.len(),
                 font: Font {
-                    weight: if cell.bold() {
+                    weight: if cell.bold {
                         FontWeight::BOLD
                     } else {
                         FontWeight::NORMAL
                     },
-                    style: if cell.italic() {
+                    style: if cell.italic {
                         FontStyle::Italic
                     } else {
                         FontStyle::Normal
@@ -346,26 +358,33 @@ impl TerminalView {
                 },
                 color,
                 background_color: background,
-                underline: cell.underline().then(|| UnderlineStyle {
+                underline: cell.underline.then(|| UnderlineStyle {
                     thickness: px(1.),
                     ..UnderlineStyle::default()
                 }),
-                strikethrough: None,
+                strikethrough: cell.strikethrough.then(|| StrikethroughStyle {
+                    thickness: px(1.),
+                    ..StrikethroughStyle::default()
+                }),
             };
-            text.push_str(contents);
+            text.push_str(cell.text);
             match runs.last_mut() {
                 Some(last)
                     if last.font == run.font
                         && last.color == run.color
                         && last.background_color == run.background_color
-                        && last.underline == run.underline =>
+                        && last.underline == run.underline
+                        && last.strikethrough == run.strikethrough =>
                 {
                     last.len += run.len
                 }
                 _ => runs.push(run),
             }
-        }
-        StyledText::new(text).with_runs(runs)
+        });
+        lines
+            .into_iter()
+            .map(|(text, runs)| StyledText::new(text).with_runs(runs))
+            .collect()
     }
 }
 
@@ -440,16 +459,6 @@ fn key_bytes(keystroke: &Keystroke, application_cursor: bool) -> Option<Vec<u8>>
         _ => return None,
     };
     Some(text.into_bytes())
-}
-
-fn scroll_lines(screen: &mut Screen, lines: f32) -> f32 {
-    screen.set_scrollback(lines.max(0.) as usize);
-    // It stops at the oldest line it has.
-    if screen.scrollback() < lines as usize {
-        screen.scrollback() as f32
-    } else {
-        lines.max(0.)
-    }
 }
 
 impl EntityInputHandler for TerminalView {
@@ -546,7 +555,7 @@ impl Focusable for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
-        let (rows, _) = self.parser.screen().size();
+        let lines = self.render_lines(focused);
         let this = cx.entity();
         let (focus, input) = (self.focus_handle.clone(), this.clone());
         let measure = canvas(
@@ -656,7 +665,14 @@ impl Render for TerminalView {
                     }))
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                         let lines = event.delta.pixel_delta(LINE_HEIGHT).y / LINE_HEIGHT;
-                        this.scroll = scroll_lines(this.parser.screen_mut(), this.scroll + lines);
+                        let wanted = (this.scroll + lines).max(0.);
+                        // It stops at the oldest line it has.
+                        let reached = this.terminal.scroll_back(wanted as usize);
+                        this.scroll = if reached < wanted as usize {
+                            reached as f32
+                        } else {
+                            wanted
+                        };
                         this.selection = None;
                         cx.notify();
                     }))
@@ -666,12 +682,11 @@ impl Render for TerminalView {
                             .size_full()
                             .overflow_hidden()
                             .child(measure)
-                            .children((0..rows).map(|row| {
-                                div()
-                                    .h(LINE_HEIGHT)
-                                    .whitespace_nowrap()
-                                    .child(self.render_row(row, focused))
-                            }))
+                            .children(
+                                lines.into_iter().map(|line| {
+                                    div().h(LINE_HEIGHT).whitespace_nowrap().child(line)
+                                }),
+                            )
                             .when(!self.composing.is_empty(), |terminal| {
                                 let at = self.cursor_offset();
                                 terminal.child(

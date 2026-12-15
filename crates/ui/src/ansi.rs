@@ -140,24 +140,31 @@ fn apply(parameters: &str, emphasis: &mut Emphasis) {
 
 /// The standard 256-colour palette, with the first sixteen matched to the theme.
 pub fn resolve(color: Color) -> Option<Hsla> {
-    const BASE: [u32; 16] = [
-        0x30353f, 0xec6a6a, 0x56c288, 0xe5b45a, 0x5aa9f7, 0xc58af0, 0x56c5c9, 0xc3c8d1, 0x646c7a,
-        0xff8f8f, 0x7fdca9, 0xf3cd85, 0x8cc4ff, 0xdaaef8, 0x86dde0, 0xf2f4f8,
-    ];
     let value = match color {
         Color::Default => return None,
         Color::Rgb(red, green, blue) => {
             u32::from(red) << 16 | u32::from(green) << 8 | u32::from(blue)
         }
-        Color::Idx(index @ 0..16) => BASE[usize::from(index)],
-        Color::Idx(index @ 16..232) => {
+        Color::Idx(index) => palette(index),
+    };
+    Some(Hsla::from(rgb(value)))
+}
+
+/// One entry of the 256-colour palette, as `0xrrggbb`.
+pub fn palette(index: u8) -> u32 {
+    const BASE: [u32; 16] = [
+        0x30353f, 0xec6a6a, 0x56c288, 0xe5b45a, 0x5aa9f7, 0xc58af0, 0x56c5c9, 0xc3c8d1, 0x646c7a,
+        0xff8f8f, 0x7fdca9, 0xf3cd85, 0x8cc4ff, 0xdaaef8, 0x86dde0, 0xf2f4f8,
+    ];
+    match index {
+        0..16 => BASE[usize::from(index)],
+        16..232 => {
             let index = u32::from(index) - 16;
             let level = |step: u32| if step == 0 { 0 } else { 55 + step * 40 };
             level(index / 36) << 16 | level(index / 6 % 6) << 8 | level(index % 6)
         }
-        Color::Idx(index) => (8 + (u32::from(index) - 232) * 10) * 0x01_01_01,
-    };
-    Some(Hsla::from(rgb(value)))
+        _ => (8 + (u32::from(index) - 232) * 10) * 0x01_01_01,
+    }
 }
 
 #[cfg(test)]

@@ -20,7 +20,12 @@ serde_json.workspace = true
 services-api.workspace = true
 similar = "2"
 vt100 = "0.16"
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "675952476a348431c333f1c9013e18cfe5e0c640", optional = true, default-features = false, features = ["vendored"] }
 web-time = "1"
+
+[features]
+# Ghostty's terminal core in place of vt100. Building it needs Zig and fetches Ghostty's source.
+ghostty = ["dep:libghostty-vt"]
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
