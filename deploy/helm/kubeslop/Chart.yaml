@@ -2,5 +2,10 @@ apiVersion: v2
 name: kubeslop
 description: Browse a Kubernetes cluster from the browser
 type: application
+home: https://github.com/LaSpruca/kubeslop
+sources:
+  - https://github.com/LaSpruca/kubeslop
+# Replaced by the version in the tag when it is published.
 version: 0.1.0
+# The image that is used, so an app/v tag for it has to come first.
 appVersion: "0.1.0"

@@ -1,0 +1,25 @@
+# Publishes oci://ghcr.io/laspruca/charts/kubeslop when a tag like chart/v1.2.3 is pushed.
+name: Publish the chart
+
+on:
+  push:
+    tags: ["chart/v*.*.*"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: helm lint --strict deploy/helm/kubeslop
+      - name: Package and push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=${GITHUB_REF_NAME#chart/v}
+          helm package deploy/helm/kubeslop --version "$version"
+          helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          helm push "kubeslop-$version.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"

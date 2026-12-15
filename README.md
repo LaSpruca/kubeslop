@@ -1,0 +1,132 @@
+<p align="center"><img src="assets/icon/kubeslop-512.png" width="128" alt=""></p>
+<h1 align="center">kubeslop</h1>
+
+A Kubernetes client for your desktop or your browser. It is written in Rust with
+[GPUI](https://www.gpui.rs), so there is no Electron and no web view.
+
+![Workloads of several clusters in one list](assets/screenshots/workloads.png)
+
+## What it does
+
+- Shows several clusters at once, in one list. Contexts come from your kubeconfig and can be
+  grouped. Changes to the file are picked up while kubeslop runs.
+- Lists every kind the cluster serves, custom resources included, and keeps the lists up to date.
+- Follows the logs of a pod or a whole deployment, with colours and a filter.
+- Opens shells in containers, using [Ghostty](https://ghostty.org)'s terminal core.
+- Edits YAML and shows you the changes before applying them.
+- Scales, restarts and deletes, also several objects at a time.
+- Splits into panes and tabs, with a command palette on <kbd>⌘K</kbd> or <kbd>Ctrl K</kbd>.
+
+| | |
+|---|---|
+| ![A deployment with its usage and pods](assets/screenshots/deployment.png) | ![Logs beside a shell](assets/screenshots/logs-and-shell.png) |
+| ![Editing YAML](assets/screenshots/yaml.png) | |
+
+The screenshots show made-up data. To look around without a cluster, start kubeslop with `--demo`.
+
+## Install on your computer
+
+There are no downloads yet, so build it from a clone of this repository. Everything ends up in
+`target/packages/`.
+
+### macOS
+
+Needs [Rust](https://rustup.rs), Xcode's command line tools and Zig 0.17 (`brew install zig`).
+
+```bash
+script/build-macos --install
+```
+
+This builds `kubeslop.app` and puts it in `/Applications`. It is signed for your own Mac only, so
+copies on other Macs are stopped by Gatekeeper. Set `CODESIGN_IDENTITY` to use a certificate.
+
+### Linux
+
+Needs Docker. The packages are built in a container and fit the architecture you build on; choose
+another with `--arch x86_64` or `--arch aarch64`.
+
+```bash
+script/build-linux            # all of them
+script/build-linux deb        # or only some: tar, deb, rpm, flatpak
+```
+
+| System | Install |
+|---|---|
+| Debian 13, Ubuntu 24.04 and later | `sudo apt install ./target/packages/kubeslop_*.deb` |
+| Fedora | `sudo dnf install ./target/packages/kubeslop-*.rpm` |
+| Flatpak | `flatpak install --user ./target/packages/kubeslop-*.flatpak` |
+| Anything else | `tar -xzf target/packages/kubeslop-*.tar.gz --strip-components=1 -C ~/.local` |
+
+Drawing needs a Vulkan driver. On Debian 12 the window stayed black with its software renderer. The Flatpak runs sign-in helpers such as `gke-gcloud-auth-plugin`
+outside its sandbox, because that is where they are installed.
+
+### Windows
+
+Needs [Rust](https://rustup.rs), [Zig 0.17](https://ziglang.org/download/) and Visual Studio or its
+Build Tools with "Desktop development with C++".
+
+```powershell
+powershell -ExecutionPolicy Bypass -File script\build-windows.ps1
+```
+
+Unpack the zip anywhere and start `kubeslop.exe`. It isn't signed, so SmartScreen may ask first.
+This script has not been tried on a real Windows machine yet; please open an issue if it fails.
+
+## Install in a cluster
+
+In a cluster, kubeslop is a small server that you open in the browser.
+
+```bash
+helm install kubeslop oci://ghcr.io/laspruca/charts/kubeslop --namespace kubeslop --create-namespace
+kubectl --namespace kubeslop port-forward service/kubeslop 8080:80
+```
+
+Then open <http://localhost:8080>. Installed like this it can only read, and never reads Secrets, but
+everybody who can reach the service sees the rest, so keep it behind the port-forward.
+
+To share it, turn on `signIn`. People then sign in through your OpenID Connect provider, and
+kubeslop acts as each of them, so your own role bindings decide what they can see and change. An
+ingress can only be enabled together with it. The options are described in
+[`values.yaml`](deploy/helm/kubeslop/values.yaml).
+
+To build the image yourself:
+
+```bash
+docker build --tag kubeslop .
+```
+
+## Development
+
+```bash
+cargo run -p app-desktop -- --demo     # the desktop app
+script/build-web                       # the browser app, into dist/
+cargo run -p services-server -- --kubeconfig ~/.kube/config   # serves it on localhost:8080
+cargo test --workspace
+```
+
+Without Zig, add `--no-default-features` to use a simpler terminal core. On Linux, the packages that
+building needs are listed in [`packaging/linux/Dockerfile`](packaging/linux/Dockerfile).
+
+| Crate | |
+|---|---|
+| `services-api` | What the interface and the backend say to each other |
+| `services` | The backend, which talks to clusters |
+| `services-server` | Serves the backend and the browser app |
+| `ui`, `editor` | The interface |
+| `app-desktop`, `app-browser` | The two ways to run it |
+
+### Releasing
+
+| Tag | Publishes |
+|---|---|
+| `app/v1.2.3` | `ghcr.io/laspruca/kubeslop:1.2.3` and `latest`, for x86-64 and ARM |
+| `chart/v1.2.3` | `oci://ghcr.io/laspruca/charts/kubeslop`, version 1.2.3 |
+
+The app's tag has to match `version` in `Cargo.toml`. The chart installs the image named by
+`appVersion` in `Chart.yaml`, so release the app first.
+
+## Licence
+
+[MIT](LICENSE). The bundled fonts, IBM Plex Sans and Lilex, have
+[their](crates/ui/assets/fonts/IBMPlexSans-license.txt)
+[own](crates/ui/assets/fonts/Lilex-license.txt).

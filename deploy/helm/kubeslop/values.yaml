@@ -1,5 +1,5 @@
 image:
-  repository: kubeslop
+  repository: ghcr.io/laspruca/kubeslop
   # Defaults to the chart's appVersion.
   tag: ""
   pullPolicy: IfNotPresent
