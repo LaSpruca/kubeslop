@@ -292,6 +292,24 @@ impl Pane {
         }
     }
 
+    /// Whether dropping `tabs` here, at `at`, would change anything. `me` is this pane's id. A
+    /// drop that changes nothing isn't offered: no highlight, and letting go leaves things be.
+    pub fn drop_moves(&self, me: EntityId, tabs: &DraggedTabs, at: Drop) -> bool {
+        if tabs.from.entity_id() != me {
+            return true;
+        }
+        let current = tabs.item.and_then(|id| self.index_of(id));
+        match (at, current) {
+            // The whole pane, onto itself.
+            (_, None) => false,
+            (Drop::Beside(_), Some(_)) => self.items.len() > 1,
+            (Drop::Into { index: None }, Some(_)) => false,
+            (Drop::Into { index: Some(index) }, Some(current)) => {
+                index.min(self.items.len() - 1) != current
+            }
+        }
+    }
+
     fn drag_over(&mut self, event: &DragMoveEvent<DraggedTabs>, cx: &mut Context<Self>) {
         let position = event.event.position;
         let drop = event.bounds.contains(&position).then(|| {
@@ -310,6 +328,8 @@ impl Pane {
                 _ => Drop::Into { index: None },
             }
         });
+        let tabs = event.drag(cx);
+        let drop = drop.filter(|at| self.drop_moves(cx.entity_id(), tabs, *at));
         if drop != self.drop {
             self.drop = drop;
             cx.notify();
@@ -396,6 +416,10 @@ impl Pane {
         };
         div()
             .id(("tab", id))
+            .debug_selector({
+                let title = title.clone();
+                move || format!("tab {title}")
+            })
             .group("tab")
             .relative()
             .flex_none()
@@ -465,8 +489,20 @@ impl Pane {
                 cx.stop_propagation();
                 cx.new(|_| DragPreview(title.clone()))
             })
-            .drag_over::<DraggedTabs>(|this, _, _, _| {
-                this.border_l_2().border_color(theme::accent())
+            .drag_over::<DraggedTabs>({
+                let pane = cx.weak_entity();
+                move |this, tabs, _, cx| {
+                    let at = Drop::Into { index: Some(index) };
+                    match pane.upgrade().map(|pane| landing(&pane, tabs, at, cx)) {
+                        Some(Some(Landing::Before)) => {
+                            this.border_l_2().border_color(theme::accent())
+                        }
+                        Some(Some(Landing::After)) => {
+                            this.border_r_2().border_color(theme::accent())
+                        }
+                        _ => this,
+                    }
+                }
             })
             .on_drop(cx.listener(move |this, tabs: &DraggedTabs, _, cx| {
                 cx.stop_propagation();
@@ -514,8 +550,19 @@ impl Pane {
                                     .flex_1()
                                     .min_w(px(20.))
                                     .h_full()
-                                    .drag_over::<DraggedTabs>(|this, _, _, _| {
-                                        this.border_l_2().border_color(theme::accent())
+                                    .drag_over::<DraggedTabs>({
+                                        let pane = cx.weak_entity();
+                                        move |this, tabs, _, cx| {
+                                            let at = Drop::Into { index: Some(count) };
+                                            let moves = pane.upgrade().is_some_and(|pane| {
+                                                landing(&pane, tabs, at, cx).is_some()
+                                            });
+                                            if moves {
+                                                this.border_l_2().border_color(theme::accent())
+                                            } else {
+                                                this
+                                            }
+                                        }
                                     })
                                     .on_drop(cx.listener(
                                         move |this, tabs: &DraggedTabs, _, cx| {
@@ -574,9 +621,37 @@ impl Pane {
     }
 }
 
+/// Which side of the tab under the mouse a dragged tab will end up on.
+enum Landing {
+    Before,
+    After,
+}
+
+/// Where a tab dropped on `pane` at `at` would end up, or nothing if it wouldn't move.
+fn landing(pane: &Entity<Pane>, tabs: &DraggedTabs, at: Drop, cx: &App) -> Option<Landing> {
+    let pane_ref = pane.read(cx);
+    if !pane_ref.drop_moves(pane.entity_id(), tabs, at) {
+        return None;
+    }
+    let current = (tabs.from == *pane)
+        .then(|| tabs.item.and_then(|id| pane_ref.index_of(id)))
+        .flatten();
+    match (at, current) {
+        // It takes the place of the tab it is dropped on, which moves towards where it came from.
+        (Drop::Into { index: Some(index) }, Some(current)) if current < index => {
+            Some(Landing::After)
+        }
+        _ => Some(Landing::Before),
+    }
+}
+
 impl Render for Pane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let drop = self.drop.filter(|_| cx.has_active_drag());
+        // A drag can end anywhere, without this pane hearing of it.
+        if !cx.has_active_drag() {
+            self.drop = None;
+        }
+        let drop = self.drop;
         let highlight = drop.map(|drop| {
             let area = div()
                 .absolute()

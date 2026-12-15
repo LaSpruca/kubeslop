@@ -221,9 +221,7 @@ impl Workspace {
                     Some(id) => vec![id],
                     None => tabs.from.read(cx).items().map(|item| item.id()).collect(),
                 };
-                // A pane's only tab dropped on its own edge would end up where it started.
-                let whole = items.len() == tabs.from.read(cx).len();
-                if whole && tabs.from == *pane && matches!(at, Drop::Beside(_)) {
+                if !pane.read(cx).drop_moves(pane.entity_id(), tabs, *at) {
                     return;
                 }
                 let target = match at {
@@ -255,15 +253,9 @@ impl Workspace {
         if from == to && ids.len() > 1 {
             return;
         }
+        // Within a pane, a tab takes the place of the tab it was dropped on.
         let mut index = index;
         for id in ids {
-            if from == to
-                && let (Some(at), Some(current)) = (&mut index, from.read(cx).index_of(id))
-                && current < *at
-            {
-                // Taking it out shifts everything after it.
-                *at -= 1;
-            }
             if let Some(item) = from.update(cx, |pane, cx| pane.take(id, cx)) {
                 to.update(cx, |pane, cx| pane.add(item, index, cx));
                 index = index.map(|index| index + 1);

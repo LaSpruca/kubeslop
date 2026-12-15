@@ -4,8 +4,8 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 
 use editor::Editor;
 use gpui::{
-    Entity, EntityInputHandler as _, Modifiers, MouseButton, ScrollDelta, ScrollEvent,
-    TestAppContext, TouchPhase, VisualTestContext, point, px, size,
+    Bounds, Entity, EntityInputHandler as _, Modifiers, MouseButton, Pixels, Point, ScrollDelta,
+    ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
 use services_api::{ContextId, KindId, ObjectRef, Request, Response, ServicesHandle};
 
@@ -192,6 +192,104 @@ fn an_object_behind_its_list_moves_beside_it(cx: &mut TestAppContext) {
     settle(cx);
     click_row("row checkout", cx);
     assert_eq!(panes(cx), [["All workloads"], ["checkout"]]);
+}
+
+/// Presses on `from`, moves the mouse there in steps, as a hand would, and lets go.
+fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    for step in 1..=8 {
+        let position = from + (to - from) * (step as f32 / 8.);
+        cx.simulate_mouse_move(position, MouseButton::Left, Modifiers::default());
+    }
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    settle(cx);
+}
+
+fn tab(title: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+    let selector: &'static str = Box::leak(format!("tab {title}").into_boxed_str());
+    cx.debug_bounds(selector).expect("the tab is on screen")
+}
+
+/// Three objects open beside the list, in the order they were opened.
+fn three_tabs(cx: &mut VisualTestContext) {
+    cx.simulate_resize(size(px(2000.), px(800.)));
+    settle(cx);
+    for row in ["row checkout", "row cart", "row storefront"] {
+        click_row(row, cx);
+    }
+    assert_eq!(panes(cx)[1], ["checkout", "cart", "storefront"]);
+}
+
+#[gpui::test]
+fn tabs_move_to_where_they_are_dropped(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    three_tabs(cx);
+    // To the right: it takes the place of the tab it is dropped on.
+    drag(tab("checkout", cx).center(), tab("cart", cx).center(), cx);
+    assert_eq!(panes(cx)[1], ["cart", "checkout", "storefront"]);
+    // To the left.
+    drag(tab("storefront", cx).center(), tab("cart", cx).center(), cx);
+    assert_eq!(panes(cx)[1], ["storefront", "cart", "checkout"]);
+    // To the end, past the last tab.
+    let end = tab("checkout", cx).top_right() + point(px(40.), px(10.));
+    drag(tab("storefront", cx).center(), end, cx);
+    assert_eq!(panes(cx)[1], ["cart", "checkout", "storefront"]);
+    // Held near its left edge, then dropped on its neighbour.
+    let held = tab("checkout", cx).origin + point(px(12.), px(15.));
+    drag(held, tab("cart", cx).center(), cx);
+    assert_eq!(panes(cx)[1], ["checkout", "cart", "storefront"]);
+    // Onto itself: nothing changes.
+    drag(
+        tab("cart", cx).center(),
+        tab("cart", cx).center() + point(px(9.), px(0.)),
+        cx,
+    );
+    assert_eq!(panes(cx)[1], ["checkout", "cart", "storefront"]);
+}
+
+#[gpui::test]
+fn a_tab_dropped_on_its_own_pane_stays_put(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    three_tabs(cx);
+    let middle = tab("cart", cx).center() + point(px(0.), px(300.));
+    drag(tab("checkout", cx).center(), middle, cx);
+    assert_eq!(panes(cx)[1], ["checkout", "cart", "storefront"]);
+}
+
+#[gpui::test]
+fn tabs_move_between_panes(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    three_tabs(cx);
+    // The list's pane runs from its tab to the first tab of the pane beside it.
+    let middle = (tab("All workloads", cx).origin.x + tab("checkout", cx).origin.x) / 2.;
+    // Into the middle of another pane.
+    drag(tab("cart", cx).center(), point(middle, px(400.)), cx);
+    assert_eq!(
+        panes(cx),
+        [
+            vec!["All workloads", "cart"],
+            vec!["checkout", "storefront"]
+        ]
+    );
+    // Onto the bottom edge of another pane: a new pane under it.
+    drag(tab("checkout", cx).center(), point(middle, px(720.)), cx);
+    assert_eq!(
+        panes(cx),
+        [
+            vec!["All workloads", "cart"],
+            vec!["checkout"],
+            vec!["storefront"]
+        ]
+    );
+    // The last tab of a pane, onto another pane's tab strip: its pane goes.
+    drag(tab("checkout", cx).center(), tab("cart", cx).center(), cx);
+    assert_eq!(
+        panes(cx),
+        [
+            vec!["All workloads", "checkout", "cart"],
+            vec!["storefront"]
+        ]
+    );
 }
 
 #[gpui::test]

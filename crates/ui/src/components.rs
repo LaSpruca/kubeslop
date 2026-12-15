@@ -261,7 +261,19 @@ pub struct DragPreview(pub SharedString);
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-        popover().px_3().py_1().child(self.0.clone())
+        // Not a popover: that blocks the mouse, and this sits under it, so whatever is being
+        // dropped on would never hear of the drop.
+        div()
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::accent())
+            .rounded_md()
+            .shadow_lg()
+            .text_color(theme::text())
+            .text_size(px(13.))
+            .px_3()
+            .py_1()
+            .child(self.0.clone())
     }
 }
 
