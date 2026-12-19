@@ -1,4 +1,4 @@
-use std::{rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use editor::{Assist, Completion, Diagnostic, Editor, EditorEvent, Hover, Severity};
 use gpui::{
@@ -49,7 +49,11 @@ pub struct CreateView {
     contexts: Vec<ContextId>,
     context: ContextId,
     editor: Entity<Editor>,
-    template: String,
+    /// What the new object starts as, read as data, for telling whether anything was written.
+    template: Option<serde_json::Value>,
+    /// Whether the YAML was more than the template, as of a version of the editor's text. Tabs
+    /// ask on every redraw, and reading the YAML each time would be slow for a long manifest.
+    yaml_unsaved: Cell<Option<(usize, bool)>>,
     schema: Option<Rc<Schema>>,
     step: Step,
     error: Option<ServiceError>,
@@ -349,7 +353,8 @@ impl CreateView {
             contexts,
             context: context.clone(),
             editor,
-            template,
+            template: read_yaml(&template),
+            yaml_unsaved: Cell::new(None),
             schema: None,
             step: Step::Editing,
             error: None,
@@ -690,6 +695,10 @@ fn namespace_path() -> [PathStep; 2] {
 }
 
 /// A starting point: what every object needs, and the usual shape of common kinds.
+fn read_yaml(text: &str) -> Option<serde_json::Value> {
+    serde_yaml::from_str(text).ok()
+}
+
 fn template(kind: &Kind, namespace: &str) -> String {
     let mut text = format!(
         "apiVersion: {}\nkind: {}\nmetadata:\n  name: {PLACEHOLDER}\n",
@@ -747,11 +756,22 @@ impl Item for CreateView {
 
     fn has_unsaved_changes(&self, cx: &App) -> bool {
         // Compared as data, since the form writes the same thing in its own way.
-        let parse = |text: &str| serde_yaml::from_str::<serde_json::Value>(text).ok();
-        match self.manifest(cx) {
-            Ok(manifest) => parse(&manifest) != parse(&self.template),
-            Err(_) => true,
+        if self.form.is_some() && self.mode == Mode::Form {
+            return match self.manifest(cx) {
+                Ok(manifest) => read_yaml(&manifest) != self.template,
+                Err(_) => true,
+            };
         }
+        let editor = self.editor.read(cx);
+        let version = editor.buffer().version();
+        if let Some((seen, unsaved)) = self.yaml_unsaved.get()
+            && seen == version
+        {
+            return unsaved;
+        }
+        let unsaved = read_yaml(&editor.text()) != self.template;
+        self.yaml_unsaved.set(Some((version, unsaved)));
+        unsaved
     }
 }
 

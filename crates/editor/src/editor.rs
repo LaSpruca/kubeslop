@@ -75,6 +75,8 @@ pub struct Editor {
     scroll: ScreenPoint<Pixels>,
     scroll_gesture: OngoingScroll,
     scroll_drag: Option<Pixels>,
+    /// Whether the pointer is over the gutter, where fold arrows brighten.
+    hovering_gutter: bool,
     reveal_caret: bool,
     read_only: bool,
     placeholder: SharedString,
@@ -168,6 +170,7 @@ impl Editor {
             scroll: point(px(0.), px(0.)),
             scroll_gesture: OngoingScroll::default(),
             scroll_drag: None,
+            hovering_gutter: false,
             reveal_caret: false,
             read_only: false,
             placeholder: SharedString::default(),
@@ -195,6 +198,11 @@ impl Editor {
 
     pub fn text(&self) -> String {
         self.buffer.text().to_string()
+    }
+
+    /// Whether the text is exactly `text`, compared without copying it out.
+    pub fn text_is(&self, text: &str) -> bool {
+        *self.buffer.text() == text
     }
 
     pub fn is_empty(&self) -> bool {

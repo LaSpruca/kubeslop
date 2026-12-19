@@ -25,6 +25,8 @@ pub struct ContextStore {
     services: ServicesHandle,
     settings: Entity<SettingsStore>,
     known: HashMap<ContextId, ContextState>,
+    /// The settings this store serves, as last passed on to those observing it.
+    seen: (Vec<Group>, Vec<ContextSettings>),
     pub error: Option<ServiceError>,
     loaded: bool,
     load: Option<Task<()>>,
@@ -58,11 +60,25 @@ impl ContextStore {
         settings: Entity<SettingsStore>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        // Other settings, such as widths changed by dragging, move at mouse speed, and every open
+        // list and table follows this store.
+        cx.observe(&settings, |this, settings, cx| {
+            let settings = settings.read(cx).get();
+            if this.seen.0 != settings.groups || this.seen.1 != settings.contexts {
+                this.seen = (settings.groups.clone(), settings.contexts.clone());
+                cx.notify();
+            }
+        })
+        .detach();
+        let seen = {
+            let settings = settings.read(cx).get();
+            (settings.groups.clone(), settings.contexts.clone())
+        };
         let mut store = Self {
             services,
             settings,
             known: HashMap::new(),
+            seen,
             error: None,
             loaded: false,
             load: None,

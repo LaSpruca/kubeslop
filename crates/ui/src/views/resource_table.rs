@@ -95,6 +95,8 @@ pub struct ResourceTable {
     prepare: Option<Task<()>>,
     /// The inputs changed while `prepare` was running.
     stale: bool,
+    /// The list's version the rows were last prepared from.
+    prepared_version: Option<usize>,
     /// The row the keyboard is on, or that was opened last.
     selected: Option<Arc<str>>,
     /// The rows ticked to do something to all of them.
@@ -195,7 +197,15 @@ impl ResourceTable {
             .resources
             .update(cx, |resources, cx| resources.list(&key, cx));
         let filter_bar = cx.new(|cx| FilterBar::new(list.clone(), filters, window, cx));
-        cx.observe(&list, |this, _, cx| this.prepare(cx)).detach();
+        cx.observe(&list, |this, list, cx| {
+            if this.prepared_version == Some(list.read(cx).version()) {
+                // Only the highlights faded.
+                cx.notify();
+            } else {
+                this.prepare(cx);
+            }
+        })
+        .detach();
         cx.observe(&state.contexts, |this, _, cx| this.prepare(cx))
             .detach();
         cx.observe(&state.capabilities, |_, _, cx| cx.notify())
@@ -215,6 +225,7 @@ impl ResourceTable {
             prepared: Rc::default(),
             prepare: None,
             stale: false,
+            prepared_version: None,
             selected: None,
             marks: Marks::default(),
             deleting: false,
@@ -244,6 +255,7 @@ impl ResourceTable {
             return;
         }
         let list = self.list.read(cx);
+        self.prepared_version = Some(list.version());
         let workloads = self.key == ListKey::Workloads;
         // Different kinds side by side only have the common columns in common.
         let columns = if workloads {

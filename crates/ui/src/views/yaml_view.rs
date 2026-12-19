@@ -126,7 +126,7 @@ impl YamlView {
     }
 
     pub fn has_unsaved_changes(&self, cx: &App) -> bool {
-        self.editor.read(cx).text() != self.base
+        !self.editor.read(cx).text_is(&self.base)
     }
 
     /// The object changed in the cluster. Edits in progress are never touched.

@@ -134,6 +134,8 @@ pub struct ResourceList {
     /// Rows that changed a moment ago, to highlight them.
     changed: HashMap<Arc<str>, Instant>,
     fade: Option<Task<()>>,
+    /// Moves on whenever the rows or feeds change, but not when highlights fade.
+    version: usize,
 }
 
 pub const HIGHLIGHT: Duration = Duration::from_millis(1800);
@@ -145,6 +147,7 @@ impl ResourceList {
             feeds: HashMap::new(),
             changed: HashMap::new(),
             fade: None,
+            version: 0,
         }
     }
 
@@ -195,6 +198,7 @@ impl ResourceList {
             }
         }
         if changed {
+            self.version += 1;
             cx.notify();
         }
     }
@@ -246,7 +250,14 @@ impl ResourceList {
             Event::Failed(error) => feed.state = FeedState::Failed(error),
             _ => return,
         }
+        self.version += 1;
         cx.notify();
+    }
+
+    /// Changes whenever the rows do. Highlights fading notify without changing it, so views
+    /// that only lay out rows can skip that work.
+    pub fn version(&self) -> usize {
+        self.version
     }
 
     fn fade_highlights(&mut self, cx: &mut Context<Self>) {

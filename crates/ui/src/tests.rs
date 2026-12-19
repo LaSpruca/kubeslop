@@ -787,6 +787,32 @@ async fn removing_a_key_asks_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_new_object_is_unsaved_only_while_it_differs(cx: &mut TestAppContext) {
+    use crate::workspace::pane::Item;
+
+    let (_, _, cx) = start(cx);
+    cx.update(|window, cx| {
+        shell::open_list(ListKey::kind("apps", "deployments"), None, window, cx)
+    });
+    settle(cx);
+    click("create object", Modifiers::default(), cx);
+    let view = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view().downcast::<CreateView>().unwrap()
+    });
+    let unsaved =
+        |cx: &mut VisualTestContext| view.read_with(cx, |view, cx| view.has_unsaved_changes(cx));
+    assert!(!unsaved(cx), "the template alone is nothing to lose");
+
+    // The placeholder name starts out selected.
+    cx.simulate_input("web");
+    assert!(unsaved(cx));
+    assert!(unsaved(cx), "asked again without an edit");
+    cx.simulate_keystrokes("secondary-z");
+    assert!(!unsaved(cx), "undone back to the template");
+}
+
+#[gpui::test]
 async fn objects_are_created_after_a_review(cx: &mut TestAppContext) {
     let (_, services, cx) = start(cx);
     cx.update(|window, cx| shell::open_list(ListKey::kind("", "configmaps"), None, window, cx));

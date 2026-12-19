@@ -1,6 +1,10 @@
 //! The text, and the history needed to undo changes to it.
 
-use std::{ops::Range, time::Duration};
+use std::{
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use ropey::{Rope, RopeSlice};
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
@@ -8,6 +12,13 @@ use web_time::Instant;
 
 /// Edits closer together than this undo as one.
 const GROUP_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Shared by every buffer, so a version is never seen twice, even after the text is replaced.
+static VERSIONS: AtomicUsize = AtomicUsize::new(0);
+
+fn next_version() -> usize {
+    VERSIONS.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Point {
@@ -98,7 +109,7 @@ impl Buffer {
     pub fn new(text: &str) -> Self {
         Self {
             text: Rope::from_str(&normalize(text)),
-            version: 0,
+            version: next_version(),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -108,7 +119,8 @@ impl Buffer {
         &self.text
     }
 
-    /// Increases with every change, undo included.
+    /// Changes with every change, undo included. No two buffers share a version, so it can stand
+    /// for the text in a cache even when the buffer is replaced.
     pub fn version(&self) -> usize {
         self.version
     }
@@ -227,7 +239,7 @@ impl Buffer {
         let start = chars.start;
         self.text.remove(chars);
         self.text.insert(start, new_text);
-        self.version += 1;
+        self.version = next_version();
         let new_end = range.start + new_text.len();
         Edit {
             start: range.start,

@@ -2,7 +2,10 @@
 //! filter, add to and remove from, beside an editor for the chosen value that knows what kind of
 //! file it holds. Used for objects in the cluster and for ones being written.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Duration,
+};
 
 use editor::{Diagnostic, Editor, EditorEvent, Language, Severity};
 use gpui::{
@@ -93,6 +96,28 @@ impl Entry {
             } => Some(editor.read(cx).text()),
             EntryValue::Text { text, .. } => Some(text.clone()),
             EntryValue::Binary { .. } => None,
+        }
+    }
+
+    /// Whether the value is `value`, compared without copying it.
+    fn holds(&self, value: &DataValue, cx: &App) -> bool {
+        match (&self.value, value) {
+            (
+                EntryValue::Text {
+                    editor: Some(editor),
+                    ..
+                },
+                DataValue::Text(base),
+            ) => editor.read(cx).text_is(base),
+            (EntryValue::Text { text, .. }, DataValue::Text(base)) => text == base,
+            (
+                EntryValue::Binary { encoded, size },
+                DataValue::Binary {
+                    encoded: base,
+                    size: base_size,
+                },
+            ) => encoded == base && size == base_size,
+            _ => false,
         }
     }
 
@@ -201,18 +226,25 @@ impl KeysEditor {
     }
 
     /// Whether the keys differ from `base`, in any order.
+    ///
+    /// Runs on every redraw, as tabs show unsaved changes, so it compares in place rather than
+    /// copying the values out.
     pub fn differs_from(&self, base: &[DataEntry], cx: &App) -> bool {
-        let current: BTreeMap<&str, DataEntry> = self
-            .entries
+        let base: HashMap<&str, &DataValue> = base
             .iter()
-            .map(|entry| (entry.key.as_str(), entry.data(cx)))
+            .map(|entry| (entry.key.as_str(), &entry.value))
             .collect();
-        current.len() != self.entries.len()
-            || current
-                != base
-                    .iter()
-                    .map(|entry| (entry.key.as_str(), entry.clone()))
-                    .collect()
+        if base.len() != self.entries.len() {
+            return true;
+        }
+        let mut seen = HashSet::with_capacity(self.entries.len());
+        // A key written twice is a change, even if both copies match.
+        !self.entries.iter().all(|entry| {
+            seen.insert(entry.key.as_str())
+                && base
+                    .get(entry.key.as_str())
+                    .is_some_and(|value| entry.holds(value, cx))
+        })
     }
 
     /// Shows `key` and returns the editor for its value, if it is text.
