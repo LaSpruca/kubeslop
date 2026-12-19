@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, path::PathBuf, rc::Rc};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui::{App, Context, Task};
 use serde::{Deserialize, Serialize};
@@ -26,6 +30,42 @@ pub trait Host: 'static {
     fn has_files(&self) -> bool {
         false
     }
+
+    /// Asks where to keep `contents` and writes it there, answering with where it went, or
+    /// `None` when the person changed their mind. `name` is the file name to suggest.
+    fn save_file(
+        &self,
+        name: &str,
+        contents: String,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        let chosen = cx.prompt_for_new_path(&downloads(), Some(name));
+        cx.spawn(async move |cx| {
+            let Ok(chosen) = chosen.await else {
+                return Ok(None);
+            };
+            let Some(path) = chosen? else {
+                return Ok(None);
+            };
+            let write = async move {
+                std::fs::write(&path, contents)?;
+                Ok(Some(path.display().to_string()))
+            };
+            cx.background_executor().spawn(write).await
+        })
+    }
+}
+
+/// Where a saved file goes first: the Downloads folder, else the home folder.
+fn downloads() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let downloads = home.as_deref().map(|home| home.join("Downloads"));
+    downloads
+        .filter(|path| path.is_dir())
+        .or(home)
+        .unwrap_or_else(|| Path::new(".").to_path_buf())
 }
 
 /// Everything the user arranged. It lives apart from kubeconfig, which is only ever read.

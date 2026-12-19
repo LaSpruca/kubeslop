@@ -7,13 +7,13 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 
 use futures::{SinkExt as _, StreamExt as _, future::poll_fn, select};
 use gloo_net::websocket::{Message, futures::WebSocket};
-use gpui::App;
+use gpui::{App, Task};
 use services_api::{
     ServicesHandle,
     remote::{RemoteServices, ServerMessage},
 };
 use ui::{demo::DemoServices, shell, stores::settings::Host};
-use wasm_bindgen::prelude::wasm_bindgen;
+use wasm_bindgen::{JsCast as _, JsValue, prelude::wasm_bindgen};
 
 const SETTINGS_KEY: &str = "kubeslop.settings";
 const SHORTEST_DELAY: Duration = Duration::from_millis(500);
@@ -35,6 +35,41 @@ impl Host for Browser {
             .and_then(|storage| storage.set_item(SETTINGS_KEY, settings).ok())
             .ok_or_else(|| anyhow::anyhow!("the browser refused to store settings"))
     }
+
+    /// A page can't choose where a file goes, so the browser downloads it as it does others.
+    fn save_file(
+        &self,
+        name: &str,
+        contents: String,
+        _: &mut App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        let downloaded = download(name, &contents)
+            .map(|()| Some(format!("{name}, in your downloads")))
+            .map_err(|error| anyhow::anyhow!("the browser refused the download: {error:?}"));
+        Task::ready(downloaded)
+    }
+}
+
+fn download(name: &str, contents: &str) -> Result<(), JsValue> {
+    let document = web_sys::window()
+        .and_then(|window| window.document())
+        .ok_or_else(|| JsValue::from_str("no document"))?;
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type("text/plain;charset=utf-8");
+    let parts = js_sys::Array::of1(&JsValue::from_str(contents));
+    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &options)?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob)?;
+    let link: web_sys::HtmlAnchorElement = document.create_element("a")?.unchecked_into();
+    link.set_href(&url);
+    link.set_download(name);
+    link.click();
+    // Some browsers read the file after the click returns, so it is kept for a while.
+    let revoke = wasm_bindgen::closure::Closure::once_into_js(move || {
+        web_sys::Url::revoke_object_url(&url).ok();
+    });
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
+    window.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 60_000)?;
+    Ok(())
 }
 
 #[wasm_bindgen(start)]

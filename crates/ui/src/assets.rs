@@ -59,6 +59,7 @@ icons! {
     CrdVelero => "crd-velero",
     CustomResources => "custom-resources",
     Dash => "dash",
+    Download => "download",
     Drain => "drain",
     Edit => "edit",
     Eye => "eye",

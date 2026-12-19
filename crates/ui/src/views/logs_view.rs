@@ -369,6 +369,51 @@ impl LogsView {
         cx.notify();
     }
 
+    /// The lines the filter lets through, as they are shown: with their time when times are
+    /// shown, and with their pod when there are several.
+    pub fn text_to_save(&self) -> String {
+        let many_pods = !self.query.object.kind.is("", "pods");
+        let lines = self.matching.iter().filter_map(|index| self.line(*index));
+        lines
+            .map(|line| saved_line(&line.log, self.timestamps, many_pods) + "\n")
+            .collect()
+    }
+
+    /// Named after what the logs are of, so that several saved files can be told apart.
+    fn file_name(&self) -> String {
+        let mut name = self.query.object.name.to_string();
+        if let Some(container) = &self.query.container {
+            name += &format!("-{container}");
+        }
+        if self.query.previous {
+            name += "-previous";
+        }
+        name + ".log"
+    }
+
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        let state = AppState::get(cx).clone();
+        let count = self.matching.len();
+        let saved = state
+            .host
+            .save_file(&self.file_name(), self.text_to_save(), cx);
+        cx.spawn(async move |_, cx| {
+            let (tone, title, body) = match saved.await {
+                Ok(None) => return,
+                Ok(Some(place)) => (Tone::Good, format!("Saved {count} lines"), place),
+                Err(error) => (
+                    Tone::Error,
+                    "The logs weren't saved".into(),
+                    format!("{error:#}"),
+                ),
+            };
+            state.notifications.update(cx, |notifications, cx| {
+                notifications.push(tone, title, body, cx)
+            });
+        })
+        .detach();
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.lines_focus, cx);
         let Some(at) = self.position_at(event.position) else {
@@ -730,6 +775,10 @@ impl Render for LogsView {
                 false => format!("{count} of {} lines", self.lines.len()),
             })
             .child(
+                IconButton::new("save", IconName::Download, "Save these lines to a file")
+                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+            )
+            .child(
                 IconButton::new("copy", IconName::Copy, "Copy these lines").on_click(cx.listener(
                     |this, _, _, cx| {
                         let text: Vec<_> = this
@@ -807,6 +856,20 @@ impl Render for LogsView {
     }
 }
 
+/// A line as a file keeps it: the time in UTC to the millisecond, so that files from different
+/// places sort together, then the pod, then the text.
+fn saved_line(log: &LogLine, timestamps: bool, many_pods: bool) -> String {
+    let mut text = String::new();
+    let time = log.time.filter(|_| timestamps);
+    if let Some(time) = time.and_then(|time| jiff::Timestamp::from_millisecond(time).ok()) {
+        text += &format!("{time:.3} ");
+    }
+    if many_pods {
+        text += &format!("{} ", log.pod);
+    }
+    text + &log.text
+}
+
 /// Whether `haystack` contains `needle`, which is lowercase, ignoring case. Logs are filtered on
 /// every keystroke, so the usual ASCII needle is compared in place rather than lowercasing every
 /// line.
@@ -825,6 +888,22 @@ fn contains_ignoring_case(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_lines_carry_what_is_shown() {
+        let log = LogLine {
+            pod: "web-1".into(),
+            container: "web".into(),
+            time: Some(1_766_134_411_007),
+            text: "started".into(),
+        };
+        assert_eq!(saved_line(&log, false, false), "started");
+        assert_eq!(saved_line(&log, false, true), "web-1 started");
+        assert_eq!(
+            saved_line(&log, true, true),
+            "2025-12-19T08:53:31.007Z web-1 started"
+        );
+    }
 
     #[test]
     fn recognises_levels() {

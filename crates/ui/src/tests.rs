@@ -1764,3 +1764,50 @@ async fn draining_a_node_moves_its_pods_but_not_its_daemons(cx: &mut TestAppCont
         other => panic!("unexpected answer: {other:?}"),
     }
 }
+
+#[gpui::test]
+fn logs_are_saved_as_they_are_shown(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let view = open(checkout(), "Logs", cx);
+    let logs = view.read_with(cx, |view, _| view.logs().unwrap());
+    let everything = logs.read_with(cx, |logs, _| logs.text_to_save());
+    assert!(everything.lines().count() > 100);
+    assert!(
+        !everything.contains('\x1b'),
+        "colours are left out of the file"
+    );
+
+    logs.update(cx, |logs, _| logs.filter_lines("level=error"));
+    logs.update(cx, |logs, cx| logs.save(cx));
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_new_path(), "the save dialog is open");
+    let path = std::env::temp_dir().join(format!("kubeslop-logs-{}.log", std::process::id()));
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+    settle(cx);
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    assert_eq!(saved, logs.read_with(cx, |logs, _| logs.text_to_save()));
+    assert!(saved.lines().count() > 5, "{saved}");
+    for line in saved.lines() {
+        let (pod, text) = line.split_once(' ').unwrap();
+        assert!(
+            pod.starts_with("checkout-"),
+            "a workload's lines name their pod: {line}"
+        );
+        assert!(
+            text.starts_with("level=error"),
+            "only what the filter lets through: {line}"
+        );
+    }
+    let saved_note = cx.update(|_, cx| {
+        let notifications = AppState::get(cx).notifications.read(cx);
+        let newest = notifications.items().first().unwrap();
+        (newest.title.to_string(), newest.body.to_string())
+    });
+    let lines = saved.lines().count();
+    assert_eq!(
+        saved_note,
+        (format!("Saved {lines} lines"), path.display().to_string())
+    );
+}

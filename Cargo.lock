@@ -260,6 +260,7 @@ dependencies = [
  "gloo-timers",
  "gpui",
  "gpui_platform",
+ "js-sys",
  "log",
  "serde_json",
  "services-api",
