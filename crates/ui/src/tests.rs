@@ -1921,6 +1921,90 @@ async fn a_cronjob_runs_now_in_a_job_of_its_own(cx: &mut TestAppContext) {
     assert!(matches!(answer, Ok(Response::Object(_))), "{answer:?}");
 }
 
+/// The demo backend, except that usage waits until it is let through.
+struct Held {
+    demo: Arc<DemoServices>,
+    waiting: Arc<Mutex<Vec<futures::channel::oneshot::Sender<()>>>>,
+}
+
+impl Services for Held {
+    fn request(&self, request: Request) -> BoxFuture<'static, Result<Response, ServiceError>> {
+        self.demo.request(request)
+    }
+
+    fn subscribe(&self, topic: Topic) -> EventStream {
+        use futures::StreamExt as _;
+        if !matches!(topic, Topic::Metrics { .. }) {
+            return self.demo.subscribe(topic);
+        }
+        let (go, wait) = futures::channel::oneshot::channel();
+        self.waiting.lock().unwrap().push(go);
+        let demo = self.demo.clone();
+        futures::stream::once(wait)
+            .flat_map(move |_| demo.subscribe(topic.clone()))
+            .boxed()
+    }
+}
+
+#[gpui::test]
+fn charts_hold_their_place_while_usage_is_read(cx: &mut TestAppContext) {
+    let waiting = Arc::<Mutex<Vec<_>>>::default();
+    let services = Arc::new(Held {
+        demo: Arc::new(DemoServices::new(cx.executor(), false)),
+        waiting: waiting.clone(),
+    });
+    cx.update(|cx| shell::init(services, Rc::new(TestHost), cx));
+    let (_, cx) = cx.add_window_view(Shell::new);
+    cx.simulate_resize(size(px(1600.), px(1000.)));
+    settle(cx);
+    let let_through = |cx: &mut VisualTestContext| {
+        for go in waiting.lock().unwrap().drain(..) {
+            go.send(()).ok();
+        }
+        settle(cx);
+    };
+    let view = open(checkout(), "Overview", cx);
+    let charts = view.read_with(cx, |view, _| view.charts()).expect("charts");
+
+    let placeholder = cx
+        .debug_bounds("CPU placeholder")
+        .expect("an empty chart while usage is read");
+    assert!(charts.read_with(cx, |charts, _| charts.loading()));
+    assert!(cx.debug_bounds("CPU plot").is_none());
+
+    let_through(cx);
+    let chart = cx
+        .debug_bounds("CPU chart")
+        .expect("the chart, once usage comes");
+    assert!(cx.debug_bounds("CPU placeholder").is_none());
+    assert!(!charts.read_with(cx, |charts, _| charts.loading()));
+    // Nothing below it moves.
+    assert_eq!(chart.origin, placeholder.origin);
+    assert!(
+        (chart.size.height - placeholder.size.height).abs() < px(1.),
+        "{chart:?} {placeholder:?}"
+    );
+
+    // Another range: what was there stays until it comes.
+    charts.update(cx, |charts, cx| charts.show_range(86_400, cx));
+    settle(cx);
+    assert!(charts.read_with(cx, |charts, _| charts.loading()));
+    assert!(cx.debug_bounds("CPU plot").is_some());
+    let first = |charts: &Entity<UsageCharts>, cx: &mut VisualTestContext| {
+        charts.read_with(cx, |charts, _| charts.shown().1.unwrap().samples[0].time)
+    };
+    assert!(
+        crate::time::now() - first(&charts, cx) <= 3600 + 60,
+        "still the hour"
+    );
+    let_through(cx);
+    assert!(!charts.read_with(cx, |charts, _| charts.loading()));
+    assert!(
+        crate::time::now() - first(&charts, cx) > 23 * 3600,
+        "now the day"
+    );
+}
+
 #[gpui::test]
 fn charts_show_the_limits_of_the_time_pointed_at(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);

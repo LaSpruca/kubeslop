@@ -1,9 +1,10 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use futures::StreamExt as _;
 use gpui::{
-    Bounds, Context, Div, Hsla, IntoElement, MouseMoveEvent, ParentElement, PathBuilder, Pixels,
-    Render, Styled, Task, Window, canvas, div, fill, point, prelude::*, px, relative, size,
+    Animation, AnimationExt as _, AnyElement, Bounds, Context, Div, Hsla, IntoElement,
+    MouseMoveEvent, ParentElement, PathBuilder, Pixels, Render, Styled, Task, Window, canvas, div,
+    ease_out_quint, fill, point, prelude::*, pulsating_between, px, relative, size,
 };
 use services_api::{Allotted, Event, MetricsSnapshot, ObjectRef, Sample, Topic};
 
@@ -25,6 +26,8 @@ const RANGES: [(&str, i64); 5] = [
 const RECORDED: i64 = 21_600;
 const PLOT_HEIGHT: f32 = 130.;
 const AXIS_WIDTH: f32 = 58.;
+/// How see-through the charts are while another range is read.
+const DIMMED: f32 = 0.45;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Metric {
@@ -37,7 +40,12 @@ pub enum Metric {
 pub struct UsageCharts {
     object: ObjectRef,
     metrics: Option<MetricsSnapshot>,
+    /// The range picked, which may still be being read.
     range: i64,
+    /// The range `metrics` covers, which the charts are drawn across until the picked one comes.
+    shown_range: i64,
+    /// Counts the times usage has come in after being read afresh, to fade each in.
+    loaded: usize,
     hover: Option<(Metric, f32)>,
     plots: [Rc<Cell<Bounds<Pixels>>>; 2],
     _task: Task<()>,
@@ -51,6 +59,8 @@ impl UsageCharts {
             object,
             metrics: None,
             range,
+            shown_range: range,
+            loaded: 0,
             hover: None,
             plots: Default::default(),
         }
@@ -76,10 +86,14 @@ impl UsageCharts {
                 let updated = this.update(cx, |this, cx| {
                     match event {
                         Event::Metrics(metrics) => {
+                            if this.loading() {
+                                this.loaded += 1;
+                            }
                             // Recorded usage goes back only so far.
                             if metrics.source.is_none() {
                                 this.range = this.range.min(RECORDED);
                             }
+                            this.shown_range = this.range;
                             this.metrics = Some(metrics)
                         }
                         // Keep what was recorded; only say why when there is nothing to show.
@@ -89,6 +103,8 @@ impl UsageCharts {
                                 ..MetricsSnapshot::default()
                             })
                         }
+                        // Back to the range there is usage for, rather than waiting for ever.
+                        Event::Failed(_) if this.loading() => this.range = this.shown_range,
                         _ => return,
                     }
                     cx.notify();
@@ -110,8 +126,15 @@ impl UsageCharts {
             .is_some_and(|metrics| metrics.source.is_some())
         {
             self._task = Self::subscribe(self.object.clone(), range, cx);
+        } else {
+            self.shown_range = range;
         }
         cx.notify();
+    }
+
+    /// Whether usage is still to come, for the first time or for another range.
+    pub fn loading(&self) -> bool {
+        self.metrics.is_none() || self.shown_range != self.range
     }
 
     /// The range shown, and what it is drawn from.
@@ -127,7 +150,7 @@ impl UsageCharts {
         cx: &mut Context<Self>,
     ) -> Div {
         let end = now();
-        let start = end - self.range;
+        let start = end - self.shown_range;
         type Of = fn(&Allotted) -> Option<f64>;
         let (title, request_of, limit_of): (_, Of, Of) = match metric {
             Metric::Cpu => ("CPU", |it| it.cpu_request, |it| it.cpu_limit),
@@ -175,7 +198,7 @@ impl UsageCharts {
         let top = nice_ceiling(highest * 1.05, metric);
 
         let pointed = self.hover.and_then(|(_, fraction)| {
-            let time = start as f64 + fraction as f64 * self.range as f64;
+            let time = start as f64 + fraction as f64 * self.shown_range as f64;
             samples
                 .iter()
                 .min_by(|a, b| {
@@ -191,7 +214,7 @@ impl UsageCharts {
             false => metrics.allotted(),
         };
         let (request, limit) = (request_of(&allotted), limit_of(&allotted));
-        let x = |time: i64| ((time - start) as f64 / self.range as f64) as f32;
+        let x = |time: i64| ((time - start) as f64 / self.shown_range as f64) as f32;
 
         let legend = |color: Hsla, label: &'static str, amount: Option<f64>| {
             let text = amount.map_or("not set".into(), |amount| amount_text(amount, metric));
@@ -215,7 +238,7 @@ impl UsageCharts {
 
         let plot = {
             let (bounds, samples) = (self.plots[metric as usize].clone(), samples.clone());
-            let range = self.range;
+            let range = self.shown_range;
             let marker = pointed.map(|sample| (x(sample.time), (value(&sample) / top) as f32));
             canvas(
                 move |area, _, _| bounds.set(area),
@@ -358,14 +381,8 @@ impl UsageCharts {
                     .children(share(limit, "the limit"))
             });
 
-        div()
-            .flex_1()
-            .min_w(px(340.))
-            .p_3()
-            .bg(theme::panel())
-            .border_1()
-            .border_color(theme::border())
-            .rounded_lg()
+        panel()
+            .debug_selector(move || format!("{title} chart"))
             .child(
                 div()
                     .flex()
@@ -446,7 +463,7 @@ impl UsageCharts {
                     .text_size(px(10.))
                     .text_color(theme::faint())
                     .children(
-                        [start, start + self.range / 2, end]
+                        [start, start + self.shown_range / 2, end]
                             .map(|time| div().child(format(time, "%H:%M"))),
                     ),
             )
@@ -513,20 +530,14 @@ fn nice_ceiling(value: f64, metric: Metric) -> f64 {
 impl Render for UsageCharts {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(metrics) = self.metrics.clone() else {
-            return div()
-                .h(px(60.))
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_color(theme::muted())
-                .child(spinner(12.))
-                .child("Reading usage…");
+            return skeleton().into_any_element();
         };
         if let Some(reason) = &metrics.unavailable {
             return div()
                 .py_2()
                 .text_color(theme::muted())
-                .child(reason.clone());
+                .child(reason.clone())
+                .into_any_element();
         }
         let recorded = metrics
             .samples
@@ -570,6 +581,20 @@ impl Render for UsageCharts {
                 )
             }),
         };
+        let loading = self.loading();
+        let note = match loading {
+            true => reading(format!(
+                "Reading {}…",
+                RANGES
+                    .iter()
+                    .find(|(_, length)| *length == self.range)
+                    .map_or("usage", |(label, _)| label)
+            )),
+            false => div()
+                .children(note)
+                .text_color(theme::faint())
+                .into_any_element(),
+        };
         let ranges = div()
             .flex()
             .items_center()
@@ -577,16 +602,149 @@ impl Render for UsageCharts {
             .mb_2()
             .text_size(px(12.))
             .children(ranges)
-            .children(note.map(|note| div().ml_2().text_color(theme::faint()).child(note)));
-        div().child(ranges).child(
+            .child(div().ml_2().child(note));
+        let charts = div()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .child(self.render_chart(Metric::Cpu, &metrics, cx))
+            .child(self.render_chart(Metric::Memory, &metrics, cx));
+        // What there was stays, dimmed, until the range picked comes; then it fades in.
+        let charts = match loading {
+            true => charts.opacity(DIMMED).into_any_element(),
+            false => {
+                let from = if self.loaded <= 1 { 0. } else { DIMMED };
+                charts
+                    .with_animation(
+                        ("usage", self.loaded),
+                        Animation::new(Duration::from_millis(250)).with_easing(ease_out_quint()),
+                        move |charts, delta| charts.opacity(from + (1. - from) * delta),
+                    )
+                    .into_any_element()
+            }
+        };
+        div().child(ranges).child(charts).into_any_element()
+    }
+}
+
+/// The card each chart is drawn on.
+fn panel() -> Div {
+    div()
+        .flex_1()
+        .min_w(px(340.))
+        .p_3()
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::border())
+        .rounded_lg()
+}
+
+fn reading(text: impl Into<gpui::SharedString>) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_color(theme::muted())
+        .child(spinner(10.))
+        .child(text.into())
+        .into_any_element()
+}
+
+/// Charts the size of the real ones, with nothing in them yet, so that nothing moves when usage
+/// comes.
+fn skeleton() -> Div {
+    let pulse = |id: &'static str, element: Div| {
+        element.with_animation(
+            id,
+            Animation::new(Duration::from_millis(1400))
+                .repeat()
+                .with_easing(pulsating_between(0.35, 0.8)),
+            |element, delta| element.opacity(delta),
+        )
+    };
+    let block = |width: f32, height: f32| {
+        div()
+            .w(px(width))
+            .h(px(height))
+            .rounded_sm()
+            .bg(theme::raised())
+    };
+    let chart = |title: &'static str| {
+        let rule = || {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(px(1.))
+                .bg(theme::border())
+        };
+        panel()
+            .id(title)
+            .debug_selector(move || format!("{title} placeholder"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_x_3()
+                    .mb_2()
+                    .text_size(px(12.))
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                    .child(div().flex_1())
+                    .child(pulse("legend", block(150., 10.))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(PLOT_HEIGHT))
+                            .child(rule().top_0())
+                            .child(rule().top(relative(0.5)))
+                            .child(rule().bottom_0())
+                            .child(pulse(
+                                "plot",
+                                block(0., PLOT_HEIGHT * 0.3)
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .w_auto()
+                                    .rounded_none(),
+                            )),
+                    )
+                    .child(div().flex_none().w(px(AXIS_WIDTH))),
+            )
+            .child(
+                div()
+                    .mr(px(AXIS_WIDTH))
+                    .mt_1()
+                    .flex()
+                    .justify_between()
+                    .text_size(px(10.))
+                    // Room for the times, which come with the usage.
+                    .child(div().text_color(gpui::transparent_black()).child("00:00")),
+            )
+    };
+    div()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .mb_2()
+                .text_size(px(12.))
+                .child(div().px_2().child(reading("Reading usage…"))),
+        )
+        .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_3()
-                .child(self.render_chart(Metric::Cpu, &metrics, cx))
-                .child(self.render_chart(Metric::Memory, &metrics, cx)),
+                .child(chart("CPU"))
+                .child(chart("Memory")),
         )
-    }
 }
 
 #[cfg(test)]
