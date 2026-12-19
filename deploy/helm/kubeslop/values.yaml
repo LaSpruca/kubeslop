@@ -11,6 +11,17 @@ clusterName: in-cluster
 # Without sign-in, everybody who can reach the pod sees what this service account may read.
 # Keep it behind a port-forward:
 #   kubectl port-forward service/kubeslop 8080:80
+#
+# Host names the page is opened under, such as kubeslop.example.com. Browsers that open it under
+# any other name are refused, so that other sites can't reach the cluster through them. localhost
+# is always allowed, for port-forwards, and with sign-in signIn.host is added.
+hosts: []
+
+# Opening it under a host name without kubeslop's own sign-in shows the cluster to everyone who
+# can reach that name. Allow that only when something in front of it already decides who may,
+# such as Cloudflare Access or a VPN. It acts as its own service account, so keep rbac read-only.
+allowWithoutSignIn: false
+
 rbac:
   # Read access to the built-in kinds, except Secrets.
   create: true

@@ -1,6 +1,9 @@
 {{- if and .Values.ingress.enabled (not .Values.signIn.enabled) }}
 {{- fail "ingress.enabled needs signIn.enabled: without it anyone who finds the address can read the cluster" }}
 {{- end }}
+{{- if and .Values.hosts (not .Values.signIn.enabled) (not .Values.allowWithoutSignIn) }}
+{{- fail "hosts without signIn.enabled shows the cluster to anyone who can reach those names; set allowWithoutSignIn only if something in front of it signs people in, such as Cloudflare Access" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -35,7 +38,8 @@ spec:
             - { name: KUBESLOP_SIGN_IN, value: proxy }
             - name: KUBESLOP_PROXY_SECRET
               valueFrom: { secretKeyRef: { name: {{ .Values.signIn.existingSecret | quote }}, key: proxy-secret } }
-            - { name: KUBESLOP_HOSTS, value: {{ required "signIn.host is needed" .Values.signIn.host | quote }} }
+            {{- $hosts := prepend .Values.hosts (required "signIn.host is needed" .Values.signIn.host) }}
+            - { name: KUBESLOP_HOSTS, value: {{ join "," (uniq $hosts) | quote }} }
             - { name: KUBESLOP_USER_HEADER, value: {{ .Values.signIn.userHeader | quote }} }
             - { name: KUBESLOP_IDENTITY_PREFIX, value: {{ .Values.signIn.identityPrefix | quote }} }
             {{- with .Values.signIn.allowedGroups }}
@@ -45,6 +49,9 @@ spec:
             - { name: KUBESLOP_ALLOW_SHELL, value: {{ .Values.signIn.allowShell | quote }} }
             {{- else }}
             - { name: KUBESLOP_LISTEN, value: "0.0.0.0:8080" }
+            {{- with .Values.hosts }}
+            - { name: KUBESLOP_HOSTS, value: {{ join "," . | quote }} }
+            {{- end }}
             {{- end }}
           {{- if not .Values.signIn.enabled }}
           ports:

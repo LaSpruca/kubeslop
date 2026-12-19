@@ -89,6 +89,15 @@ kubeslop acts as each of them, so your own role bindings decide what they can se
 ingress can only be enabled together with it. The options are described in
 [`values.yaml`](deploy/helm/kubeslop/values.yaml).
 
+If something in front of it already decides who gets in, such as Cloudflare Access or a VPN, it can
+be shared without `signIn` instead. List the names it is opened under in `hosts`, and set
+`allowWithoutSignIn`. It then reads as its own service account, the same for everyone.
+
+```yaml
+hosts: [kubeslop.example.com]
+allowWithoutSignIn: true
+```
+
 To build the image yourself:
 
 ```bash
