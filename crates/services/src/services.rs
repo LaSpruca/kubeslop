@@ -4,6 +4,7 @@ mod actions;
 mod cluster;
 mod forwards;
 mod json_path;
+mod node_shell;
 mod project;
 mod streams;
 mod watch;
@@ -475,6 +476,28 @@ impl KubeServices {
         })
     }
 
+    /// Takes input for `session` for as long as `run` lasts.
+    fn open_shell<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        session: String,
+        run: impl FnOnce(mpsc::Receiver<ShellInput>, mpsc::Sender<Event>) -> F,
+    ) -> EventStream {
+        let (sender, input) = mpsc::channel(256);
+        let open = OpenShell {
+            session: session.clone(),
+            shells: self.shells.clone(),
+        };
+        self.shells.lock().insert(session, sender);
+        // An open shell outlives a change of credentials, so it stays where it is.
+        self.stream(|events| {
+            let run = run(input, events);
+            async move {
+                let _open = open;
+                run.await
+            }
+        })
+    }
+
     fn stream<F: Future<Output = ()> + Send + 'static>(
         &self,
         task: impl FnOnce(mpsc::Sender<Event>) -> F,
@@ -659,7 +682,9 @@ impl Services for KubeServices {
         let context = match &topic {
             // Not one cluster's: they are forwarded from this computer, from any of them.
             Topic::PortForwards => return self.port_forwards(),
-            Topic::Connection { context } | Topic::Shell { context, .. } => context,
+            Topic::Connection { context }
+            | Topic::Shell { context, .. }
+            | Topic::NodeShell { context, .. } => context,
             Topic::Resources(query) => &query.context,
             Topic::Object { object } | Topic::Metrics { object } => &object.context,
             Topic::Logs(query) => &query.object.context,
@@ -706,19 +731,23 @@ impl Services for KubeServices {
                 pod,
                 container,
                 ..
-            } => {
-                let (sender, input) = mpsc::channel(256);
-                let open = OpenShell {
-                    session: session.clone(),
-                    shells: self.shells.clone(),
-                };
-                self.shells.lock().insert(session, sender);
-                // An open shell outlives a change of credentials, so it stays where it is.
-                self.stream(|events| async move {
-                    let _open = open;
-                    streams::shell(cluster, namespace, pod, container, input, events).await
-                })
+            } => self.open_shell(session, |input, events| {
+                streams::shell(cluster, namespace, pod, container, input, events)
+            }),
+            // It makes a pod, which is a change.
+            Topic::NodeShell { .. } if !(self.capabilities.shell && self.capabilities.edit) => {
+                let message = "Shells on nodes are turned off here";
+                let error = ServiceError::new(ErrorKind::Forbidden, message);
+                Box::pin(futures::stream::iter([Event::Failed(error)]))
             }
+            Topic::NodeShell {
+                session,
+                node,
+                image,
+                ..
+            } => self.open_shell(session, |input, events| {
+                node_shell::node_shell(cluster, node, image, input, events)
+            }),
         }
     }
 }

@@ -1567,6 +1567,34 @@ fn a_shell_echoes_what_is_typed(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_node_opens_a_shell_on_itself(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let nodes = cx.update(|_, cx| {
+        AppState::get(cx)
+            .resources
+            .clone()
+            .update(cx, |resources, cx| {
+                resources.list(&ListKey::kind("", "nodes"), cx)
+            })
+    });
+    settle(cx);
+    let node = nodes.read_with(cx, |nodes, _| nodes.entries()[0].row.object.clone());
+    let view = open(node.clone(), "Shell", cx);
+    let terminal = view
+        .read_with(cx, |view, _| view.terminal())
+        .expect("nodes have a shell tab");
+    assert_eq!(
+        terminal.read_with(cx, |terminal, _| terminal.pod().clone()),
+        node
+    );
+    cx.simulate_keystrokes("w h o a m i enter");
+    settle(cx);
+    let screen = terminal.read_with(cx, |terminal, _| terminal.contents());
+    assert!(screen.contains(&format!("root@{}", node.name)), "{screen}");
+    assert!(screen.contains("whoami\nroot\n"), "{screen}");
+}
+
+#[gpui::test]
 fn the_palette_opens_what_it_finds(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
     cx.simulate_keystrokes("secondary-k");

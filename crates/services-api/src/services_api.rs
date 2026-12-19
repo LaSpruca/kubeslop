@@ -136,6 +136,15 @@ pub enum Topic {
         pod: String,
         container: Option<String>,
     },
+    /// A shell on a node itself, opened from a pod that shares the node's namespaces. The pod
+    /// is removed when the shell ends or nobody holds the stream any more.
+    NodeShell {
+        session: String,
+        context: ContextId,
+        node: String,
+        /// The pod's image, when the default can't be pulled; it needs `nsenter`.
+        image: Option<String>,
+    },
     Metrics {
         object: ObjectRef,
     },

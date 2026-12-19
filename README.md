@@ -12,9 +12,12 @@ A Kubernetes client for your desktop or your browser. It is written in Rust with
   grouped. Changes to the file are picked up while kubeslop runs.
 - Lists every kind the cluster serves, custom resources included, and keeps the lists up to date.
 - Follows the logs of a pod or a whole deployment, with colours and a filter.
-- Opens shells in containers, using [Ghostty](https://ghostty.org)'s terminal core.
+- Opens shells in containers and on nodes, using [Ghostty](https://ghostty.org)'s terminal core.
+  A node's shell comes from a short-lived privileged pod in `kube-system`; if the cluster can't
+  pull `busybox`, set `node_shell_image` in the settings file to an image that has `nsenter`.
 - Edits YAML and shows you the changes before applying them.
-- Scales, restarts and deletes, also several objects at a time.
+- Scales, restarts and deletes, also several objects at a time. Drains nodes and runs CronJobs
+  on demand.
 - Splits into panes and tabs, with a command palette on <kbd>⌘K</kbd> or <kbd>Ctrl K</kbd>.
 
 | | |

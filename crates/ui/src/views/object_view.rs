@@ -373,6 +373,12 @@ impl ObjectView {
                 let object = self.object.clone();
                 self.logs = Some(cx.new(|cx| LogsView::new(object, containers(true), window, cx)));
             }
+            Tab::Shell if self.terminal.is_none() && self.object.kind.is("", "nodes") => {
+                let node = self.object.clone();
+                let terminal = cx.new(|cx| TerminalView::new(node, Vec::new(), window, cx));
+                window.focus(&terminal.focus_handle(cx), cx);
+                self.terminal = Some(terminal);
+            }
             Tab::Shell if self.terminal.is_none() => {
                 // A workload has no shell of its own: it opens in one of its pods, which can be
                 // switched between.
@@ -1257,7 +1263,9 @@ impl Render for ObjectView {
         if kind.runs_pods() {
             tabs.push((Tab::Logs, "Logs"));
         }
-        let shell = kind.runs_pods() && capabilities.shell;
+        let node = kind.is("", "nodes");
+        // A node's shell is opened from a pod made for it, which is a change.
+        let shell = capabilities.shell && (kind.runs_pods() || node && capabilities.edit);
         if shell {
             tabs.push((Tab::Shell, "Shell"));
         }
@@ -1283,7 +1291,10 @@ impl Render for ObjectView {
                 0,
                 Button::new("open-shell", "Shell")
                     .icon(IconName::Terminal)
-                    .tooltip("Open a shell in a container")
+                    .tooltip(match node {
+                        true => "Open a shell on the node",
+                        false => "Open a shell in a container",
+                    })
                     .on_click(
                         cx.listener(|this, _, window, cx| this.select(Tab::Shell, window, cx)),
                     ),

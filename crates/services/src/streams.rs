@@ -264,7 +264,16 @@ pub enum ShellInput {
 
 pub type Shells = Arc<Mutex<HashMap<String, mpsc::Sender<ShellInput>>>>;
 
-const SHELL: &str = "export TERM=xterm-256color; if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
+pub const SHELL: &str = "export TERM=xterm-256color; if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
+
+/// What to run in which container, and what to say when the program isn't there.
+pub struct Exec {
+    pub namespace: String,
+    pub pod: String,
+    pub container: Option<String>,
+    pub command: Vec<String>,
+    pub no_shell: &'static str,
+}
 
 /// Runs an interactive shell until it exits or nobody is looking at it any more.
 pub async fn shell(
@@ -275,7 +284,18 @@ pub async fn shell(
     mut input: mpsc::Receiver<ShellInput>,
     events: mpsc::Sender<Event>,
 ) {
-    let ended = run_shell(cluster, namespace, pod, container, &mut input, &events).await;
+    let exec = Exec {
+        namespace,
+        pod,
+        container,
+        command: ["sh", "-c", SHELL].map(String::from).to_vec(),
+        no_shell: "This container has no shell.",
+    };
+    let ended = run_shell(&cluster, exec, &mut input, &events).await;
+    report_end(ended, &events).await;
+}
+
+pub async fn report_end(ended: Result<Option<String>, ServiceError>, events: &mpsc::Sender<Event>) {
     let reason = match ended {
         Ok(reason) => reason,
         Err(error) => Some(error.message),
@@ -283,22 +303,21 @@ pub async fn shell(
     events.send(Event::ShellExited(reason)).await.ok();
 }
 
-async fn run_shell(
-    cluster: Arc<Cluster>,
-    namespace: String,
-    pod: String,
-    container: Option<String>,
+/// Passes input and output until the program ends, answering with why if it wasn't by itself.
+pub async fn run_shell(
+    cluster: &Cluster,
+    exec: Exec,
     input: &mut mpsc::Receiver<ShellInput>,
     events: &mpsc::Sender<Event>,
 ) -> Result<Option<String>, ServiceError> {
-    let api: Api<Pod> = Api::namespaced(cluster.client().await?, &namespace);
+    let api: Api<Pod> = Api::namespaced(cluster.client().await?, &exec.namespace);
     let params = AttachParams {
-        container,
+        container: exec.container,
         stderr: false,
         ..AttachParams::interactive_tty()
     };
     let mut process = api
-        .exec(&pod, ["sh", "-c", SHELL], &params)
+        .exec(&exec.pod, exec.command, &params)
         .await
         .map_err(|cause| error(&cause))?;
     let missing = || ServiceError::new(ErrorKind::Other, "The container offered no terminal");
@@ -354,7 +373,7 @@ async fn run_shell(
     Ok(message.map(|message| {
         let missing = ["executable file not found", "no such file"];
         match missing.iter().any(|reason| message.contains(reason)) {
-            true => "This container has no shell.".into(),
+            true => exec.no_shell.into(),
             false => message,
         }
     }))

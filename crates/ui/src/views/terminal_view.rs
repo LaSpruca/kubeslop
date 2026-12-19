@@ -55,8 +55,9 @@ struct Cell<'a> {
     strikethrough: bool,
 }
 
-/// A shell in a running container.
+/// A shell in a running container, or on a node.
 pub struct TerminalView {
+    /// The pod, or the node.
     pod: ObjectRef,
     /// For a workload's shell, its pods, to choose between.
     pods: Option<Entity<ResourceList>>,
@@ -146,13 +147,23 @@ impl TerminalView {
         self.ended = None;
         self.selection = None;
         self.session = format!("{}-{}", cx.entity_id(), now_ms());
-        let mut events = AppState::get(cx).services.subscribe(Topic::Shell {
-            session: self.session.clone(),
-            context: self.pod.context.clone(),
-            namespace: self.pod.namespace.to_string(),
-            pod: self.pod.name.to_string(),
-            container: self.container.clone(),
-        });
+        let state = AppState::get(cx);
+        let topic = match self.pod.kind.is("", "nodes") {
+            true => Topic::NodeShell {
+                session: self.session.clone(),
+                context: self.pod.context.clone(),
+                node: self.pod.name.to_string(),
+                image: state.settings.read(cx).get().node_shell_image.clone(),
+            },
+            false => Topic::Shell {
+                session: self.session.clone(),
+                context: self.pod.context.clone(),
+                namespace: self.pod.namespace.to_string(),
+                pod: self.pod.name.to_string(),
+                container: self.container.clone(),
+            },
+        };
+        let mut events = state.services.subscribe(topic);
         self.send_size(cx);
         self.stream = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {

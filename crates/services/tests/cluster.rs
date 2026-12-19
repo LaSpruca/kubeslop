@@ -70,10 +70,20 @@ struct Table {
 
 impl Table {
     fn open(services: &KubeServices, kind: KindId, labels: Option<&str>) -> Self {
+        Self::open_in(services, kind, Some("shop"), labels)
+    }
+
+    /// `namespace` is `None` for every namespace, and for kinds that have none.
+    fn open_in(
+        services: &KubeServices,
+        kind: KindId,
+        namespace: Option<&str>,
+        labels: Option<&str>,
+    ) -> Self {
         let stream = services.subscribe(Topic::Resources(ResourceQuery {
             context: CONTEXT.into(),
             kind,
-            namespace: Some("shop".into()),
+            namespace: namespace.map(String::from),
             labels: labels.map(String::from),
             fields: None,
         }));
@@ -524,4 +534,81 @@ async fn forwards_a_service_port_to_this_computer() {
             .await
             .is_err()
     );
+}
+
+/// Reads a shell's output until `wanted` turns up, typing `typed` once it has started.
+async fn shell_until(
+    services: &KubeServices,
+    shell: &mut EventStream,
+    session: &str,
+    typed: &str,
+    wanted: &str,
+) -> String {
+    let mut output = String::new();
+    let mut sent = false;
+    loop {
+        let event = wait(shell, Some).await;
+        match event {
+            Event::ShellOutput(data) => output += &String::from_utf8_lossy(&data),
+            Event::ShellExited(reason) => panic!("the shell ended: {reason:?}\n{output}"),
+            Event::Failed(error) => panic!("{error:?}"),
+            _ => {}
+        }
+        // The prompt has turned up once the node's shell is talking.
+        if !sent && output.contains('#') {
+            let input = Request::ShellInput {
+                session: session.into(),
+                data: typed.as_bytes().to_vec(),
+            };
+            services.request(input).await.unwrap();
+            sent = true;
+        }
+        if output.contains(wanted) {
+            return output;
+        }
+    }
+}
+
+/// Opens shells on the cluster's node, and leaves no pod behind however they end.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a throwaway cluster"]
+async fn opens_a_shell_on_a_node() {
+    let services = services().await;
+    let mut nodes = Table::open_in(&services, kind("", "nodes"), None, None);
+    nodes.until(|rows| !rows.is_empty()).await;
+    let node = nodes.rows.values().next().unwrap().object.name.to_string();
+    let mut helpers = Table::open_in(
+        &services,
+        kind("", "pods"),
+        Some("kube-system"),
+        Some("app.kubernetes.io/name=node-shell"),
+    );
+    let open = |session: &str| {
+        services.subscribe(Topic::NodeShell {
+            session: session.into(),
+            context: CONTEXT.into(),
+            node: node.clone(),
+            // The fixture's image, already on the node; busybox has nsenter.
+            image: Some("rancher/mirrored-library-busybox:1.36.1".into()),
+        })
+    };
+
+    // The shell is the node's: its host name, and its first process rather than the pod's.
+    let mut shell = open("node-1");
+    let typed = "echo \"$(hostname)/$(cat /proc/1/comm)\"; exit\r";
+    let output = shell_until(&services, &mut shell, "node-1", typed, &format!("{node}/")).await;
+    assert!(!output.contains(&format!("{node}/sleep")), "{output}");
+    let ended = wait(&mut shell, |event| match event {
+        Event::ShellExited(reason) => Some(reason),
+        _ => None,
+    });
+    assert_eq!(ended.await, None);
+    helpers.until(|rows| rows.is_empty()).await;
+
+    // Closing it, as closing its tab does, removes the pod as well.
+    let mut shell = open("node-2");
+    shell_until(&services, &mut shell, "node-2", "echo ready\r", "ready\r\n").await;
+    helpers.until(|rows| rows.len() == 1).await;
+    drop(shell);
+    helpers.until(|rows| rows.is_empty()).await;
 }

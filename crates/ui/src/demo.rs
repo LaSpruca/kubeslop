@@ -1387,10 +1387,9 @@ impl DemoServices {
     }
 
     /// Echoes input and answers a couple of commands.
-    fn shell(&self, session: String, pod: String) -> EventStream {
+    fn shell(&self, session: String, prompt: String, host: &'static Pretend) -> EventStream {
         let (sender, input) = mpsc::unbounded();
         lock(&self.state).shells.insert(session, sender);
-        let prompt = format!("\x1b[32m{pod}\x1b[0m:/app$ ");
         let (mut output, events) = mpsc::channel(16);
         self.executor
             .spawn(async move {
@@ -1407,9 +1406,8 @@ impl DemoServices {
                             '\r' => {
                                 let result = match line.trim() {
                                     "" => String::new(),
-                                    "ls" => "\x1b[34mbin\x1b[0m  \x1b[34mconfig\x1b[0m  server\r\n"
-                                        .into(),
-                                    "whoami" => "app\r\n".into(),
+                                    "ls" => host.listing.into(),
+                                    "whoami" => format!("{}\r\n", host.user),
                                     "exit" => {
                                         output.send(Event::ShellExited(None)).await.ok();
                                         return;
@@ -1440,6 +1438,22 @@ impl DemoServices {
         events.boxed()
     }
 }
+
+/// What a pretend shell answers with.
+struct Pretend {
+    user: &'static str,
+    listing: &'static str,
+}
+
+const CONTAINER_SHELL: Pretend = Pretend {
+    user: "app",
+    listing: "\x1b[34mbin\x1b[0m  \x1b[34mconfig\x1b[0m  server\r\n",
+};
+
+const NODE_SHELL: Pretend = Pretend {
+    user: "root",
+    listing: "\x1b[34mbin\x1b[0m  \x1b[34metc\x1b[0m  \x1b[34mhome\x1b[0m  \x1b[34mvar\x1b[0m\r\n",
+};
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1577,7 +1591,14 @@ impl Services for DemoServices {
             Topic::Object { object } => self.object(object),
             Topic::Logs(query) => self.logs(query),
             Topic::Metrics { object } => self.metrics(object),
-            Topic::Shell { session, pod, .. } => self.shell(session, pod),
+            Topic::Shell { session, pod, .. } => {
+                let prompt = format!("\x1b[32m{pod}\x1b[0m:/app$ ");
+                self.shell(session, prompt, &CONTAINER_SHELL)
+            }
+            Topic::NodeShell { session, node, .. } => {
+                let prompt = format!("\x1b[31mroot@{node}\x1b[0m:~# ");
+                self.shell(session, prompt, &NODE_SHELL)
+            }
             Topic::PortForwards => self.port_forwards(),
         }
     }

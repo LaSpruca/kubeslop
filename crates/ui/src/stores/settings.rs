@@ -42,6 +42,8 @@ pub struct Settings {
     pub data_keys_width: Option<f32>,
     pub contexts_height: Option<f32>,
     pub kubeconfigs: Vec<PathBuf>,
+    /// For the pod a shell on a node is opened from, where the default can't be pulled.
+    pub node_shell_image: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
