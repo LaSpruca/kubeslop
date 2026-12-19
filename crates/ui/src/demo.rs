@@ -19,6 +19,10 @@ use crate::time::now;
 
 const TICK: Duration = Duration::from_millis(1500);
 
+/// Settings that group the made-up contexts and connect to some of them at startup, as in the
+/// screenshots.
+pub const SETTINGS: &str = include_str!("demo_settings.json");
+
 pub struct DemoServices {
     executor: BackgroundExecutor,
     state: Arc<Mutex<State>>,

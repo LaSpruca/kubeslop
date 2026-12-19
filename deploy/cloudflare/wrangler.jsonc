@@ -1,0 +1,11 @@
+// Hosts the demo, which needs no server, as static files on Cloudflare.
+// Build it with `script/build-web --demo`, then deploy it from the repository's root with
+// `npx wrangler deploy --config deploy/cloudflare/wrangler.jsonc`.
+{
+  "$schema": "https://unpkg.com/wrangler@4/config-schema.json",
+  "name": "kubeslop-demo",
+  "compatibility_date": "2026-12-18",
+  "assets": {
+    "directory": "../../dist-demo"
+  }
+}

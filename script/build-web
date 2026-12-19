@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
-# Builds the browser app into dist/. Usage: script/build-web [--dev] [cargo options]
+# Builds the browser app into dist/. Usage: script/build-web [--dev] [--demo] [cargo options]
+# With --demo it builds a copy that only shows made-up clusters and needs no server, into
+# dist-demo/, ready to host as static files (deploy/cloudflare has the settings for Cloudflare).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 profile=web
+demo=false
 options=()
 for option in "$@"; do
-  if [[ "$option" == "--dev" ]]; then profile=dev; else options+=("$option"); fi
+  case "$option" in
+    --dev) profile=dev ;;
+    --demo) demo=true ;;
+    *) options+=("$option") ;;
+  esac
 done
+dist=dist
+if $demo; then
+  dist=dist-demo
+  options+=(--features demo)
+fi
 target=wasm32-unknown-unknown
 
 rustup target list --installed | grep -q "$target" || rustup target add "$target"
@@ -43,17 +55,23 @@ cargo rustc -p app-browser --lib --crate-type cdylib --target "$target" --profil
 
 out=$profile
 [[ "$profile" == dev ]] && out=debug
-rm -rf dist
-mkdir -p dist
+rm -rf "$dist"
+mkdir -p "$dist"
 names=()
 [[ "$profile" == web ]] && names=(--remove-name-section --remove-producers-section)
-"$bindgen" "target/$target/$out/app_browser.wasm" --out-dir dist --target web --no-typescript \
+"$bindgen" "target/$target/$out/app_browser.wasm" --out-dir "$dist" --target web --no-typescript \
   ${names[@]+"${names[@]}"}
 if [[ "$profile" == web ]] && command -v wasm-opt >/dev/null; then
-  wasm-opt -Os --all-features dist/app_browser_bg.wasm -o dist/app_browser_bg.wasm
+  wasm-opt -Os --all-features "$dist/app_browser_bg.wasm" -o "$dist/app_browser_bg.wasm"
 fi
-cp crates/app-browser/www/* dist/
-cp assets/icon/kubeslop-small.svg dist/icon.svg
-# Servers send the precompressed copy, so the download is a fraction of the module size.
-gzip -9 -k -f dist/app_browser_bg.wasm dist/app_browser.js
-ls -l dist
+cp crates/app-browser/www/* "$dist/"
+cp assets/icon/kubeslop-small.svg "$dist/icon.svg"
+if $demo; then
+  sed -i.bak 's|<title>kubeslop</title>|<title>kubeslop demo</title>|' "$dist/index.html"
+  rm "$dist/index.html.bak"
+else
+  # Our server sends the precompressed copy, so the download is a fraction of the module size.
+  # Static hosts such as Cloudflare compress by themselves, so the demo leaves it out.
+  gzip -9 -k -f "$dist/app_browser_bg.wasm" "$dist/app_browser.js"
+fi
+ls -l "$dist"

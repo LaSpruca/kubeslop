@@ -20,7 +20,7 @@ struct DemoHost;
 
 impl Host for DemoHost {
     fn load_settings(&self) -> Option<String> {
-        Some(include_str!("../src/demo_settings.json").into())
+        Some(ui::demo::SETTINGS.into())
     }
 
     fn save_settings(&self, _: &str) -> anyhow::Result<()> {

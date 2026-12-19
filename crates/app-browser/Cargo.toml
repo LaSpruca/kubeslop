@@ -11,6 +11,9 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["ghostty"]
 ghostty = ["ui/ghostty"]
+# Always shows the made-up clusters and never connects to a server, so the page can be hosted
+# as static files.
+demo = []
 
 [lints]
 workspace = true

@@ -1,5 +1,6 @@
 //! The interface compiled to WebAssembly, talking to `services-server` over a WebSocket.
-//! Adding `?demo` to the address uses made-up clusters instead.
+//! Adding `?demo` to the address uses made-up clusters instead. Built with the `demo` feature,
+//! it always does, so the page needs no server and can be hosted as static files.
 
 #![cfg(target_family = "wasm")]
 
@@ -12,27 +13,51 @@ use services_api::{
     ServicesHandle,
     remote::{RemoteServices, ServerMessage},
 };
-use ui::{demo::DemoServices, shell, stores::settings::Host};
+use ui::{
+    demo::{self, DemoServices},
+    shell,
+    stores::settings::Host,
+};
 use wasm_bindgen::{JsCast as _, JsValue, prelude::wasm_bindgen};
 
 const SETTINGS_KEY: &str = "kubeslop.settings";
+/// Kept apart, so that trying the demo on a real server leaves its settings alone.
+const DEMO_SETTINGS_KEY: &str = "kubeslop.demo.settings";
 const SHORTEST_DELAY: Duration = Duration::from_millis(500);
 const LONGEST_DELAY: Duration = Duration::from_secs(15);
 
-struct Browser;
+struct Browser {
+    demo: bool,
+}
+
+impl Browser {
+    fn settings_key(&self) -> &'static str {
+        if self.demo {
+            DEMO_SETTINGS_KEY
+        } else {
+            SETTINGS_KEY
+        }
+    }
+}
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok()?
 }
 
 impl Host for Browser {
+    /// The demo starts out the way its screenshots look, with some contexts connected.
     fn load_settings(&self) -> Option<String> {
-        storage()?.get_item(SETTINGS_KEY).ok()?
+        let stored = storage().and_then(|storage| storage.get_item(self.settings_key()).ok()?);
+        if self.demo {
+            stored.or_else(|| Some(demo::SETTINGS.into()))
+        } else {
+            stored
+        }
     }
 
     fn save_settings(&self, settings: &str) -> anyhow::Result<()> {
         storage()
-            .and_then(|storage| storage.set_item(SETTINGS_KEY, settings).ok())
+            .and_then(|storage| storage.set_item(self.settings_key(), settings).ok())
             .ok_or_else(|| anyhow::anyhow!("the browser refused to store settings"))
     }
 
@@ -82,12 +107,14 @@ pub fn start() {
         .as_ref()
         .and_then(|location| location.search().ok())
         .unwrap_or_default();
-    if query
+    let asks_for_demo = query
         .trim_start_matches('?')
         .split('&')
-        .any(|part| part == "demo")
-    {
-        run(|cx| Arc::new(DemoServices::new(cx.background_executor().clone(), true)));
+        .any(|part| part == "demo");
+    if cfg!(feature = "demo") || asks_for_demo {
+        run(true, |cx| {
+            Arc::new(DemoServices::new(cx.background_executor().clone(), true))
+        });
         return;
     }
     let Some(url) = location.and_then(|location| {
@@ -103,15 +130,15 @@ pub fn start() {
     wasm_bindgen_futures::spawn_local(connect(url));
 }
 
-fn run(services: impl FnOnce(&mut App) -> ServicesHandle + 'static) {
+fn run(demo: bool, services: impl FnOnce(&mut App) -> ServicesHandle + 'static) {
     if let Some(status) = status_element() {
         status.remove();
     }
     gpui_platform::single_threaded_web()
         .with_assets(ui::assets::Assets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             let services = services(cx);
-            shell::init(services, Rc::new(Browser), cx);
+            shell::init(services, Rc::new(Browser { demo }), cx);
             shell::run(cx);
         });
 }
@@ -143,7 +170,7 @@ async fn connect(url: String) {
                     if !started {
                         started = true;
                         let services: ServicesHandle = Arc::new(services.clone());
-                        run(move |_| services);
+                        run(false, move |_| services);
                     }
                     loop {
                         select! {
