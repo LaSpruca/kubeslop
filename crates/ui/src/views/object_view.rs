@@ -20,8 +20,8 @@ use super::{
 use crate::{
     assets::IconName,
     components::{
-        Button, ScrollbarState, banner, empty, pods_bar, scrollbar, section_title, spinner,
-        status_label, tag, tooltip,
+        Button, ScrollbarState, banner, empty, page_header, page_tab, page_tabs, pods_bar,
+        scrollbar, section_title, spinner, status_label, tag, tooltip,
     },
     overlays, shell,
     stores::{
@@ -1001,57 +1001,18 @@ impl Render for ObjectView {
                     ),
             );
         }
-        let header = div()
-            .flex_none()
-            .px_4()
-            .pt_3()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(18.))
-                    .line_height(px(26.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(SharedString::from(self.object.name.clone())),
-            )
+        let header = page_header(SharedString::from(self.object.name.clone()))
             .child(status_label(div(), &detail.row.status).flex_none())
             .child(div().flex_1())
             .child(div().flex_none().flex().gap_2().children(actions));
-        let bar = div()
-            .flex_none()
-            .px_4()
-            .mt_2()
-            .flex()
-            .gap_5()
-            .border_b_1()
-            .border_color(theme::border())
-            .children(tabs.into_iter().map(|(tab, label)| {
-                let on = self.tab == tab;
-                div()
-                    .id(label)
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .py_1p5()
-                    .border_b_2()
-                    .border_color(if on {
-                        theme::accent()
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .text_color(if on { theme::text() } else { theme::muted() })
-                    .cursor_pointer()
-                    .hover(|this| this.text_color(theme::text()))
-                    .child(label)
-                    .when(
-                        (tab == Tab::Yaml && yaml_unsaved) || (tab == Tab::Data && data_unsaved),
-                        |this| this.child(div().size(px(6.)).rounded_full().bg(theme::accent())),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
-            }));
+        let bar = page_tabs().children(tabs.into_iter().map(|(tab, label)| {
+            page_tab(label, label, self.tab == tab)
+                .when(
+                    (tab == Tab::Yaml && yaml_unsaved) || (tab == Tab::Data && data_unsaved),
+                    |this| this.child(div().size(px(6.)).rounded_full().bg(theme::accent())),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
+        }));
         let body = match self.tab {
             Tab::Overview => self.render_overview(&detail, cx),
             Tab::Events => self.render_events(cx),

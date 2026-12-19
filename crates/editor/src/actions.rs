@@ -260,7 +260,12 @@ impl Editor {
             return;
         }
         if self.mode == Mode::SingleLine {
-            cx.propagate();
+            // A field with suggestions shows them, as a drop-down would.
+            if rows > 0 && !extend && self.assist.is_some() && !self.read_only {
+                self.request_completions(true, cx);
+            } else {
+                cx.propagate();
+            }
             return;
         }
         let point = self.buffer.point(self.selection.head);

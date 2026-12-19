@@ -1,6 +1,6 @@
 use std::{rc::Rc, time::Duration};
 
-use editor::{Editor, EditorEvent, Severity};
+use editor::{Assist, Completion, Editor, EditorEvent, Hover, Severity};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement, Render, SharedString,
     Styled, Task, UniformListScrollHandle, Window, div, point, prelude::*, px,
@@ -8,17 +8,28 @@ use gpui::{
 use services_api::{ContextId, ErrorKind, Kind, ObjectRef, Request, Response, ServiceError, Tone};
 
 use super::{
+    keys_editor::KeysEditor,
+    labels_input::LabelsInput,
     object_view::ObjectView,
     review::{self, DiffLine},
     yaml_view::Review,
 };
 use crate::{
     assets::IconName,
-    components::{Button, Icon, MenuItem, ScrollbarState, banner},
+    components::{
+        Button, Icon, MenuItem, ScrollbarState, banner, checkbox, page_header, page_tab, page_tabs,
+        tooltip,
+    },
+    config_data::{ConfigForm, DataEntry, DataValue, SECRET_TYPES},
     overlays,
+    picker::score,
     schema::{Schema, SchemaAssist, structural_problems},
     shell,
-    stores::AppState,
+    stores::{
+        AppState,
+        contexts::Selected,
+        resources::{ListKey, ResourceList},
+    },
     theme,
     workspace::pane::Item,
 };
@@ -48,6 +59,242 @@ pub struct CreateView {
     check: Option<Task<()>>,
     working: Option<Task<()>>,
     _schema: Option<Task<()>>,
+    /// ConfigMaps and Secrets can also be written in a form.
+    form: Option<Form>,
+    mode: Mode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Form,
+    Yaml,
+}
+
+/// The common properties of a ConfigMap or Secret, and its keys, edited as the Data tab edits
+/// those of an existing one.
+struct Form {
+    secret: bool,
+    name: Entity<Editor>,
+    namespace: Entity<Editor>,
+    labels: Entity<LabelsInput>,
+    secret_type: String,
+    immutable: bool,
+    keys: Entity<KeysEditor>,
+    /// The manifest the form was last read from, so fields it doesn't show survive.
+    rest: serde_json::Value,
+    /// Every namespace in the clusters in view, for suggesting and checking the one typed.
+    namespaces: Entity<ResourceList>,
+}
+
+/// Labels as `ConfigForm` writes them, one per chip.
+fn split_labels(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Suggests the namespaces of the cluster an object is being written for.
+struct NamespaceAssist {
+    namespaces: Entity<ResourceList>,
+    context: ContextId,
+}
+
+/// The namespaces `context` has, as far as is known yet.
+fn namespaces_in(list: &Entity<ResourceList>, context: &ContextId, cx: &App) -> Vec<String> {
+    let mut names: Vec<String> = list
+        .read(cx)
+        .entries()
+        .into_iter()
+        .filter(|entry| entry.row.object.context == *context)
+        .map(|entry| entry.row.object.name.to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+impl Assist for NamespaceAssist {
+    /// Typing narrows the list. Asking for it, by opening the field or pressing Down, shows
+    /// every namespace when the field already holds one, so it can be swapped for another.
+    fn completions(
+        &self,
+        text: &ropey::Rope,
+        _: usize,
+        explicit: bool,
+        cx: &mut App,
+    ) -> Task<Vec<Completion>> {
+        let typed = text.to_string();
+        let typed = typed.trim();
+        let names = namespaces_in(&self.namespaces, &self.context, cx);
+        let exact = names.iter().any(|name| name == typed);
+        if exact && !explicit {
+            return Task::ready(Vec::new());
+        }
+        let needle = if exact {
+            String::new()
+        } else {
+            typed.to_lowercase()
+        };
+        let mut found: Vec<(i32, String)> = names
+            .into_iter()
+            .filter_map(|name| score(&name.to_lowercase(), &needle).map(|rank| (rank, name)))
+            .collect();
+        // The one already chosen comes first, so Enter keeps it.
+        found.sort_by(|a, b| {
+            (b.1 == typed)
+                .cmp(&(a.1 == typed))
+                .then(b.0.cmp(&a.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let replace = 0..text.len_bytes();
+        Task::ready(
+            found
+                .into_iter()
+                .map(|(_, name)| Completion {
+                    label: name.clone().into(),
+                    detail: "namespace".into(),
+                    documentation: "".into(),
+                    replace: replace.clone(),
+                    insert: name,
+                })
+                .collect(),
+        )
+    }
+
+    fn hover(&self, _: &ropey::Rope, _: usize, _: &mut App) -> Option<Hover> {
+        None
+    }
+}
+
+impl Form {
+    fn new(
+        kind_name: &str,
+        secret: bool,
+        read: ConfigForm,
+        context: &ContextId,
+        window: &mut Window,
+        cx: &mut Context<CreateView>,
+    ) -> Self {
+        let field =
+            |placeholder: &str, text: &str, window: &mut Window, cx: &mut Context<CreateView>| {
+                let field = editor::text_field(placeholder, window, cx);
+                field.update(cx, |field, cx| field.set_text(text, cx));
+                cx.subscribe(&field, |this, _, event, cx| {
+                    if *event == EditorEvent::Edited {
+                        this.step = Step::Editing;
+                        cx.notify();
+                    }
+                })
+                .detach();
+                field
+            };
+        let name = field("Name", &read.name, window, cx);
+        // The name is the first thing to change.
+        name.update(cx, |name, cx| name.go_to(0..read.name.len(), cx));
+        let namespace = field("Namespace", &read.namespace, window, cx);
+        let namespaces = AppState::get(cx)
+            .resources
+            .clone()
+            .update(cx, |resources, cx| {
+                resources.list(&ListKey::kind("", "namespaces"), cx)
+            });
+        // Once they arrive, the namespace typed can be checked.
+        cx.observe(&namespaces, |_, _, cx| cx.notify()).detach();
+        let labels = cx.new(|cx| LabelsInput::new(split_labels(&read.labels), window, cx));
+        cx.observe(&labels, |this, _, cx| {
+            this.step = Step::Editing;
+            cx.notify();
+        })
+        .detach();
+        let entries = read.entries.clone();
+        let keys = cx.new(|cx| {
+            KeysEditor::new(
+                kind_name.to_string(),
+                entries,
+                Vec::new(),
+                false,
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.observe(&keys, |this, _, cx| {
+            this.step = Step::Editing;
+            cx.notify();
+        })
+        .detach();
+        Self {
+            secret,
+            name,
+            namespace,
+            labels,
+            secret_type: read.secret_type,
+            immutable: read.immutable,
+            keys,
+            rest: read.rest,
+            namespaces,
+        }
+        .with_namespace_suggestions(context, cx)
+    }
+
+    /// Points the namespace field's suggestions at `context`.
+    fn with_namespace_suggestions(self, context: &ContextId, cx: &mut App) -> Self {
+        let assist = Rc::new(NamespaceAssist {
+            namespaces: self.namespaces.clone(),
+            context: context.clone(),
+        });
+        self.namespace.update(cx, |field, _| {
+            field.set_assist(assist);
+            field.set_suggest_on_focus(true);
+        });
+        self
+    }
+
+    /// Why the namespace typed won't do, once the cluster's namespaces are known.
+    fn namespace_problem(&self, context: &ContextId, cluster: &str, cx: &App) -> Option<String> {
+        let typed = self.namespace.read(cx).text();
+        let typed = typed.trim();
+        if typed.is_empty() {
+            return Some("Say which namespace it goes in".into());
+        }
+        let known = namespaces_in(&self.namespaces, context, cx);
+        let loading = self.namespaces.read(cx).is_loading();
+        (!loading && !known.is_empty() && !known.iter().any(|name| name == typed)).then(|| {
+            format!("{cluster} has no namespace {typed}. Pick one it has, or create it first.")
+        })
+    }
+
+    fn read(&self, cx: &App) -> ConfigForm {
+        ConfigForm {
+            name: self.name.read(cx).text(),
+            namespace: self.namespace.read(cx).text(),
+            labels: self.labels.read(cx).labels(cx).join(", "),
+            secret_type: self.secret_type.clone(),
+            immutable: self.immutable,
+            entries: self.keys.read(cx).current(cx),
+            rest: self.rest.clone(),
+        }
+    }
+
+    fn load(&mut self, read: ConfigForm, cx: &mut App) {
+        self.labels.update(cx, |labels, cx| {
+            labels.set_labels(split_labels(&read.labels), cx)
+        });
+        for (field, text) in [(&self.name, &read.name), (&self.namespace, &read.namespace)] {
+            field.update(cx, |field, cx| {
+                if field.text() != *text {
+                    field.set_text(text, cx)
+                }
+            });
+        }
+        self.secret_type = read.secret_type;
+        self.immutable = read.immutable;
+        self.rest = read.rest;
+        self.keys
+            .update(cx, |keys, cx| keys.load(read.entries, true, cx));
+    }
 }
 
 enum Step {
@@ -73,6 +320,18 @@ impl CreateView {
     ) -> Self {
         let template = template(&kind, namespace.as_deref().unwrap_or("default"));
         let editor = cx.new(|cx| Editor::yaml(&template, window, cx));
+        let secret = kind.id.group.is_empty() && &*kind.id.plural == "secrets";
+        let config = secret || (kind.id.group.is_empty() && &*kind.id.plural == "configmaps");
+        let form = config
+            .then(|| ConfigForm::read(&template, secret).ok())
+            .flatten()
+            .map(|read| {
+                let first = contexts
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| ContextId::from(""));
+                Form::new(&kind.name, secret, read, &first, window, cx)
+            });
         // The name is the first thing to change.
         if let Some(start) = template.find(PLACEHOLDER) {
             editor.update(cx, |editor, cx| {
@@ -105,14 +364,123 @@ impl CreateView {
             check: None,
             working: None,
             _schema: None,
+            mode: if form.is_some() {
+                Mode::Form
+            } else {
+                Mode::Yaml
+            },
+            form,
         };
         view.load_schema(cx);
         view
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn editor(&self) -> &Entity<Editor> {
         &self.editor
+    }
+
+    #[cfg(test)]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    #[cfg(test)]
+    pub fn namespace_suggestions(&self, cx: &App) -> Vec<SharedString> {
+        let form = self.form.as_ref();
+        form.map(|form| form.namespace.read(cx).suggestions())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn namespace_text(&self, cx: &App) -> Option<String> {
+        Some(self.form.as_ref()?.namespace.read(cx).text())
+    }
+
+    #[cfg(test)]
+    pub fn keys(&self) -> Option<Entity<KeysEditor>> {
+        self.form.as_ref().map(|form| form.keys.clone())
+    }
+
+    /// What would be sent: the YAML as written, or what the form makes of its fields.
+    fn manifest(&self, cx: &App) -> Result<String, String> {
+        match (&self.form, self.mode) {
+            (Some(form), Mode::Form) => {
+                form.read(cx)
+                    .write(&self.kind.id.api_version(), &self.kind.name, form.secret)
+            }
+            _ => Ok(self.editor.read(cx).text()),
+        }
+    }
+
+    /// Moves between the form and the YAML, carrying everything across.
+    pub fn switch_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if mode == self.mode || self.form.is_none() {
+            return;
+        }
+        let invalid = |message: String| Some(ServiceError::new(ErrorKind::Invalid, message));
+        match mode {
+            Mode::Yaml => match self.manifest(cx) {
+                Ok(manifest) => {
+                    self.editor
+                        .update(cx, |editor, cx| editor.set_text(&manifest, cx));
+                    window.focus(&self.editor.focus_handle(cx), cx);
+                }
+                Err(error) => return self.error = invalid(error),
+            },
+            Mode::Form => {
+                let secret = self.form.as_ref().is_some_and(|form| form.secret);
+                match ConfigForm::read(&self.editor.read(cx).text(), secret) {
+                    Ok(read) => {
+                        if let Some(form) = &mut self.form {
+                            form.load(read, cx);
+                            window.focus(&form.name.focus_handle(cx), cx);
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("The YAML can't be shown as a form yet: {error}");
+                        return self.error = invalid(message);
+                    }
+                }
+            }
+        }
+        self.mode = mode;
+        self.error = None;
+        self.step = Step::Editing;
+        cx.notify();
+    }
+
+    /// Sets the type of a new Secret, and adds the keys that type expects.
+    fn choose_secret_type(&mut self, secret_type: &str, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.secret_type = secret_type.to_string();
+        let expected = SECRET_TYPES
+            .iter()
+            .find(|(name, _)| *name == secret_type)
+            .map_or(&[][..], |(_, keys)| *keys);
+        form.keys.update(cx, |keys, cx| {
+            let mut entries = keys.current(cx);
+            let missing: Vec<_> = expected
+                .iter()
+                .filter(|key| !entries.iter().any(|entry| entry.key == **key))
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            // The template's example key gives way to the real ones.
+            entries.retain(|entry| {
+                entry.key != "key" || entry.value != DataValue::Text("value".into())
+            });
+            entries.extend(missing.into_iter().map(|key| DataEntry {
+                key: key.to_string(),
+                value: DataValue::Text(String::new()),
+            }));
+            keys.load(entries, true, cx);
+        });
+        self.step = Step::Editing;
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -157,6 +525,9 @@ impl CreateView {
     fn choose_context(&mut self, context: ContextId, cx: &mut Context<Self>) {
         if self.context != context {
             self.context = context;
+            if let Some(form) = self.form.take() {
+                self.form = Some(form.with_namespace_suggestions(&self.context, cx));
+            }
             self.step = Step::Editing;
             self.error = None;
             self.load_schema(cx);
@@ -184,9 +555,21 @@ impl CreateView {
     }
 
     fn review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.working.is_none() {
-            let manifest = self.editor.read(cx).text();
-            self.send(manifest, true, window, cx);
+        if self.working.is_some() {
+            return;
+        }
+        if let (Some(form), Mode::Form) = (&self.form, self.mode)
+            && let Some((_, problem)) = form.keys.read(cx).key_problems().first()
+        {
+            self.error = Some(ServiceError::new(ErrorKind::Invalid, problem.to_string()));
+            return cx.notify();
+        }
+        match self.manifest(cx) {
+            Ok(manifest) => self.send(manifest, true, window, cx),
+            Err(error) => {
+                self.error = Some(ServiceError::new(ErrorKind::Invalid, error));
+                cx.notify();
+            }
         }
     }
 
@@ -328,47 +711,192 @@ impl Item for CreateView {
     }
 
     fn has_unsaved_changes(&self, cx: &App) -> bool {
-        self.editor.read(cx).text() != self.template
+        // Compared as data, since the form writes the same thing in its own way.
+        let parse = |text: &str| serde_yaml::from_str::<serde_json::Value>(text).ok();
+        match self.manifest(cx) {
+            Ok(manifest) => parse(&manifest) != parse(&self.template),
+            Err(_) => true,
+        }
     }
 }
 
 impl Focusable for CreateView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
+        match (&self.form, self.mode) {
+            (Some(form), Mode::Form) => form.name.focus_handle(cx),
+            _ => self.editor.focus_handle(cx),
+        }
     }
 }
 
 impl Render for CreateView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.working.is_some();
+        let label = AppState::get(cx).contexts.read(cx).label(&self.context, cx);
+        // Laid out as every object's page is: a header with its actions, then tabs.
+        let actions: Vec<Button> = match &self.step {
+            Step::Reviewing { .. } => vec![
+                Button::new("back", "Keep editing").on_click(cx.listener(|this, _, _, cx| {
+                    this.step = Step::Editing;
+                    cx.notify();
+                })),
+                Button::new("create", "Create")
+                    .primary()
+                    .busy(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
+            ],
+            Step::Editing => vec![
+                Button::new("review", "Review")
+                    .primary()
+                    .busy(busy)
+                    .tooltip("See what the cluster would create")
+                    .on_click(cx.listener(|this, _, window, cx| this.review(window, cx))),
+            ],
+        };
+        let header = page_header(format!("New {}", self.kind.name))
+            .child(self.render_cluster(&label, cx))
+            .child(div().flex_1())
+            .child(div().flex_none().flex().gap_2().children(actions));
+
+        let editing = matches!(self.step, Step::Editing);
+        let in_form = self.form.is_some() && self.mode == Mode::Form;
+        let problems = match in_form || !editing {
+            true => &[][..],
+            false => self.editor.read(cx).diagnostics(),
+        };
+        let errors = problems
+            .iter()
+            .filter(|problem| problem.severity == Severity::Error)
+            .count();
+        let note = match problems.len() {
+            0 => None,
+            1 => Some("1 problem".to_string()),
+            count => Some(format!("{count} problems")),
+        };
+        let color = if errors > 0 {
+            theme::error()
+        } else {
+            theme::warning()
+        };
+        let mut modes = Vec::new();
+        if self.form.is_some() {
+            modes.push((Mode::Form, "Form"));
+        }
+        modes.push((Mode::Yaml, "YAML"));
+        let tabs = page_tabs()
+            .children(modes.into_iter().map(|(mode, name)| {
+                page_tab(name, name, self.mode == mode)
+                    .debug_selector(move || format!("mode {name}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        // Picking the tab shown leaves the review for it.
+                        this.step = Step::Editing;
+                        this.switch_mode(mode, window, cx);
+                        cx.notify();
+                    }))
+            }))
+            .child(div().flex_1())
+            .children(note.map(|note| {
+                div()
+                    .self_center()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .child(Icon::new(IconName::Warning).size(13.).color(color))
+                    .child(note)
+            }));
+
+        let body = match &self.step {
+            Step::Reviewing { created, diff, .. } => {
+                let place = match &*created.namespace {
+                    "" => label.to_string(),
+                    namespace => format!("{namespace} on {label}"),
+                };
+                let summary = format!(
+                    "The cluster accepts this: it would create {} {} in {place}.",
+                    created.kind_name, created.name
+                );
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(40.))
+                            .px_4()
+                            .flex()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(theme::border())
+                            .text_size(px(12.))
+                            .text_color(theme::muted())
+                            .child(div().min_w_0().truncate().child(summary)),
+                    )
+                    .child(review::render_diff(
+                        diff.clone(),
+                        &self.diff_scroll,
+                        &self.diff_bar,
+                    ))
+                    .into_any_element()
+            }
+            Step::Editing => match (&self.form, in_form) {
+                (Some(form), true) => self.render_form(form, &label, cx),
+                _ => div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.editor.clone())
+                    .into_any_element(),
+            },
+        };
+        div()
+            .key_context("CreateView")
+            .on_action(cx.listener(|this, _: &Review, window, cx| this.review(window, cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(tabs)
+            .children(
+                self.error
+                    .as_ref()
+                    .map(|error| banner(Tone::Error, error.message.clone())),
+            )
+            .child(body)
+    }
+}
+
+impl CreateView {
+    /// The cluster it goes to, beside the title where an object's status would be. It only needs
+    /// choosing when more than one is in view.
+    fn render_cluster(&self, label: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let contexts = AppState::get(cx).contexts.read(cx);
-        let label = contexts.label(&self.context, cx);
         let choices: Vec<(ContextId, SharedString)> = self
             .contexts
             .iter()
             .map(|context| (context.clone(), contexts.label(context, cx).into()))
             .collect();
         let view = cx.entity().downgrade();
-        // Where it goes, which only needs choosing when more than one cluster is in view.
-        let place = div()
+        let current = self.context.clone();
+        div()
             .id("create-context")
+            .debug_selector(|| "create cluster".into())
             .flex_none()
-            .h(px(26.))
-            .px_2()
             .flex()
             .items_center()
             .gap_1p5()
+            .px_1p5()
+            .py_0p5()
             .rounded_md()
-            .border_1()
-            .border_color(theme::border())
-            .bg(theme::panel())
-            .text_color(theme::text())
+            .text_size(px(12.))
+            .text_color(theme::muted())
             .child(Icon::new(IconName::Cluster).size(12.).color(theme::faint()))
             .child(SharedString::from(label.to_string()))
             .when(choices.len() > 1, |this| {
-                let current = self.context.clone();
                 this.cursor_pointer()
-                    .hover(|this| this.border_color(theme::faint()))
+                    .hover(|this| this.bg(theme::raised()).text_color(theme::text()))
                     .child(
                         Icon::new(IconName::ChevronDown)
                             .size(12.)
@@ -391,101 +919,172 @@ impl Render for CreateView {
                         let position = event.position() + point(px(0.), px(12.));
                         overlays::show_menu(items, position, window, cx);
                     })
-            });
-        let bar = div()
-            .flex_none()
-            .h(px(40.))
-            .px_4()
+            })
+    }
+
+    /// Two columns where there is room for them and one where there isn't, with each label above
+    /// its field.
+    fn render_form(&self, form: &Form, cluster: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        const COLUMN: f32 = 240.;
+        let field = |name: &'static str, control: gpui::AnyElement, note: Option<String>| {
+            div()
+                .flex_1()
+                .min_w(px(COLUMN))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::muted())
+                        .child(name),
+                )
+                .child(control)
+                .children(note.map(|note| {
+                    div()
+                        .debug_selector(|| "namespace problem".into())
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(12.))
+                        .text_color(theme::warning())
+                        .child(
+                            Icon::new(IconName::Warning)
+                                .size(12.)
+                                .color(theme::warning()),
+                        )
+                        .child(note)
+                }))
+        };
+        let boxed = || {
+            div()
+                .h(px(28.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::panel())
+                .text_size(px(12.))
+                .font_family(theme::MONO)
+                .text_color(theme::text())
+        };
+        let input = |name: &'static str, editor: &Entity<Editor>| {
+            boxed()
+                .debug_selector(move || format!("field {name}"))
+                .child(div().flex_1().min_w_0().child(editor.clone()))
+                .into_any_element()
+        };
+        // Wraps to one column when two don't fit.
+        let row = || div().flex().flex_wrap().gap_x_4().gap_y_3();
+
+        let namespace_problem = form.namespace_problem(&self.context, cluster, cx);
+        let first = row()
+            .child(field("Name", input("name", &form.name), None))
+            .child(field(
+                "Namespace",
+                input("namespace", &form.namespace),
+                namespace_problem,
+            ));
+        let labels = field("Labels", form.labels.clone().into_any_element(), None);
+        let second = if form.secret {
+            let current = form.secret_type.clone();
+            let view = cx.entity().downgrade();
+            let picker = boxed()
+                .id("secret-type")
+                .debug_selector(|| "secret type".into())
+                .cursor_pointer()
+                .hover(|this| this.border_color(theme::faint()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(match current.as_str() {
+                            "" => "Opaque".to_string(),
+                            other => other.to_string(),
+                        }),
+                )
+                .child(
+                    Icon::new(IconName::ChevronDown)
+                        .size(12.)
+                        .color(theme::faint()),
+                )
+                .on_click(move |event, window, cx| {
+                    let items = SECRET_TYPES
+                        .iter()
+                        .map(|(name, _)| {
+                            let view = view.clone();
+                            MenuItem::plain(*name, move |_, cx| {
+                                view.update(cx, |view, cx| view.choose_secret_type(name, cx))
+                                    .ok();
+                            })
+                            .checked(*name == current || (current.is_empty() && *name == "Opaque"))
+                        })
+                        .collect();
+                    let position = event.position() + point(px(0.), px(12.));
+                    overlays::show_menu(items, position, window, cx);
+                })
+                .into_any_element();
+            row().child(labels).child(field("Type", picker, None))
+        } else {
+            // Keeps labels to one column, lined up with the name above.
+            row().child(labels).child(div().flex_1().min_w(px(COLUMN)))
+        };
+        let immutable = div()
+            .id("immutable")
+            .debug_selector(|| "immutable".into())
             .flex()
             .items_center()
             .gap_2()
-            .border_b_1()
-            .border_color(theme::border())
+            .cursor_pointer()
             .text_size(px(12.))
-            .text_color(theme::muted());
-        let (bar, body) = match &self.step {
-            Step::Reviewing { created, diff, .. } => {
-                let place = match &*created.namespace {
-                    "" => label.to_string(),
-                    namespace => format!("{namespace} on {label}"),
-                };
-                let summary = format!(
-                    "The cluster accepts this: it would create {} {} in {place}.",
-                    created.kind_name, created.name
-                );
-                let bar = bar
-                    .child(div().flex_1().min_w_0().truncate().child(summary))
-                    .child(Button::new("back", "Keep editing").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.step = Step::Editing;
-                            cx.notify();
-                        },
-                    )))
-                    .child(
-                        Button::new("create", "Create")
-                            .primary()
-                            .busy(busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
-                    );
-                let diff = review::render_diff(diff.clone(), &self.diff_scroll, &self.diff_bar);
-                (bar, diff)
-            }
-            Step::Editing => {
-                let problems = self.editor.read(cx).diagnostics();
-                let errors = problems
-                    .iter()
-                    .filter(|problem| problem.severity == Severity::Error)
-                    .count();
-                let note = match problems.len() {
-                    0 => None,
-                    1 => Some("1 problem".to_string()),
-                    count => Some(format!("{count} problems")),
-                };
-                let color = if errors > 0 {
-                    theme::error()
+            .text_color(theme::text())
+            .child(checkbox(
+                "immutable-box",
+                if form.immutable {
+                    Selected::All
                 } else {
-                    theme::warning()
-                };
-                let bar = bar
-                    .child(place)
-                    .children(note.map(|note| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_color(color)
-                            .child(Icon::new(IconName::Warning).size(13.).color(color))
-                            .child(note)
-                    }))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("review", "Review")
-                            .primary()
-                            .busy(busy)
-                            .tooltip("See what the cluster would create")
-                            .on_click(cx.listener(|this, _, window, cx| this.review(window, cx))),
-                    );
-                let editor = div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.editor.clone())
-                    .into_any_element();
-                (bar, editor)
-            }
-        };
+                    Selected::None
+                },
+            ))
+            .child("Immutable")
+            .tooltip(tooltip("Its keys can't be changed once it is created"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(form) = &mut this.form {
+                    form.immutable = !form.immutable;
+                    this.step = Step::Editing;
+                    cx.notify();
+                }
+            }));
         div()
-            .key_context("CreateView")
-            .on_action(cx.listener(|this, _: &Review, window, cx| this.review(window, cx)))
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .child(bar)
-            .children(
-                self.error
-                    .as_ref()
-                    .map(|error| banner(Tone::Error, error.message.clone())),
+            .child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .pt_3()
+                    .pb_4()
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .max_w(px(COLUMN * 3. + 16.))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(first)
+                            .child(second)
+                            .child(div().flex().child(immutable)),
+                    ),
             )
-            .child(body)
+            .child(div().flex_1().min_h_0().child(form.keys.clone()))
+            .into_any_element()
     }
 }
 

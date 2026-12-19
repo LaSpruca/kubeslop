@@ -186,6 +186,62 @@ pub fn tag(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// The top of a page about one object: its name, then whatever is added after it. Actions go at
+/// the right, after a spacer.
+pub fn page_header(title: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .px_4()
+        .pt_3()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(18.))
+                .line_height(px(26.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+}
+
+/// The row of tabs under a page's header.
+pub fn page_tabs() -> Div {
+    div()
+        .flex_none()
+        .px_4()
+        .mt_2()
+        .flex()
+        .gap_5()
+        .border_b_1()
+        .border_color(theme::border())
+}
+
+pub fn page_tab(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .py_1p5()
+        .border_b_2()
+        .border_color(if on {
+            theme::accent()
+        } else {
+            gpui::transparent_black()
+        })
+        .text_color(if on { theme::text() } else { theme::muted() })
+        .cursor_pointer()
+        .hover(|this| this.text_color(theme::text()))
+        .child(label.into())
+}
+
 pub fn section_title(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(11.))

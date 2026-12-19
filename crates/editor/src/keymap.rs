@@ -45,6 +45,7 @@ pub fn bind_keys(cx: &mut App) {
             "pageup" => PageUp, "pagedown" => PageDown,
             "secondary-a" => SelectAll, "secondary-c" => Copy, "secondary-x" => Cut,
             "secondary-v" => Paste, "secondary-z" => Undo, "secondary-shift-z" => Redo,
+            "ctrl-space" => ShowCompletions,
         },
     );
     bind(
@@ -56,7 +57,7 @@ pub fn bind_keys(cx: &mut App) {
             "secondary-alt-[" => Fold, "secondary-alt-]" => Unfold,
             "secondary-alt-shift-[" => FoldAll, "secondary-alt-shift-]" => UnfoldAll,
             "alt-z" => ToggleSoftWrap,
-            "ctrl-space" => ShowCompletions, "secondary-f" => Find, "secondary-g" => FindNext,
+            "secondary-f" => Find, "secondary-g" => FindNext,
             "secondary-shift-g" => FindPrevious,
         },
     );

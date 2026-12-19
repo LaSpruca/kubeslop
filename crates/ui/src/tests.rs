@@ -23,7 +23,7 @@ use crate::{
     shell::{self, Shell},
     stores::{AppState, resources::ListKey, settings::Host},
     views::{
-        create_view::CreateView,
+        create_view::{CreateView, Mode},
         filter_bar::Filters,
         object_view::{ObjectView, show_tab},
         resource_table::ResourceTable,
@@ -631,7 +631,7 @@ async fn secret_values_are_edited_as_text(cx: &mut TestAppContext) {
         .update(|window, cx| data.update(cx, |data, cx| data.select_key("password", window, cx)))
         .unwrap();
     assert_eq!(editor.read_with(cx, |editor, _| editor.text()), "hunter2");
-    let toml = data.read_with(cx, |data, _| data.language_of("settings.toml"));
+    let toml = data.read_with(cx, |data, cx| data.language_of("settings.toml", cx));
     assert_eq!(toml, Some(editor::Language::Toml));
 
     select(&editor, "hunter2", cx);
@@ -718,7 +718,7 @@ fn keys_are_filtered_by_name(cx: &mut TestAppContext) {
     };
     let view = open(config, "Data", cx);
     let data = view.read_with(cx, |view, _| view.data().unwrap());
-    let shown = |cx: &mut VisualTestContext| data.read_with(cx, |data, _| data.shown_keys());
+    let shown = |cx: &mut VisualTestContext| data.read_with(cx, |data, cx| data.shown_keys(cx));
     let filter = cx
         .debug_bounds("keys filter")
         .expect("the filter is on screen");
@@ -755,7 +755,7 @@ async fn removing_a_key_asks_first(cx: &mut TestAppContext) {
     };
     let view = open(config.clone(), "Data", cx);
     let data = view.read_with(cx, |view, _| view.data().unwrap());
-    let keys = |cx: &mut VisualTestContext| data.read_with(cx, |data, _| data.shown_keys());
+    let keys = |cx: &mut VisualTestContext| data.read_with(cx, |data, cx| data.shown_keys(cx));
     let bin = |cx: &mut VisualTestContext| {
         cx.debug_bounds("remove key nginx.conf")
             .expect("each row has its own bin")
@@ -803,18 +803,49 @@ async fn objects_are_created_after_a_review(cx: &mut TestAppContext) {
         let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
         item.view().downcast::<CreateView>().unwrap()
     });
+    assert_eq!(view.read_with(cx, |view, _| view.mode()), Mode::Form);
+
+    // The placeholder name starts out selected in the form, ready to be typed over.
+    cx.simulate_input("greetings");
+    let keys = view.read_with(cx, |view, _| view.keys().unwrap());
+    let value = cx
+        .update(|window, cx| keys.update(cx, |keys, cx| keys.select_key("key", window, cx)))
+        .unwrap();
+    select(&value, "value", cx);
+    cx.simulate_input("world");
+    click("field labels", Modifiers::default(), cx);
+    cx.simulate_input("app=greeter,tier=web");
+    cx.simulate_keystrokes("enter");
+    assert!(
+        cx.debug_bounds("label app=greeter").is_some(),
+        "each label is a chip"
+    );
+
+    // The YAML says the same, and changes made there come back to the form.
+    let mode = |mode, cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, window, cx| view.switch_mode(mode, window, cx));
+    };
+    mode(Mode::Yaml, cx);
     let editor = view.read_with(cx, |view, _| view.editor().clone());
     let text = editor.read_with(cx, |editor, _| editor.text());
     assert!(text.contains("kind: ConfigMap\n"), "{text}");
+    assert!(text.contains("  name: greetings\n"), "{text}");
+    assert!(
+        text.contains("  labels:\n    app: greeter\n    tier: web\n"),
+        "{text}"
+    );
     assert!(
         text.contains("  namespace: shop\n"),
         "the list's namespace: {text}"
     );
-
-    // The placeholder name starts out selected, ready to be typed over.
-    cx.simulate_input("greetings");
-    select(&editor, "key: value", cx);
+    select(&editor, "key: world", cx);
     cx.simulate_input("hello: world");
+    mode(Mode::Form, cx);
+    let shown = keys.read_with(cx, |keys, _| keys.shown_keys());
+    assert_eq!(shown, ["hello"]);
+    settle(cx);
+    assert!(cx.debug_bounds("label tier=web").is_some(), "back as chips");
+
     cx.simulate_keystrokes("secondary-s");
     settle(cx);
     assert!(
@@ -866,6 +897,133 @@ async fn objects_are_created_after_a_review(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn secrets_are_written_in_a_form(cx: &mut TestAppContext) {
+    let (_, services, cx) = start(cx);
+    cx.update(|window, cx| shell::open_list(ListKey::kind("", "secrets"), None, window, cx));
+    settle(cx);
+    click("create object", Modifiers::default(), cx);
+    let view = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view().downcast::<CreateView>().unwrap()
+    });
+    cx.simulate_input("site-tls");
+
+    click("secret type", Modifiers::default(), cx);
+    let tls = cx
+        .debug_bounds("menu kubernetes.io/tls")
+        .expect("the usual types are offered");
+    cx.simulate_click(tls.center(), Modifiers::default());
+    settle(cx);
+    let keys = view.read_with(cx, |view, _| view.keys().unwrap());
+    let shown = keys.read_with(cx, |keys, _| keys.shown_keys());
+    assert_eq!(
+        shown,
+        ["tls.crt", "tls.key"],
+        "the type's keys replace the example"
+    );
+
+    let certificate = cx
+        .update(|window, cx| keys.update(cx, |keys, cx| keys.select_key("tls.crt", window, cx)))
+        .unwrap();
+    certificate.update(cx, |editor, cx| editor.replace(0..0, "PEM", cx));
+    cx.simulate_keystrokes("secondary-s");
+    settle(cx);
+    assert!(
+        view.read_with(cx, |view, _| view.is_reviewing()),
+        "{:?}",
+        view.read_with(cx, |view, _| view.error())
+    );
+    view.update_in(cx, |view, window, cx| view.create(window, cx));
+    settle(cx);
+
+    let created = ObjectRef {
+        context: ContextId::from("gke-staging"),
+        kind: KindId::new("", "v1", "secrets"),
+        kind_name: "Secret".into(),
+        namespace: "default".into(),
+        name: "site-tls".into(),
+    };
+    let manifest = manifest_of(created, &services).await;
+    assert!(manifest.contains("type: kubernetes.io/tls"), "{manifest}");
+    // Stored encoded, as the cluster stores Secrets.
+    assert!(manifest.contains("tls.crt: UEVN"), "{manifest}");
+}
+
+#[gpui::test]
+fn the_namespace_field_suggests_the_clusters_namespaces(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.update(|window, cx| shell::open_list(ListKey::kind("", "configmaps"), None, window, cx));
+    settle(cx);
+    click("create object", Modifiers::default(), cx);
+    let view = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view().downcast::<CreateView>().unwrap()
+    });
+    let namespace = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| view.namespace_text(cx).unwrap())
+    };
+    assert!(
+        cx.debug_bounds("namespace problem").is_none(),
+        "default exists"
+    );
+
+    // Reached with Tab, it lists every namespace, the chosen one first.
+    // Focus is only reported to a window that has it, as on a real desktop.
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_keystrokes("tab");
+    settle(cx);
+    let suggestions = view.read_with(cx, |view, cx| view.namespace_suggestions(cx));
+    assert_eq!(
+        suggestions.first().map(|label| &**label),
+        Some("default"),
+        "{suggestions:?}"
+    );
+    assert!(suggestions.len() > 3, "{suggestions:?}");
+    cx.simulate_keystrokes("escape");
+
+    click("field namespace", Modifiers::default(), cx);
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("sho");
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(namespace(cx), "shop", "Enter takes the suggestion");
+    assert!(cx.debug_bounds("namespace problem").is_none());
+
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("nowhere");
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("namespace problem").is_some(),
+        "a namespace the cluster doesn't have is pointed out"
+    );
+}
+
+#[gpui::test]
+fn the_form_has_two_columns_where_they_fit(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    cx.update(|window, cx| shell::open_list(ListKey::kind("", "secrets"), None, window, cx));
+    settle(cx);
+    click("create object", Modifiers::default(), cx);
+    let at = |name: &'static str, cx: &mut VisualTestContext| {
+        cx.debug_bounds(name)
+            .expect("the field is on screen")
+            .origin
+    };
+    let (name, namespace) = (at("field name", cx), at("field namespace", cx));
+    assert_eq!(name.y, namespace.y, "side by side");
+    assert!(namespace.x > name.x);
+    assert_eq!(at("field labels", cx).y, at("secret type", cx).y);
+
+    cx.simulate_resize(size(px(760.), px(900.)));
+    settle(cx);
+    let (name, namespace) = (at("field name", cx), at("field namespace", cx));
+    assert!(namespace.y > name.y, "one above the other when narrow");
+    assert_eq!(name.x, namespace.x);
+}
+
+#[gpui::test]
 fn the_workloads_list_asks_which_kind_to_create(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
     click("create object", Modifiers::default(), cx);
@@ -893,7 +1051,7 @@ fn config_files_are_recognised(cx: &mut TestAppContext) {
     };
     let view = open(config, "Data", cx);
     let data = view.read_with(cx, |view, _| view.data().unwrap());
-    let languages = data.read_with(cx, |data, _| {
+    let languages = data.read_with(cx, |data, cx| {
         [
             "application.yaml",
             "features.json",
@@ -902,7 +1060,7 @@ fn config_files_are_recognised(cx: &mut TestAppContext) {
             ".htaccess",
             "config.php",
         ]
-        .map(|key| data.language_of(key))
+        .map(|key| data.language_of(key, cx))
     });
     use editor::Language::*;
     assert_eq!(

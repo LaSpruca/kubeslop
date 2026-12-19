@@ -81,6 +81,8 @@ pub struct Editor {
     positions: Option<PositionMap>,
     diagnostics: Vec<Diagnostic>,
     assist: Option<Rc<dyn Assist>>,
+    /// Shows suggestions as soon as the editor is focused, as a field with a list of choices does.
+    suggest_on_focus: bool,
     completions: Option<CompletionMenu>,
     completion_task: Option<Task<()>>,
     hover: Option<Hover>,
@@ -133,6 +135,9 @@ impl Editor {
         let subscriptions = vec![
             cx.on_focus(&focus_handle, window, |this, _, cx| {
                 this.restart_blink(cx);
+                if this.suggest_on_focus {
+                    this.request_completions(true, cx);
+                }
                 cx.emit(EditorEvent::Focused);
             }),
             cx.on_blur(&focus_handle, window, |this, _, cx| {
@@ -169,6 +174,7 @@ impl Editor {
             positions: None,
             diagnostics: Vec::new(),
             assist: None,
+            suggest_on_focus: false,
             completions: None,
             completion_task: None,
             hover: None,
@@ -225,6 +231,17 @@ impl Editor {
 
     pub fn set_assist(&mut self, assist: Rc<dyn Assist>) {
         self.assist = Some(assist);
+    }
+
+    pub fn set_suggest_on_focus(&mut self, suggest: bool) {
+        self.suggest_on_focus = suggest;
+    }
+
+    /// The suggestions on show, for tests of views that give an editor some.
+    #[doc(hidden)]
+    pub fn suggestions(&self) -> Vec<SharedString> {
+        let items = self.completions.iter().flat_map(|menu| &menu.items);
+        items.map(|item| item.label.clone()).collect()
     }
 
     pub fn set_diagnostics(&mut self, diagnostics: Vec<Diagnostic>, cx: &mut Context<Self>) {

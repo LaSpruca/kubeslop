@@ -2,6 +2,8 @@ pub mod clusters;
 pub mod create_view;
 pub mod data_view;
 pub mod filter_bar;
+pub mod keys_editor;
+mod labels_input;
 pub mod logs_view;
 pub mod notifications;
 pub mod object_view;
