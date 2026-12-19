@@ -41,7 +41,7 @@ fi
 
 cargo build --locked --release -p app-desktop
 
-id=dev.kubeslop.Kubeslop
+id=nz.laspruca.Kubeslop
 summary="Look after Kubernetes clusters"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 name="kubeslop-$version-linux-$arch"

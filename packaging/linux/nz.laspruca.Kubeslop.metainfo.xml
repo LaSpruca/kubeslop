@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>dev.kubeslop.Kubeslop</id>
+  <id>nz.laspruca.Kubeslop</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <name>kubeslop</name>
   <summary>Look after Kubernetes clusters</summary>
-  <developer id="dev.kubeslop"><name>kubeslop</name></developer>
+  <developer id="nz.laspruca"><name>kubeslop</name></developer>
   <description>
     <p>Browse the workloads of several Kubernetes clusters at once, follow their logs, open shells in their pods and edit their manifests.</p>
   </description>
-  <launchable type="desktop-id">dev.kubeslop.Kubeslop.desktop</launchable>
+  <launchable type="desktop-id">nz.laspruca.Kubeslop.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
     <release version="@VERSION@" date="@DATE@"/>

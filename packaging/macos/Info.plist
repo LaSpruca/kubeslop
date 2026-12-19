@@ -5,7 +5,7 @@
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>kubeslop</string>
   <key>CFBundleIconFile</key><string>kubeslop</string>
-  <key>CFBundleIdentifier</key><string>dev.kubeslop.Kubeslop</string>
+  <key>CFBundleIdentifier</key><string>nz.laspruca.Kubeslop</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>kubeslop</string>
   <key>CFBundlePackageType</key><string>APPL</string>

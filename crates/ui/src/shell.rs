@@ -86,7 +86,7 @@ pub fn init(services: ServicesHandle, host: Rc<dyn Host>, cx: &mut App) {
 
 /// Linux desktops find the icon of a window by looking for a desktop file of this name, so it has
 /// to match the one in `packaging/linux`.
-pub const APP_ID: &str = "dev.kubeslop.Kubeslop";
+pub const APP_ID: &str = "nz.laspruca.Kubeslop";
 
 pub fn window_options(cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
