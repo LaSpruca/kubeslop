@@ -28,6 +28,7 @@ use crate::{
         object_view::{ObjectView, show_tab},
         port_forward::ForwardDialog,
         resource_table::ResourceTable,
+        usage_charts::UsageCharts,
     },
     workspace::{SplitDown, pane::Pane},
 };
@@ -1699,6 +1700,63 @@ async fn a_cronjob_runs_now_in_a_job_of_its_own(cx: &mut TestAppContext) {
     assert_eq!(&*job.namespace, "data");
     let answer = services.request(Request::GetObject { object: job }).await;
     assert!(matches!(answer, Ok(Response::Object(_))), "{answer:?}");
+}
+
+#[gpui::test]
+async fn usage_reaches_back_as_far_as_prometheus_remembers(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let charts = |cx: &mut VisualTestContext| {
+        let view = open(checkout(), "Overview", cx);
+        view.read_with(cx, |view, _| view.charts()).expect("charts")
+    };
+    let first_and_range = |charts: &Entity<UsageCharts>, cx: &mut VisualTestContext| {
+        charts.read_with(cx, |charts, _| {
+            let (range, metrics) = charts.shown();
+            let metrics = metrics.expect("usage");
+            let first = metrics.samples.first().map(|sample| sample.time);
+            (range, first, metrics.prometheus.clone())
+        })
+    };
+
+    let from_prometheus = charts(cx);
+    let (range, first, source) = first_and_range(&from_prometheus, cx);
+    assert_eq!(source.as_deref(), Some("monitoring/prometheus"));
+    assert_eq!(range, 3600);
+    let now = crate::time::now();
+    assert!(
+        first.is_some_and(|first| now - first <= 3600 + 15),
+        "{first:?}"
+    );
+
+    from_prometheus.update(cx, |charts, cx| charts.show_range(7 * 86_400, cx));
+    settle(cx);
+    let (range, first, _) = first_and_range(&from_prometheus, cx);
+    assert_eq!(range, 7 * 86_400);
+    assert!(
+        first.is_some_and(|first| now - first > 6 * 86_400),
+        "a week is asked for: {first:?}"
+    );
+
+    // Turned off, usage is only what was recorded, which reaches back six hours at most. The
+    // setting is read when usage is next asked for.
+    cx.update(|_, cx| {
+        let settings = AppState::get(cx).settings.clone();
+        settings.update(cx, |settings, cx| {
+            settings.update(cx, |settings| {
+                let context = settings
+                    .contexts
+                    .iter_mut()
+                    .find(|context| context.id == checkout().context)
+                    .expect("the context is listed");
+                context.prometheus = Some("off".into());
+            })
+        })
+    });
+    from_prometheus.update(cx, |charts, cx| charts.show_range(86_400, cx));
+    settle(cx);
+    let (range, _, source) = first_and_range(&from_prometheus, cx);
+    assert_eq!(source, None);
+    assert_eq!(range, 6 * 3600, "no further back than was recorded");
 }
 
 #[gpui::test]

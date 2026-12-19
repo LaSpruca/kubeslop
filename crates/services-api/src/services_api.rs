@@ -147,6 +147,12 @@ pub enum Topic {
     },
     Metrics {
         object: ObjectRef,
+        /// Seconds back from now. Usage from Prometheus covers this much; usage recorded here
+        /// covers what was recorded, whatever this says.
+        range: i64,
+        /// Where Prometheus is, as `namespace/service[:port]`, or `off`. Otherwise one is
+        /// looked for.
+        prometheus: Option<String>,
     },
     /// Every port being forwarded, across all clusters.
     PortForwards,

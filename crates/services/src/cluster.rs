@@ -68,6 +68,8 @@ pub struct Cluster {
     /// What is being watched through this connection.
     pub lists: Lists,
     pub recordings: Recordings,
+    /// Where Prometheus was found, if it was, so each chart needn't look again.
+    pub prometheus: crate::prometheus::Found,
     /// Set once kubeconfig says to reach this context in another way.
     successor: watch::Sender<Option<Arc<Cluster>>>,
 }
@@ -177,6 +179,7 @@ impl Cluster {
             recovered: watch::Sender::new(0),
             lists: Lists::default(),
             recordings: Recordings::default(),
+            prometheus: Default::default(),
             successor: watch::Sender::new(None),
         }
     }

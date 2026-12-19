@@ -28,6 +28,7 @@ use tokio::{
 use crate::{
     cluster::{Cluster, error},
     project::quantity,
+    prometheus,
 };
 
 const MOST_LOG_STREAMS: usize = 60;
@@ -391,7 +392,18 @@ pub struct Recording {
 
 pub type Recordings = Arc<Mutex<HashMap<ObjectRef, Arc<Recording>>>>;
 
-pub async fn metrics(cluster: Arc<Cluster>, object: ObjectRef, events: mpsc::Sender<Event>) {
+pub async fn metrics(
+    cluster: Arc<Cluster>,
+    object: ObjectRef,
+    range: i64,
+    prometheus: Option<String>,
+    events: mpsc::Sender<Event>,
+) {
+    if let Some(found) = prometheus::find(&cluster, prometheus.as_deref()).await
+        && prometheus::follow(&cluster, &found, &object, range, &events).await
+    {
+        return;
+    }
     let (recording, mut updates) = {
         let mut open = cluster.recordings.lock();
         let recording = open.entry(object.clone()).or_insert_with(|| {
@@ -502,7 +514,7 @@ async fn record(recording: Arc<Recording>, cluster: &Cluster, object: ObjectRef)
 }
 
 /// `text` as it can be written in a URL's query.
-fn query_value(text: &str) -> String {
+pub fn query_value(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -528,13 +540,7 @@ async fn sample(
     if running.is_empty() {
         return Err("No pods are running, so nothing is being used.".into());
     }
-    let mut limits = MetricsSnapshot {
-        cpu_request: total(&running, "requests", "cpu"),
-        cpu_limit: total(&running, "limits", "cpu"),
-        memory_request: total(&running, "requests", "memory"),
-        memory_limit: total(&running, "limits", "memory"),
-        ..MetricsSnapshot::default()
-    };
+    let mut limits = requests_and_limits(&running);
     let path = match running.as_slice() {
         [pod] => format!(
             "/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods/{}",
@@ -602,6 +608,17 @@ async fn sample(
     }
     limits.unavailable = None;
     Ok(((sample.time > 0).then_some(sample), limits))
+}
+
+/// What the pods asked for and may use, with nothing measured yet.
+pub fn requests_and_limits(running: &[&DynamicObject]) -> MetricsSnapshot {
+    MetricsSnapshot {
+        cpu_request: total(running, "requests", "cpu"),
+        cpu_limit: total(running, "limits", "cpu"),
+        memory_request: total(running, "requests", "memory"),
+        memory_limit: total(running, "limits", "memory"),
+        ..MetricsSnapshot::default()
+    }
 }
 
 fn no_metrics_server() -> String {

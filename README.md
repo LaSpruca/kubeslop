@@ -15,6 +15,10 @@ A Kubernetes client for your desktop or your browser. It is written in Rust with
 - Opens shells in containers and on nodes, using [Ghostty](https://ghostty.org)'s terminal core.
   A node's shell comes from a short-lived privileged pod in `kube-system`; if the cluster can't
   pull `busybox`, set `node_shell_image` in the settings file to an image that has `nsenter`.
+- Charts CPU and memory against requests and limits. If the cluster runs Prometheus, the charts
+  reach back a week; kubeslop finds it through the API server, and you can name it per context
+  as `"prometheus": "namespace/service:port"` in the settings file, or `"off"`. Without it, the
+  metrics server's readings are recorded while you watch.
 - Edits YAML and shows you the changes before applying them.
 - Scales, restarts and deletes, also several objects at a time. Drains nodes and runs CronJobs
   on demand.

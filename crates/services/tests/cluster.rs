@@ -405,7 +405,11 @@ async fn works_against_a_real_cluster() {
     })
     .await;
 
-    let mut metrics = services.subscribe(Topic::Metrics { object: web });
+    let mut metrics = services.subscribe(Topic::Metrics {
+        object: web,
+        range: 3600,
+        prometheus: None,
+    });
     let sample = wait(&mut metrics, |event| match event {
         Event::Metrics(snapshot) => snapshot.samples.last().copied().map(|s| (s, snapshot)),
         _ => None,

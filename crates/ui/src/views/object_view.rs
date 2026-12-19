@@ -616,6 +616,11 @@ impl ObjectView {
         &self.object
     }
 
+    #[cfg(test)]
+    pub fn charts(&self) -> Option<Entity<UsageCharts>> {
+        self.charts.clone()
+    }
+
     /// Starts a Job from this CronJob and opens it, where its pods and logs are.
     pub fn trigger(&mut self, window: &Window, cx: &mut Context<Self>) {
         let window = window.window_handle();

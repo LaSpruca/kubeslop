@@ -6,6 +6,7 @@ mod forwards;
 mod json_path;
 mod node_shell;
 mod project;
+mod prometheus;
 mod streams;
 mod watch;
 
@@ -686,7 +687,7 @@ impl Services for KubeServices {
             | Topic::Shell { context, .. }
             | Topic::NodeShell { context, .. } => context,
             Topic::Resources(query) => &query.context,
-            Topic::Object { object } | Topic::Metrics { object } => &object.context,
+            Topic::Object { object } | Topic::Metrics { object, .. } => &object.context,
             Topic::Logs(query) => &query.object.context,
         };
         let cluster = match self.cluster(context) {
@@ -717,8 +718,12 @@ impl Services for KubeServices {
                     streams::logs(cluster, query.clone(), heard.clone(), events)
                 })
             }
-            Topic::Metrics { object } => self.stream_latest(cluster, move |cluster, events| {
-                streams::metrics(cluster, object.clone(), events)
+            Topic::Metrics {
+                object,
+                range,
+                prometheus,
+            } => self.stream_latest(cluster, move |cluster, events| {
+                streams::metrics(cluster, object.clone(), range, prometheus.clone(), events)
             }),
             Topic::PortForwards => self.port_forwards(),
             Topic::Shell { .. } if !self.capabilities.shell => {

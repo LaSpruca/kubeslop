@@ -14,7 +14,15 @@ use crate::{
     time::{duration, format, now},
 };
 
-const RANGES: [(&str, i64); 3] = [("15 minutes", 900), ("1 hour", 3600), ("6 hours", 21_600)];
+const RANGES: [(&str, i64); 5] = [
+    ("15 minutes", 900),
+    ("1 hour", 3600),
+    ("6 hours", 21_600),
+    ("1 day", 86_400),
+    ("7 days", 604_800),
+];
+/// As far back as the backend records by itself. Further back needs Prometheus.
+const RECORDED: i64 = 21_600;
 const PLOT_HEIGHT: f32 = 130.;
 const AXIS_WIDTH: f32 = 58.;
 
@@ -27,6 +35,7 @@ pub enum Metric {
 /// CPU and memory over time against what was requested and allowed. Pointing at one chart marks
 /// the same moment on both.
 pub struct UsageCharts {
+    object: ObjectRef,
     metrics: Option<MetricsSnapshot>,
     range: i64,
     hover: Option<(Metric, f32)>,
@@ -36,14 +45,43 @@ pub struct UsageCharts {
 
 impl UsageCharts {
     pub fn new(object: ObjectRef, cx: &mut Context<Self>) -> Self {
-        let mut events = AppState::get(cx)
-            .services
-            .subscribe(Topic::Metrics { object });
-        let task = cx.spawn(async move |this, cx| {
+        let range = 3600;
+        Self {
+            _task: Self::subscribe(object.clone(), range, cx),
+            object,
+            metrics: None,
+            range,
+            hover: None,
+            plots: Default::default(),
+        }
+    }
+
+    fn subscribe(object: ObjectRef, range: i64, cx: &mut Context<Self>) -> Task<()> {
+        let state = AppState::get(cx);
+        let prometheus = state
+            .settings
+            .read(cx)
+            .get()
+            .contexts
+            .iter()
+            .find(|context| context.id == object.context)
+            .and_then(|context| context.prometheus.clone());
+        let mut events = state.services.subscribe(Topic::Metrics {
+            object,
+            range,
+            prometheus,
+        });
+        cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 let updated = this.update(cx, |this, cx| {
                     match event {
-                        Event::Metrics(metrics) => this.metrics = Some(metrics),
+                        Event::Metrics(metrics) => {
+                            // Recorded usage goes back only so far.
+                            if metrics.prometheus.is_none() {
+                                this.range = this.range.min(RECORDED);
+                            }
+                            this.metrics = Some(metrics)
+                        }
                         // Keep what was recorded; only say why when there is nothing to show.
                         Event::Failed(error) if this.metrics.is_none() => {
                             this.metrics = Some(MetricsSnapshot {
@@ -59,14 +97,26 @@ impl UsageCharts {
                     break;
                 }
             }
-        });
-        Self {
-            metrics: None,
-            range: 3600,
-            hover: None,
-            plots: Default::default(),
-            _task: task,
+        })
+    }
+
+    pub fn show_range(&mut self, range: i64, cx: &mut Context<Self>) {
+        self.range = range;
+        // Prometheus is asked for each range; what was recorded is all here already.
+        if self
+            .metrics
+            .as_ref()
+            .is_some_and(|metrics| metrics.prometheus.is_some())
+        {
+            self._task = Self::subscribe(self.object.clone(), range, cx);
         }
+        cx.notify();
+    }
+
+    /// The range shown, and what it is drawn from.
+    #[cfg(test)]
+    pub fn shown(&self) -> (i64, Option<&MetricsSnapshot>) {
+        (self.range, self.metrics.as_ref())
     }
 
     fn render_chart(
@@ -420,27 +470,44 @@ impl Render for UsageCharts {
             .samples
             .first()
             .map_or(0, |first| now() - first.time);
-        let ranges = RANGES.iter().enumerate().map(|(index, (label, length))| {
-            // A longer range is only worth offering once there is something in it.
-            let useful = index == 0 || recorded > RANGES[index - 1].1;
-            let on = self.range == *length;
-            div()
-                .id(*label)
-                .px_2()
-                .rounded_sm()
-                .text_color(if on { theme::text() } else { theme::muted() })
-                .when(on, |this| this.bg(theme::raised()))
-                .when(!useful && !on, |this| this.opacity(0.4))
-                .when(useful, |this| {
-                    this.cursor_pointer()
-                        .hover(|this| this.text_color(theme::text()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.range = *length;
-                            cx.notify();
-                        }))
-                })
-                .child(*label)
-        });
+        let source = metrics.prometheus.clone();
+        let offered = match source {
+            Some(_) => RANGES.len(),
+            None => RANGES.partition_point(|(_, length)| *length <= RECORDED),
+        };
+        let ranges = RANGES[..offered]
+            .iter()
+            .enumerate()
+            .map(|(index, (label, length))| {
+                // A longer range is only worth offering once there is something in it, and
+                // Prometheus has it already.
+                let useful = index == 0 || source.is_some() || recorded > RANGES[index - 1].1;
+                let on = self.range == *length;
+                div()
+                    .id(*label)
+                    .px_2()
+                    .rounded_sm()
+                    .text_color(if on { theme::text() } else { theme::muted() })
+                    .when(on, |this| this.bg(theme::raised()))
+                    .when(!useful && !on, |this| this.opacity(0.4))
+                    .when(useful, |this| {
+                        this.cursor_pointer()
+                            .hover(|this| this.text_color(theme::text()))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.show_range(*length, cx)),
+                            )
+                    })
+                    .child(*label)
+            });
+        let note = match &source {
+            Some(name) => Some(format!("From Prometheus at {name}")),
+            None => (recorded < self.range).then(|| {
+                format!(
+                    "Recorded while you watch: {} so far",
+                    duration(recorded.max(0))
+                )
+            }),
+        };
         let ranges = div()
             .flex()
             .items_center()
@@ -448,13 +515,7 @@ impl Render for UsageCharts {
             .mb_2()
             .text_size(px(12.))
             .children(ranges)
-            .when(recorded < self.range, |this| {
-                let note = format!(
-                    "Recorded while you watch: {} so far",
-                    duration(recorded.max(0))
-                );
-                this.child(div().ml_2().text_color(theme::faint()).child(note))
-            });
+            .children(note.map(|note| div().ml_2().text_color(theme::faint()).child(note)));
         div().child(ranges).child(
             div()
                 .flex()

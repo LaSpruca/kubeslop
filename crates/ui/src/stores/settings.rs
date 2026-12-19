@@ -118,6 +118,10 @@ pub struct ContextSettings {
     pub hidden: bool,
     #[serde(default)]
     pub connect_at_startup: bool,
+    /// Where usage history comes from, as `namespace/service[:port]`, or `off` to only record
+    /// it while watching. Otherwise Prometheus is looked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prometheus: Option<String>,
 }
 
 impl ContextSettings {
@@ -128,6 +132,7 @@ impl ContextSettings {
             group: None,
             hidden: false,
             connect_at_startup: false,
+            prometheus: None,
         }
     }
 }

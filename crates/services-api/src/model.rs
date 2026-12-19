@@ -322,7 +322,7 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// Usage over time, recorded by the backend while anyone is watching.
+/// Usage over time, from Prometheus or else recorded by the backend while anyone is watching.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MetricsSnapshot {
     pub samples: Vec<Sample>,
@@ -332,6 +332,10 @@ pub struct MetricsSnapshot {
     pub memory_limit: Option<f64>,
     /// Why there is nothing to show, when there isn't.
     pub unavailable: Option<String>,
+    /// The Prometheus service the usage came from, as `namespace/name`. Without one, it was
+    /// recorded while somebody watched.
+    #[serde(default)]
+    pub prometheus: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

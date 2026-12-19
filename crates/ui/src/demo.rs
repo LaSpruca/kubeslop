@@ -1340,7 +1340,21 @@ impl DemoServices {
             .boxed()
     }
 
-    fn metrics(&self, object: ObjectRef) -> EventStream {
+    /// From the pretend Prometheus, as far back as asked, unless it is turned off: then six
+    /// hours, as if recorded.
+    fn metrics(&self, object: ObjectRef, range: i64, prometheus: Option<String>) -> EventStream {
+        let prometheus = match prometheus.as_deref().map(str::trim) {
+            Some(off) if off.eq_ignore_ascii_case("off") => None,
+            Some(named) if !named.is_empty() => Some(named.to_string()),
+            _ => Some("monitoring/prometheus".to_string()),
+        };
+        let (step, points) = match &prometheus {
+            Some(_) => {
+                let step = (range / 240).max(15);
+                (step, range / step + 1)
+            }
+            None => (30, 240),
+        };
         let executor = self.executor.clone();
         let lively = self.lively;
         let pods = if object.kind.is("", "pods") {
@@ -1350,7 +1364,7 @@ impl DemoServices {
         };
         let seed = f64::from(hash(&key(&object)) % 100) / 10.;
         stream::unfold(true, move |first| {
-            let executor = executor.clone();
+            let (executor, prometheus) = (executor.clone(), prometheus.clone());
             async move {
                 if !first {
                     if !lively {
@@ -1358,10 +1372,10 @@ impl DemoServices {
                     }
                     executor.timer(Duration::from_secs(15)).await;
                 }
-                let end = now() / 30 * 30;
-                let samples = (0..240)
+                let end = now() / step * step;
+                let samples = (0..points)
                     .map(|index| {
-                        let time = end - (239 - index) * 30;
+                        let time = end - (points - 1 - index) * step;
                         let at = time as f64 / 600. + seed;
                         let wave = at.sin() * 0.5 + (at * 2.7).sin() * 0.3 + (at * 9.1).sin() * 0.2;
                         Sample {
@@ -1379,6 +1393,7 @@ impl DemoServices {
                     memory_limit: Some(pods * 536_870_912.),
                     unavailable: (pods == 0.)
                         .then(|| "No running pods, so there is no usage to chart.".into()),
+                    prometheus,
                 };
                 Some((Event::Metrics(snapshot), false))
             }
@@ -1590,7 +1605,11 @@ impl Services for DemoServices {
             Topic::Resources(query) => self.resources(query),
             Topic::Object { object } => self.object(object),
             Topic::Logs(query) => self.logs(query),
-            Topic::Metrics { object } => self.metrics(object),
+            Topic::Metrics {
+                object,
+                range,
+                prometheus,
+            } => self.metrics(object, range, prometheus),
             Topic::Shell { session, pod, .. } => {
                 let prompt = format!("\x1b[32m{pod}\x1b[0m:/app$ ");
                 self.shell(session, prompt, &CONTAINER_SHELL)
