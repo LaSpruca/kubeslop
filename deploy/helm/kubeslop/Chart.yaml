@@ -6,6 +6,6 @@ home: https://github.com/LaSpruca/kubeslop
 sources:
   - https://github.com/LaSpruca/kubeslop
 # Replaced by the version in the tag when it is published.
-version: 0.1.0
+version: 0.2.1
 # The image that is used, so an app/v tag for it has to come first.
-appVersion: "0.1.0"
+appVersion: "0.2.1"
