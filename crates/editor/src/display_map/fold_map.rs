@@ -97,6 +97,19 @@ pub fn foldable_range(buffer: &Buffer, row: usize) -> Option<Range<usize>> {
     last.map(|last| row..last)
 }
 
+/// Whether anything folds under `row`: the same answer as [`foldable_range`], from the next line
+/// with text alone rather than the whole block, so it is cheap enough for every visible row.
+pub fn is_foldable(buffer: &Buffer, row: usize) -> bool {
+    let Some((indent, is_item)) = indent_of(&buffer.row_text(row)) else {
+        return false;
+    };
+    (row + 1..buffer.row_count())
+        .find_map(|next| indent_of(&buffer.row_text(next)))
+        .is_some_and(|(next_indent, next_is_item)| {
+            next_indent > indent || (next_indent == indent && next_is_item && !is_item)
+        })
+}
+
 fn indent_of(line: &str) -> Option<(usize, bool)> {
     let trimmed = line.trim_start_matches(' ');
     (!trimmed.trim().is_empty()).then(|| {
@@ -120,5 +133,11 @@ mod tests {
         assert_eq!(foldable_range(&buffer, 2), Some(2..3));
         assert_eq!(foldable_range(&buffer, 4), None);
         assert_eq!(foldable_range(&buffer, 7), None);
+        for row in 0..buffer.row_count() {
+            assert_eq!(
+                is_foldable(&buffer, row),
+                foldable_range(&buffer, row).is_some()
+            );
+        }
     }
 }

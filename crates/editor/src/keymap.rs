@@ -53,7 +53,9 @@ pub fn bind_keys(cx: &mut App) {
         keys! {
             "secondary-/" => ToggleComment, "secondary-l" => SelectLine,
             "secondary-shift-k" => DeleteLine, "alt-up" => MoveLineUp, "alt-down" => MoveLineDown,
-            "secondary-alt-[" => Fold, "secondary-alt-]" => Unfold, "alt-z" => ToggleSoftWrap,
+            "secondary-alt-[" => Fold, "secondary-alt-]" => Unfold,
+            "secondary-alt-shift-[" => FoldAll, "secondary-alt-shift-]" => UnfoldAll,
+            "alt-z" => ToggleSoftWrap,
             "ctrl-space" => ShowCompletions, "secondary-f" => Find, "secondary-g" => FindNext,
             "secondary-shift-g" => FindPrevious,
         },

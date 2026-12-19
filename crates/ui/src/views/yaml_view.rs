@@ -68,7 +68,11 @@ impl YamlView {
         let state = AppState::get(cx).clone();
         let editor = cx.new(|cx| Editor::yaml(&detail.manifest, window, cx));
         let can_edit = state.capabilities.read(cx).edit;
-        editor.update(cx, |editor, cx| editor.set_read_only(!can_edit, cx));
+        editor.update(cx, |editor, cx| {
+            editor.set_read_only(!can_edit, cx);
+            // Until the schema arrives, or if it never does.
+            editor.set_assist(Rc::new(SchemaAssist(Rc::new(Schema::empty()))));
+        });
         cx.subscribe(&editor, |this, _, event, cx| {
             if *event == EditorEvent::Edited {
                 this.check_soon(cx);

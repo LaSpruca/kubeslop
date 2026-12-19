@@ -3,7 +3,12 @@
 //! Positions come from a line scanner rather than a YAML parser, because a manifest is mostly
 //! looked at while it is half typed and a parser has nothing to say about those.
 
-use std::{collections::HashMap, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::{Range, RangeInclusive},
+    rc::Rc,
+    sync::Arc,
+};
 
 use editor::{Assist, Completion, Diagnostic, Hover, Severity};
 use gpui::{App, Task};
@@ -282,6 +287,11 @@ impl Schema {
         Self { root }
     }
 
+    /// Knows nothing about any field, so it only suggests keys the document already uses.
+    pub fn empty() -> Self {
+        Self::new(Arc::new(Value::Null))
+    }
+
     /// Follows references. Kubernetes wraps most of them in an `allOf` to attach a description.
     fn resolve<'a>(&'a self, mut schema: &'a Value) -> &'a Value {
         // Bounded, so a schema that refers to itself can't hang the editor.
@@ -505,28 +515,43 @@ impl Schema {
         scanner.enter_key(start, "");
         let mut parent = scanner.path();
         parent.pop();
-        let Found::Schema(schema) = self.at(&parent) else {
-            return Vec::new();
-        };
-        let Some(properties) = self.resolve(schema)["properties"].as_object() else {
-            return Vec::new();
-        };
         let outline = Scanner::scan(text);
         let line_end = text[offset..]
             .find('\n')
             .map_or(text.len(), |index| offset + index);
+        let line = line_start..=line_end;
         let taken: Vec<&str> = outline
             .nodes
             .iter()
-            .filter(|node| !(line_start..=line_end).contains(&node.key.start))
+            .filter(|node| !line.contains(&node.key.start))
             .filter_map(|node| match node.path.split_last() {
                 Some((Step::Key(key), ancestors)) if ancestors == parent => Some(key.as_str()),
                 _ => None,
             })
             .collect();
-        // Renaming a key shouldn't add a second colon.
-        let has_value = text[offset..line_end].trim_start().starts_with(':');
-        let inner = " ".repeat(start + 2);
+        let place = KeyPlace {
+            typed,
+            replace: offset - typed.len()..offset,
+            // Renaming a key shouldn't add a second colon.
+            has_value: text[offset..line_end].trim_start().starts_with(':'),
+            inner: " ".repeat(start + 2),
+        };
+        let properties = match self.at(&parent) {
+            Found::Schema(schema) => {
+                let resolved = self.resolve(schema);
+                match resolved["properties"].as_object() {
+                    Some(properties) => properties,
+                    // Text, numbers and lists have no keys to suggest.
+                    None if !matches!(resolved["type"].as_str(), None | Some("object")) => {
+                        return Vec::new();
+                    }
+                    None => return document_keys(&outline, &parent, line, &taken, &place),
+                }
+            }
+            Found::Missing | Found::Open => {
+                return document_keys(&outline, &parent, line, &taken, &place);
+            }
+        };
         for (name, property) in properties {
             if taken.contains(&name.as_str()) || name == typed {
                 continue;
@@ -535,11 +560,10 @@ impl Schema {
                 continue;
             };
             let (kind, documentation) = self.describe(property);
-            let insert = match self.resolve(property)["type"].as_str() {
-                _ if has_value => name.clone(),
-                Some("object") => format!("{name}:\n{inner}"),
-                Some("array") => format!("{name}:\n{inner}- "),
-                _ => format!("{name}: "),
+            let holds = match self.resolve(property)["type"].as_str() {
+                Some("object") => Holds::Fields,
+                Some("array") => Holds::List,
+                _ => Holds::Value,
             };
             options.push((
                 rank,
@@ -547,8 +571,8 @@ impl Schema {
                     label: name.clone().into(),
                     detail: kind.into(),
                     documentation: documentation.into(),
-                    replace: offset - typed.len()..offset,
-                    insert,
+                    replace: place.replace.clone(),
+                    insert: place.insert(name, holds),
                 },
             ));
         }
@@ -575,6 +599,124 @@ impl Schema {
     }
 }
 
+/// Where a key is being typed.
+struct KeyPlace<'a> {
+    typed: &'a str,
+    replace: Range<usize>,
+    has_value: bool,
+    /// The indentation of anything inside the key.
+    inner: String,
+}
+
+/// What a key holds, which decides what follows its name.
+#[derive(Clone, Copy)]
+enum Holds {
+    Value,
+    Fields,
+    List,
+}
+
+impl KeyPlace<'_> {
+    fn insert(&self, name: &str, holds: Holds) -> String {
+        let inner = &self.inner;
+        match holds {
+            _ if self.has_value => name.to_string(),
+            Holds::Value => format!("{name}: "),
+            Holds::Fields => format!("{name}:\n{inner}"),
+            Holds::List => format!("{name}:\n{inner}- "),
+        }
+    }
+}
+
+/// Keys written elsewhere in the document, for places the schema doesn't describe. Those from the
+/// same kind of place come first: the same path apart from list positions, then a parent of the
+/// same name, as with labels. Keys from anywhere else need to contain what was typed.
+fn document_keys(
+    outline: &Scanner,
+    parent: &[Step],
+    line: RangeInclusive<usize>,
+    taken: &[&str],
+    place: &KeyPlace,
+) -> Vec<Completion> {
+    let shape = |path: &[Step]| -> Vec<Step> {
+        path.iter()
+            .map(|step| match step {
+                Step::Item(_) => Step::Item(0),
+                key => key.clone(),
+            })
+            .collect()
+    };
+    let last_key = |path: &[Step]| {
+        path.iter().rev().find_map(|step| match step {
+            Step::Key(key) => Some(key.clone()),
+            Step::Item(_) => None,
+        })
+    };
+    let here = shape(parent);
+    let here_name = last_key(parent);
+    let mut options = Vec::new();
+    for (index, node) in outline.nodes.iter().enumerate() {
+        let Some((Step::Key(name), ancestors)) = node.path.split_last() else {
+            continue;
+        };
+        if line.contains(&node.key.start)
+            || name.is_empty()
+            || name == place.typed
+            || taken.contains(&name.as_str())
+        {
+            continue;
+        }
+        let closeness = if shape(ancestors) == here {
+            2
+        } else if here_name.is_some() && last_key(ancestors) == here_name {
+            1
+        } else {
+            0
+        };
+        // A loose match on a key from somewhere unrelated is mostly noise.
+        let contains = name.to_lowercase().contains(&place.typed.to_lowercase());
+        if closeness == 0 && (place.typed.is_empty() || !contains) {
+            continue;
+        }
+        let Some(rank) = rank(name, place.typed) else {
+            continue;
+        };
+        // The line after a key shows what it holds.
+        let holds = match outline
+            .nodes
+            .get(index + 1)
+            .filter(|next| next.path.len() > node.path.len() && next.path.starts_with(&node.path))
+            .map(|next| &next.path[node.path.len()])
+        {
+            Some(Step::Key(_)) => Holds::Fields,
+            Some(Step::Item(_)) => Holds::List,
+            None => Holds::Value,
+        };
+        options.push((
+            closeness,
+            rank,
+            Completion {
+                label: name.clone().into(),
+                detail: "in this document".into(),
+                documentation: "".into(),
+                replace: place.replace.clone(),
+                insert: place.insert(name, holds),
+            },
+        ));
+    }
+    options.sort_by(|a, b| {
+        (b.0, b.1)
+            .cmp(&(a.0, a.1))
+            .then_with(|| a.2.label.cmp(&b.2.label))
+    });
+    let mut seen = HashSet::new();
+    options
+        .into_iter()
+        .map(|option| option.2)
+        .filter(|option| seen.insert(option.label.clone()))
+        .collect()
+}
+
 fn rank(name: &str, typed: &str) -> Option<i32> {
     score(&name.to_lowercase(), &typed.to_lowercase())
 }
@@ -586,7 +728,7 @@ fn is_open(schema: &Value) -> bool {
 
 /// Every mistake that can be found without a schema.
 pub fn structural_problems(text: &str) -> Vec<Diagnostic> {
-    Schema::new(Arc::new(Value::Null)).diagnostics(text)
+    Schema::empty().diagnostics(text)
 }
 
 pub struct SchemaAssist(pub Rc<Schema>);
@@ -704,6 +846,58 @@ mod tests {
         );
         assert_eq!(
             labels("spec:\n  containers:\n    - args:\n        - |\n          re^"),
+            Vec::<String>::new()
+        );
+    }
+
+    fn document_labels(text: &str) -> Vec<(String, String)> {
+        let offset = text.find('^').unwrap();
+        Schema::empty()
+            .complete(&text.replace('^', ""), offset, true)
+            .into_iter()
+            .map(|option| (option.label.to_string(), option.insert))
+            .collect()
+    }
+
+    #[test]
+    fn without_a_schema_suggests_keys_from_the_document() {
+        let text = "metadata:\n  labels:\n    app: web\n    tier: front\nspec:\n  containers:\n  - name: web\n    ports:\n    - containerPort: 80\n    env:\n      a: 1\n  - na^\n";
+        assert_eq!(
+            document_labels(text),
+            [("name".to_string(), "name: ".to_string())]
+        );
+        // The same place in another list item comes first, and keeps its shape.
+        let text = "spec:\n  containers:\n  - name: web\n    ports:\n    - containerPort: 80\n    env:\n      a: 1\n  - name: db\n    ^\n";
+        let labels = document_labels(text);
+        assert_eq!(
+            labels
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["env", "ports"]
+        );
+        assert_eq!(labels[0].1, "env:\n      ");
+        assert_eq!(labels[1].1, "ports:\n      - ");
+        // Labels written under one parent are offered under another of the same name.
+        let text = "metadata:\n  labels:\n    app: web\nspec:\n  template:\n    metadata:\n      labels:\n        ^\n";
+        assert_eq!(
+            document_labels(text),
+            [("app".to_string(), "app: ".to_string())]
+        );
+        // Keys from unrelated places only once something is typed.
+        let text = "metadata:\n  name: a\nspec:\n  ^\n";
+        assert!(document_labels(text).is_empty());
+        let text = "metadata:\n  name: a\nspec:\n  na^\n";
+        assert_eq!(document_labels(text)[0].0, "name");
+    }
+
+    #[test]
+    fn a_schema_that_leaves_a_place_open_falls_back_to_the_document() {
+        // `labels` is a map, so its keys come from the document; `replicas` is a number.
+        let text = "metadata:\n  labels:\n    app: a\nspec:\n  labels:\n    ^\n";
+        assert_eq!(labels(text), ["app"]);
+        assert_eq!(
+            labels("spec:\n  replicas:\n    re^\n"),
             Vec::<String>::new()
         );
     }

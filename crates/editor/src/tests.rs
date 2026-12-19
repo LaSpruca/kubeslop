@@ -61,8 +61,7 @@ fn lines_indent_comment_and_move(cx: &mut TestAppContext) {
 #[gpui::test]
 fn caret_skips_folds_and_edits_stay_visible(cx: &mut TestAppContext) {
     let (editor, cx) = open("a:\n  b: 1\n  c: 2\nd: 3", cx);
-    cx.update(|window, cx| window.dispatch_action(Box::new(crate::FoldAll), cx));
-    cx.run_until_parked();
+    cx.simulate_keystrokes("secondary-alt-shift-[");
     editor.read_with(cx, |editor, _| {
         assert_eq!(editor.display_map.row_count(), 2)
     });
@@ -74,6 +73,30 @@ fn caret_skips_folds_and_edits_stay_visible(cx: &mut TestAppContext) {
     editor.read_with(cx, |editor, _| {
         assert_eq!(editor.display_map.row_count(), 4)
     });
+}
+
+#[gpui::test]
+fn fold_arrows_work_without_hovering_first(cx: &mut TestAppContext) {
+    let (editor, cx) = open("a:\n  b: 1\nc:\n  d: 2", cx);
+    let rows = |editor: &gpui::Entity<Editor>, cx: &mut VisualTestContext| {
+        editor.read_with(cx, |editor, _| editor.display_map.row_count())
+    };
+    cx.simulate_keystrokes("secondary-alt-shift-[");
+    assert_eq!(rows(&editor, cx), 2);
+    cx.simulate_keystrokes("secondary-alt-shift-]");
+    assert_eq!(rows(&editor, cx), 4);
+    // The arrow sits just left of the text, on the line that folds.
+    let arrow = editor.read_with(cx, |editor, _| {
+        let caret = editor
+            .positions
+            .as_ref()
+            .unwrap()
+            .caret_bounds(editor, 0)
+            .unwrap();
+        point(caret.left() - px(12.), caret.center().y)
+    });
+    cx.simulate_click(arrow, Modifiers::none());
+    assert_eq!(rows(&editor, cx), 3);
 }
 
 #[gpui::test]

@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use crate::buffer::{Buffer, Edit, Point};
 use fold_map::FoldMap;
-pub use fold_map::foldable_range;
+pub use fold_map::{foldable_range, is_foldable};
 use wrap_map::WrapMap;
 
 /// A row on screen: one line of the buffer, or part of one when it wraps.

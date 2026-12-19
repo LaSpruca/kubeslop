@@ -14,7 +14,7 @@ use crate::{
     DragGranularity, Editor, Mode,
     assist::Severity,
     buffer::Selection,
-    display_map::{DisplayRow, foldable_range},
+    display_map::{DisplayRow, is_foldable},
     style::EditorStyle,
 };
 
@@ -118,7 +118,7 @@ pub(crate) struct Layout {
     gutter: Pixels,
     rows: Rc<Vec<(usize, DisplayRow, ShapedLine)>>,
     line_numbers: Vec<(ScreenPoint<Pixels>, ShapedLine)>,
-    chevrons: Vec<(Bounds<Pixels>, usize, bool)>,
+    chevrons: Vec<Chevron>,
     backgrounds: Vec<PaintQuad>,
     squiggles: Vec<(ScreenPoint<Pixels>, Pixels, Hsla)>,
     ellipses: Vec<(ScreenPoint<Pixels>, ShapedLine)>,
@@ -126,6 +126,17 @@ pub(crate) struct Layout {
     thumb: Option<Bounds<Pixels>>,
     line_height: Pixels,
     text_bounds: Bounds<Pixels>,
+}
+
+/// A fold arrow in the gutter.
+#[derive(Clone)]
+struct Chevron {
+    bounds: Bounds<Pixels>,
+    /// Its own, so the pointer can change over it without the editor drawing again.
+    hitbox: Hitbox,
+    buffer_row: usize,
+    folded: bool,
+    color: Hsla,
 }
 
 impl Element for EditorElement {
@@ -188,6 +199,9 @@ impl Element for EditorElement {
             cx,
         );
         window.set_cursor_style(CursorStyle::IBeam, &layout.hitbox);
+        for chevron in &layout.chevrons {
+            window.set_cursor_style(CursorStyle::PointingHand, &chevron.hitbox);
+        }
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (origin, number) in &layout.line_numbers {
@@ -202,8 +216,8 @@ impl Element for EditorElement {
                     )
                     .ok();
             }
-            for (bounds, _, folded) in &layout.chevrons {
-                paint_chevron(*bounds, *folded, style.muted, window);
+            for chevron in &layout.chevrons {
+                paint_chevron(chevron.bounds, chevron.folded, chevron.color, window);
             }
         });
         let text_mask = ContentMask {
@@ -468,10 +482,23 @@ fn layout(
         let x = text_bounds.left() - px(24.) - number.width();
         line_numbers.push((point(x, row_origin.y), number));
         let folded = editor.display_map.is_folded(row.buffer_row);
-        if folded || (hovering_gutter && foldable_range(&editor.buffer, row.buffer_row).is_some()) {
+        if folded || is_foldable(&editor.buffer, row.buffer_row) {
             let origin = point(text_bounds.left() - px(20.), row_origin.y);
             let area = Bounds::new(origin, size(px(16.), line_height));
-            chevrons.push((area, row.buffer_row, folded));
+            // Faint until the pointer is near, so they show where folds are without crowding.
+            let color = if folded || hovering_gutter {
+                style.muted
+            } else {
+                style.muted.opacity(0.35)
+            };
+            chevrons.push(Chevron {
+                bounds: area,
+                // Rows scrolled partly out of view mustn't catch the pointer outside the editor.
+                hitbox: window.insert_hitbox(area.intersect(&bounds), HitboxBehavior::Normal),
+                buffer_row: row.buffer_row,
+                folded,
+                color,
+            });
         }
         if folded && row.last {
             let text = " ⋯".to_string();
@@ -710,10 +737,11 @@ impl EditorElement {
                         };
                         editor.scroll_drag = Some(grab);
                         editor.drag_scrollbar(position.y, thumb.size.height, cx);
-                    } else if let Some((_, row, _)) =
-                        chevrons.iter().find(|(area, ..)| area.contains(&position))
+                    } else if let Some(chevron) = chevrons
+                        .iter()
+                        .find(|chevron| chevron.bounds.contains(&position))
                     {
-                        editor.toggle_fold(*row, cx);
+                        editor.toggle_fold(chevron.buffer_row, cx);
                     } else {
                         let whole_line = gutter > px(0.) && position.x < bounds.left() + gutter;
                         editor.mouse_down(event, whole_line, cx);
