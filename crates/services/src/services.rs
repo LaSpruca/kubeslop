@@ -3,6 +3,7 @@
 mod actions;
 mod cluster;
 mod forwards;
+mod helm;
 mod json_path;
 mod node_shell;
 mod project;
@@ -325,9 +326,17 @@ impl KubeServices {
                     contexts.iter().map(|known| known.info.clone()).collect(),
                 ))
             }
-            Request::Discover { context } => Ok(Response::Kinds(
-                self.cluster(&context)?.discover().await?.to_vec(),
-            )),
+            Request::Discover { context } => {
+                let mut kinds = self.cluster(&context)?.discover().await?.to_vec();
+                // Helm keeps its releases in Secrets.
+                if kinds.iter().any(|kind| kind.id.is("", "secrets")) {
+                    kinds.push(helm::kind());
+                }
+                Ok(Response::Kinds(kinds))
+            }
+            Request::HelmRelease { object } => Ok(Response::HelmRelease(Box::new(
+                helm::release(&*self.cluster(&object.context)?, &object).await?,
+            ))),
             Request::GetObject { object } => Ok(Response::Object(Box::new(
                 get(&*self.cluster(&object.context)?, &object).await?,
             ))),
@@ -706,6 +715,10 @@ impl Services for KubeServices {
             Topic::Connection { .. } => self.stream_latest(cluster, |cluster, events| async move {
                 cluster.monitor(events).await
             }),
+            Topic::Resources(query) if query.kind.is_helm_release() => self
+                .stream_latest(cluster, move |cluster, events| {
+                    helm::releases(cluster, query.clone(), events)
+                }),
             Topic::Resources(query) => self.stream_latest(cluster, move |cluster, events| {
                 watch::subscribe(cluster, query.clone(), events)
             }),

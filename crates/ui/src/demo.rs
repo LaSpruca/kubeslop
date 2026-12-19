@@ -137,6 +137,14 @@ const KINDS: &[DemoKind] = &[
     kind("", "v1", "configmaps", "ConfigMap", true, &["Keys"]),
     kind("", "v1", "secrets", "Secret", true, &["Type", "Keys"]),
     kind(
+        "helm.sh",
+        "v3",
+        "releases",
+        "HelmRelease",
+        true,
+        &["Chart", "Version", "App version", "Revision"],
+    ),
+    kind(
         "",
         "v1",
         "persistentvolumeclaims",
@@ -198,6 +206,195 @@ const CONTEXTS: &[(&str, &str, &str, u32)] = &[
     ("homelab-k3s", "~/.kube/homelab.yaml", "v1.32.6+k3s1", 3),
     ("office-lab", "~/.kube/homelab.yaml", "", 0),
 ];
+
+/// Release, namespace, chart, chart version, app version, revision, status, and what it made.
+type DemoRelease = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    u32,
+    &'static str,
+    &'static [(&'static str, &'static str, &'static str)],
+);
+
+const RELEASES: &[DemoRelease] = &[
+    (
+        "prometheus",
+        "monitoring",
+        "kube-prometheus-stack",
+        "79.1.0",
+        "v0.86.1",
+        14,
+        "deployed",
+        &[
+            ("apps", "statefulsets", "prometheus"),
+            ("apps", "daemonsets", "node-exporter"),
+        ],
+    ),
+    (
+        "grafana",
+        "monitoring",
+        "grafana",
+        "10.1.4",
+        "12.2.1",
+        6,
+        "deployed",
+        &[("apps", "deployments", "grafana")],
+    ),
+    (
+        "cert-manager",
+        "cert-manager",
+        "cert-manager",
+        "v1.19.1",
+        "v1.19.1",
+        3,
+        "deployed",
+        &[("apps", "deployments", "cert-manager")],
+    ),
+    (
+        "redis",
+        "data",
+        "redis",
+        "23.2.1",
+        "8.2.2",
+        2,
+        "failed",
+        &[("apps", "statefulsets", "redis")],
+    ),
+];
+
+fn release_status(status: &str) -> Status {
+    match status {
+        "deployed" => Status::new(Tone::Good, "Deployed"),
+        "failed" => Status::new(Tone::Error, "Failed"),
+        _ => Status::new(Tone::Neutral, "Superseded"),
+    }
+}
+
+fn release_rows(context: &ContextId) -> Vec<Arc<Row>> {
+    let seed = i64::from(hash(&context.0) % 50);
+    RELEASES
+        .iter()
+        .enumerate()
+        .map(
+            |(index, (name, namespace, chart, version, app, revision, status, _))| {
+                Arc::new(Row {
+                    uid: format!("helm:{namespace}/{name}").into(),
+                    object: ObjectRef {
+                        context: context.clone(),
+                        kind: KindId::helm_release(),
+                        kind_name: "HelmRelease".into(),
+                        namespace: (*namespace).into(),
+                        name: (*name).into(),
+                    },
+                    status: release_status(status),
+                    created: now() - 3600 * (5 + 31 * index as i64 + seed),
+                    pods: None,
+                    system: false,
+                    cells: vec![
+                        (*chart).into(),
+                        (*version).into(),
+                        (*app).into(),
+                        revision.to_string(),
+                    ],
+                })
+            },
+        )
+        .collect()
+}
+
+fn release_detail(object: &ObjectRef) -> Result<Response, ServiceError> {
+    let Some((name, namespace, chart, version, app, revision, status, made)) = RELEASES
+        .iter()
+        .find(|release| release.0 == &*object.name && release.1 == &*object.namespace)
+    else {
+        return Err(ServiceError::new(
+            ErrorKind::NotFound,
+            "This release no longer exists.",
+        ));
+    };
+    let updated = now() - 3600 * 5;
+    let resources = made
+        .iter()
+        .filter_map(|(group, plural, made)| {
+            let kind = KINDS
+                .iter()
+                .find(|kind| kind.group == *group && kind.plural == *plural)?;
+            Some(ObjectRef {
+                context: object.context.clone(),
+                kind: kind.id(),
+                kind_name: kind.name.into(),
+                namespace: (*namespace).into(),
+                name: (*made).into(),
+            })
+        })
+        .collect();
+    let manifest = made
+        .iter()
+        .map(|(group, plural, made)| {
+            let kind = KINDS
+                .iter()
+                .find(|kind| kind.group == *group && kind.plural == *plural)
+                .map_or("Deployment", |kind| kind.name);
+            format!(
+                "---\n# Source: {chart}/templates/{plural}.yaml\napiVersion: {group}/v1\nkind: {kind}\nmetadata:\n  name: {made}\n  namespace: {namespace}\n  labels:\n    app.kubernetes.io/instance: {name}\n    app.kubernetes.io/managed-by: Helm\n"
+            )
+        })
+        .collect();
+    let history = (revision.saturating_sub(9).max(1)..=*revision)
+        .rev()
+        .map(|number| {
+            let latest = number == *revision;
+            let (status, description) = match (latest, *status) {
+                (true, "failed") => (
+                    "failed",
+                    "Upgrade \"redis\" failed: timed out waiting for the condition",
+                ),
+                (true, _) => ("deployed", "Upgrade complete"),
+                (false, "failed") if number + 1 == *revision => ("deployed", "Upgrade complete"),
+                _ => (
+                    "superseded",
+                    if number == 1 {
+                        "Install complete"
+                    } else {
+                        "Upgrade complete"
+                    },
+                ),
+            };
+            HelmRevision {
+                revision: number,
+                status: release_status(status),
+                chart: format!("{chart}-{version}"),
+                app_version: (*app).into(),
+                updated: Some(updated - i64::from(revision - number) * 86_400 * 3),
+                description: description.into(),
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(Response::HelmRelease(Box::new(HelmRelease {
+        revision: *revision,
+        status: release_status(status),
+        chart: (*chart).into(),
+        chart_version: (*version).into(),
+        app_version: (*app).into(),
+        description: history[0].description.clone(),
+        first_deployed: Some(updated - i64::from(*revision) * 86_400 * 3),
+        last_deployed: Some(updated),
+        notes: format!(
+            "{chart} has been installed in {namespace}.\n\nCheck its pods with:\n  kubectl --namespace {namespace} get pods -l app.kubernetes.io/instance={name}\n"
+        ),
+        values: "replicaCount: 2\nresources:\n  requests:\n    cpu: 250m\n    memory: 256Mi\n"
+            .to_string(),
+        all_values: format!(
+            "image:\n  pullPolicy: IfNotPresent\n  tag: {app}\nreplicaCount: 2\nresources:\n  requests:\n    cpu: 250m\n    memory: 256Mi\nservice:\n  port: 80\n  type: ClusterIP\n"
+        ),
+        manifest,
+        resources,
+        history,
+    })))
+}
 
 /// Name, plural, namespace, pods wanted.
 const APPS: &[(&str, &str, &str, u32)] = &[
@@ -1209,6 +1406,13 @@ impl DemoServices {
     }
 
     fn resources(&self, query: ResourceQuery) -> EventStream {
+        if query.kind.is_helm_release() {
+            let snapshot = Event::Snapshot {
+                columns: columns(&query.kind.plural),
+                rows: release_rows(&query.context),
+            };
+            return stream::iter([snapshot]).chain(stream::pending()).boxed();
+        }
         let first = lock(&self.state).matches(&query);
         let snapshot = Event::Snapshot {
             columns: columns(&query.kind.plural),
@@ -1482,6 +1686,7 @@ fn answer(state: &mut State, request: Request) -> Result<Response, ServiceError>
             // Pretended on the desktop; a browser has no ports to offer.
             port_forward: !cfg!(target_family = "wasm"),
         })),
+        Request::HelmRelease { object } => release_detail(&object),
         Request::StartPortForward(spec) => state.start_forward(spec),
         Request::StopPortForward { id } => {
             let before = state.forwards.len();

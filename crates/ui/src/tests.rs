@@ -1650,6 +1650,49 @@ fn the_theme_follows_the_system_until_one_is_chosen(cx: &mut TestAppContext) {
     drop(view);
 }
 
+#[gpui::test]
+fn helm_releases_are_listed_and_opened(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let releases = Destination::List(ListKey::kind("helm.sh", "releases"));
+    cx.update(|window, cx| shell::navigate(releases, false, window, cx));
+    settle(cx);
+    assert_eq!(panes(cx), [["Releases"]]);
+    let names = shown(cx);
+    for name in ["prometheus", "grafana", "cert-manager", "redis"] {
+        assert!(
+            names.iter().any(|shown| shown == name),
+            "{name} in {names:?}"
+        );
+    }
+
+    click_row("row grafana", cx);
+    let view = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view()
+            .downcast::<crate::views::helm_release_view::HelmReleaseView>()
+            .expect("the release opens in a view of its own")
+    });
+    assert_eq!(panes(cx), [vec!["Releases"], vec!["grafana"]]);
+    let release = view.read_with(cx, |view, _| view.release().cloned().expect("it was read"));
+    assert_eq!(release.chart, "grafana");
+    assert_eq!(release.history[0].revision, release.revision);
+    let made = release.resources[0].clone();
+    assert_eq!((&*made.kind_name, &*made.name), ("Deployment", "grafana"));
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.select(crate::views::helm_release_view::Tab::Values, window, cx)
+        })
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("page tab Values").is_some());
+
+    // What it made opens as any object does.
+    cx.update(|window, cx| shell::show_object(made.clone(), window, cx));
+    settle(cx);
+    assert_eq!(active_object(cx), made);
+}
+
 /// Reading a view while it is being updated panics, and only real input finds where that happens.
 #[gpui::test]
 #[ignore = "takes a minute"]

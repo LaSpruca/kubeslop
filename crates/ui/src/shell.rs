@@ -23,6 +23,7 @@ use crate::{
         clusters::{self, Clusters},
         create_view, data_view,
         filter_bar::{Filter, Filters},
+        helm_release_view::{self, HelmReleaseView},
         logs_view,
         notifications::{CloseDrawer, NotificationDrawer},
         object_view::{self, ObjectView},
@@ -133,6 +134,10 @@ pub fn open_object(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Entity<ObjectView>> {
+    if object.kind.is_helm_release() {
+        open_release(object, None, window, cx);
+        return None;
+    }
     let workspace = self::workspace(cx);
     let key = object_view::key(&object);
     workspace.update(cx, |workspace, cx| {
@@ -154,12 +159,26 @@ pub fn show_object(object: ObjectRef, window: &mut Window, cx: &mut App) {
 /// Like `show_object`, for something picked from a list, which stays in view.
 pub fn show_object_beside(list: EntityId, object: ObjectRef, window: &mut Window, cx: &mut App) {
     window.defer(cx, move |window, cx| {
+        if object.kind.is_helm_release() {
+            return open_release(object, Some(list), window, cx);
+        }
         let key = object_view::key(&object);
         workspace(cx).update(cx, |workspace, cx| {
             workspace.open_beside(list, &key, window, cx, |window, cx| {
                 cx.new(|cx| ObjectView::new(object, window, cx))
             })
         });
+    });
+}
+
+/// A Helm release has a view of its own, as it isn't an object the cluster serves.
+fn open_release(object: ObjectRef, beside: Option<EntityId>, window: &mut Window, cx: &mut App) {
+    let key = helm_release_view::key(&object);
+    let build =
+        |window: &mut Window, cx: &mut App| cx.new(|cx| HelmReleaseView::new(object, window, cx));
+    workspace(cx).update(cx, |workspace, cx| match beside {
+        Some(list) => workspace.open_beside(list, &key, window, cx, build),
+        None => workspace.open(&key, window, cx, build),
     });
 }
 

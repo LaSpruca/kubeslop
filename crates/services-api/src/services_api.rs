@@ -29,6 +29,10 @@ pub type ServicesHandle = Arc<dyn Services>;
 pub enum Request {
     /// What this backend will allow, so the UI can hide what can't work.
     Capabilities,
+    /// A Helm release in full: its values, manifest, notes and history.
+    HelmRelease {
+        object: ObjectRef,
+    },
     ListContexts,
     /// Every kind the cluster serves, custom resources included.
     Discover {
@@ -115,6 +119,7 @@ pub enum Response {
     Schema(Arc<serde_json::Value>),
     Applied(Box<ObjectDetail>),
     PortForward(PortForward),
+    HelmRelease(Box<HelmRelease>),
 }
 
 /// Something that keeps changing.

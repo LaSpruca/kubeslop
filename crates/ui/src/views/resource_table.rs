@@ -114,7 +114,8 @@ impl ResourceTable {
     /// A button for making a new object of the kind listed, where changes are allowed. On a list
     /// of several kinds it asks which.
     fn render_create(&self, cx: &mut Context<Self>) -> Option<Button> {
-        if !AppState::get(cx).capabilities.read(cx).edit {
+        let helm = matches!(&self.key, ListKey::Kind { group, plural } if services_api::KindId::new(group, "", plural).is_helm_release());
+        if !AppState::get(cx).capabilities.read(cx).edit || helm {
             return None;
         }
         let kinds = match &self.key {
@@ -398,6 +399,11 @@ impl ResourceTable {
     }
 
     fn confirm_delete(&self, entries: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) {
+        // Uninstalling a release is Helm's to do: deleting what it made would leave its record.
+        let entries: Vec<_> = entries
+            .into_iter()
+            .filter(|entry| !entry.row.object.kind.is_helm_release())
+            .collect();
         if entries.is_empty() || self.deleting || !can_edit(cx) {
             return;
         }
@@ -640,7 +646,7 @@ impl ResourceTable {
                 bar.update(cx, |bar, cx| bar.set_namespaces(only, cx))
             }));
         }
-        if can_edit(cx) {
+        if can_edit(cx) && !object.kind.is_helm_release() {
             let entry = entry.clone();
             items.push(MenuItem::Separator);
             items.push(

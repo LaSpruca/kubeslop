@@ -98,6 +98,11 @@ const SECTIONS: &[Section] = &[
         ],
     ),
     (
+        "Helm",
+        IconName::Helm,
+        &[("Releases", "helm.sh", "releases")],
+    ),
+    (
         "Access control",
         IconName::AccessControl,
         &[

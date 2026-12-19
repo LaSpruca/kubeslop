@@ -19,6 +19,9 @@ A Kubernetes client for your desktop or your browser. It is written in Rust with
   reach back a week; kubeslop finds it through the API server, and you can name it per context
   as `"prometheus": "namespace/service:port"` in the settings file, or `"off"`. Without it, the
   metrics server's readings are recorded while you watch.
+- Lists Helm releases across clusters, with their values, manifest, notes, history and what
+  they made. It reads the Secrets Helm keeps them in, so `helm` needn't be installed. It doesn't
+  install, upgrade, roll back or uninstall them.
 - Edits YAML and shows you the changes before applying them.
 - Scales, restarts and deletes, also several objects at a time. Drains nodes and runs CronJobs
   on demand.

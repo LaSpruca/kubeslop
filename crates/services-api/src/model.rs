@@ -135,6 +135,16 @@ impl KindId {
         )
     }
 
+    /// Helm releases, read from the Secrets Helm keeps them in. No cluster serves this kind:
+    /// the backend makes it up wherever Secrets can be read.
+    pub fn helm_release() -> Self {
+        Self::new("helm.sh", "v3", "releases")
+    }
+
+    pub fn is_helm_release(&self) -> bool {
+        self.is("helm.sh", "releases")
+    }
+
     /// Whether a run can be started by hand.
     pub fn triggerable(&self) -> bool {
         self.is("batch", "cronjobs")
@@ -346,4 +356,39 @@ pub struct Sample {
     pub cpu: f64,
     /// Bytes.
     pub memory: f64,
+}
+
+/// A Helm release as of its latest revision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HelmRelease {
+    pub revision: u32,
+    pub status: Status,
+    pub chart: String,
+    pub chart_version: String,
+    pub app_version: String,
+    /// What Helm said it did, such as "Upgrade complete".
+    pub description: String,
+    /// Seconds since the Unix epoch.
+    pub first_deployed: Option<i64>,
+    pub last_deployed: Option<i64>,
+    pub notes: String,
+    /// The values given at install or upgrade, as YAML.
+    pub values: String,
+    /// Those over the chart's defaults, as the templates saw them.
+    pub all_values: String,
+    pub manifest: String,
+    /// What the manifest made, as far as this cluster serves the kinds.
+    pub resources: Vec<ObjectRef>,
+    /// Newest first.
+    pub history: Vec<HelmRevision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HelmRevision {
+    pub revision: u32,
+    pub status: Status,
+    pub chart: String,
+    pub app_version: String,
+    pub updated: Option<i64>,
+    pub description: String,
 }

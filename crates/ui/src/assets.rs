@@ -69,6 +69,7 @@ icons! {
     Folder => "folder",
     Globe => "globe",
     Grip => "grip",
+    Helm => "helm",
     Laptop => "laptop",
     Moon => "moon",
     More => "more",

@@ -1170,7 +1170,9 @@ pub fn open(
 
 #[doc(hidden)]
 pub fn kinds_to_create(list_is_workloads: bool, cx: &App) -> Vec<Kind> {
-    let kinds = shell::kinds(cx);
+    let mut kinds = shell::kinds(cx);
+    // Releases are made by Helm, not written by hand.
+    kinds.retain(|kind| !kind.id.is_helm_release());
     if !list_is_workloads {
         return kinds;
     }
