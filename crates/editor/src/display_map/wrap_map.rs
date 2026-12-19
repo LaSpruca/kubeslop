@@ -93,6 +93,8 @@ impl WrapMap {
 /// Approximate: East Asian text and emoji are usually two cells wide.
 fn wide_cells(character: char) -> usize {
     match character as u32 {
+        // At most this wide, depending on where the tab stop falls.
+        0x09 => crate::language::TAB_WIDTH,
         0x300..=0x36f | 0x200b..=0x200f | 0xfe00..=0xfe0f => 0,
         0x1100..=0x115f | 0x2e80..=0xa4cf | 0xac00..=0xd7a3 | 0xf900..=0xfaff => 2,
         0xfe30..=0xfe6f | 0xff00..=0xff60 | 0x1f300..=0x1faff | 0x20000..=0x3fffd => 2,

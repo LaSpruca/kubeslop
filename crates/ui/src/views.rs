@@ -1,9 +1,11 @@
 pub mod clusters;
+pub mod data_view;
 pub mod filter_bar;
 pub mod logs_view;
 pub mod notifications;
 pub mod object_view;
 pub mod resource_table;
+mod review;
 pub mod sidebar;
 pub mod terminal_view;
 pub mod usage_charts;

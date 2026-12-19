@@ -38,6 +38,8 @@ pub struct Settings {
     /// Sidebar folders the user closed, and custom resource groups they opened.
     pub toggled_folders: BTreeSet<String>,
     pub sidebar_width: Option<f32>,
+    /// The list of keys beside a ConfigMap's or Secret's values.
+    pub data_keys_width: Option<f32>,
     pub contexts_height: Option<f32>,
     pub kubeconfigs: Vec<PathBuf>,
 }

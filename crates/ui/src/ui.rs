@@ -4,6 +4,7 @@
 mod ansi;
 pub mod assets;
 pub mod components;
+mod config_data;
 pub mod demo;
 pub mod nav;
 pub mod overlays;

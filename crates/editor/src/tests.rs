@@ -218,3 +218,71 @@ fn find_steps_through_matches(cx: &mut TestAppContext) {
     assert_eq!(selected(cx), 0..4);
     editor.read_with(cx, |editor, _| assert!(editor.find.is_none()));
 }
+
+fn open_code<'a>(
+    text: &str,
+    language: crate::Language,
+    cx: &'a mut TestAppContext,
+) -> (gpui::Entity<Editor>, &'a mut VisualTestContext) {
+    let (editor, cx) = open(text, cx);
+    editor.update(cx, |editor, cx| editor.set_language(language, cx));
+    cx.run_until_parked();
+    (editor, cx)
+}
+
+#[gpui::test]
+fn tabs_are_kept_and_drawn_to_the_next_stop(cx: &mut TestAppContext) {
+    let (editor, cx) = open_code("a\tbc\n\tc", crate::Language::Shell, cx);
+    let (before, after, next_line) = editor.read_with(cx, |editor, _| {
+        let positions = editor.positions.as_ref().unwrap();
+        (
+            positions.caret_bounds(editor, 1).unwrap(),
+            positions.caret_bounds(editor, 2).unwrap(),
+            positions.caret_bounds(editor, 6).unwrap(),
+        )
+    });
+    // `a` takes one cell and the tab the other three up to the stop at four.
+    let cell = (after.left() - before.left()) / 3.;
+    assert!(cell > px(4.), "the tab is wider than one cell");
+    assert_eq!(
+        next_line.left() - after.left(),
+        px(0.),
+        "both stop at four cells"
+    );
+    cx.simulate_click(after.center(), Modifiers::none());
+    editor.read_with(cx, |editor, _| assert_eq!(editor.caret(), 2));
+    // Clicking on the left part of a tab puts the caret before it.
+    let early = point(before.left() + cell * 0.4, before.center().y);
+    cx.simulate_click(early, Modifiers::none());
+    editor.read_with(cx, |editor, _| assert_eq!(editor.caret(), 1));
+
+    editor.update(cx, |editor, cx| editor.go_to(7..7, cx));
+    cx.simulate_input("\tx");
+    assert_eq!(
+        text(&editor, cx),
+        "a\tbc\n\tc\tx",
+        "tabs stay tabs outside YAML"
+    );
+    cx.simulate_keystrokes("enter tab");
+    assert_eq!(
+        text(&editor, cx),
+        "a\tbc\n\tc\tx\n\t\t",
+        "indenting follows the file"
+    );
+}
+
+#[gpui::test]
+fn comments_follow_the_language(cx: &mut TestAppContext) {
+    let (editor, cx) = open_code("a = 1", crate::Language::Ini, cx);
+    cx.simulate_keystrokes("secondary-/");
+    assert_eq!(text(&editor, cx), "; a = 1");
+    cx.simulate_keystrokes("secondary-/");
+    assert_eq!(text(&editor, cx), "a = 1");
+}
+
+#[gpui::test]
+fn json_has_no_comments(cx: &mut TestAppContext) {
+    let (editor, cx) = open_code("{\"a\": 1}", crate::Language::Json, cx);
+    cx.simulate_keystrokes("secondary-/");
+    assert_eq!(text(&editor, cx), "{\"a\": 1}");
+}

@@ -143,6 +143,16 @@ fn main() -> anyhow::Result<()> {
         screens.show_tab(object("deployments", "apps", "Deployment", "checkout"), tab)?;
         screens.save(&format!("object-{}", tab.to_lowercase()))?;
     }
+    let config = object("configmaps", "", "ConfigMap", "checkout-config");
+    screens.show_tab(config.clone(), "Data")?;
+    screens.save("object-data")?;
+    screens.act(|window, cx| {
+        let data = shell::open_object(config, window, cx).and_then(|view| view.read(cx).data());
+        if let Some(data) = data {
+            data.update(cx, |data, cx| data.select_key("entrypoint.sh", window, cx));
+        }
+    })?;
+    screens.save("object-data-shell")?;
     let pod = screens.first_pod("checkout")?;
     screens.show_tab(pod, "Shell")?;
     screens.save("object-shell")?;

@@ -1,11 +1,12 @@
-//! A code editor for YAML, and the text field used everywhere else.
+//! A code editor for YAML and other configuration files, and the text field used everywhere else.
 //!
 //! Text flows one way through the layers: [`Buffer`] holds it, `syntax` parses it, `display_map`
 //! decides which rows it occupies, [`Editor`] turns input into edits, and `element` draws the
-//! visible rows. Language knowledge arrives through the traits in [`assist`], so nothing here
-//! knows about Kubernetes.
+//! visible rows. Knowledge of particular documents arrives through the traits in [`assist`], so
+//! nothing here knows about Kubernetes.
 
 mod actions;
+mod apache;
 pub mod assist;
 mod buffer;
 mod display_map;
@@ -13,6 +14,7 @@ mod element;
 mod find;
 mod input;
 mod keymap;
+mod language;
 mod popover;
 mod style;
 mod syntax;
@@ -34,6 +36,7 @@ use display_map::DisplayMap;
 use element::{EditorElement, PositionMap};
 use find::FindState;
 pub use keymap::{bind, bind_keys};
+pub use language::Language;
 pub use style::{EditorStyle, SyntaxColors};
 use syntax::Syntax;
 
@@ -55,6 +58,7 @@ pub struct Editor {
     mode: Mode,
     focus_handle: FocusHandle,
     buffer: Buffer,
+    language: Language,
     syntax: Syntax,
     parse: Option<Task<()>>,
     display_map: DisplayMap,
@@ -110,7 +114,18 @@ impl Editor {
     }
 
     pub fn yaml(text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new(Mode::Full, text, window, cx)
+        Self::code(text, Language::Yaml, window, cx)
+    }
+
+    pub fn code(
+        text: &str,
+        language: Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut editor = Self::new(Mode::Full, text, window, cx);
+        editor.set_language(language, cx);
+        editor
     }
 
     fn new(mode: Mode, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -134,6 +149,7 @@ impl Editor {
             mode,
             focus_handle,
             buffer,
+            language: Language::Yaml,
             syntax: Syntax::default(),
             parse: None,
             display_map,
@@ -185,6 +201,23 @@ impl Editor {
         self.selection.head
     }
 
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    /// Changes how the text is coloured, folded, commented and indented. The text stays as it is.
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        if self.language == language {
+            return;
+        }
+        self.language = language;
+        self.syntax = Syntax::new(language);
+        self.parse = None;
+        self.display_map.unfold_all();
+        self.reparse(cx);
+        cx.notify();
+    }
+
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
         self.read_only = read_only;
         cx.notify();
@@ -209,7 +242,7 @@ impl Editor {
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.buffer = Buffer::new(text);
         self.display_map = DisplayMap::new(&self.buffer, None);
-        self.syntax = Syntax::default();
+        self.syntax = Syntax::new(self.language);
         self.parse = None;
         self.marked = None;
         self.diagnostics.clear();
@@ -244,7 +277,11 @@ impl Editor {
         }
         let text = match self.mode {
             Mode::SingleLine => text.replace(['\n', '\r'], " "),
-            Mode::Full => text.replace("\r\n", "\n").replace('\t', "  "),
+            // YAML can't be indented with tabs; other files keep theirs, as a Makefile must.
+            Mode::Full if self.language == Language::Yaml => {
+                text.replace("\r\n", "\n").replace('\t', "  ")
+            }
+            Mode::Full => text.replace("\r\n", "\n"),
         };
         let after = Selection::caret(range.start + text.len());
         let edit = self

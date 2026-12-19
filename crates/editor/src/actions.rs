@@ -3,7 +3,7 @@ use std::ops::Range;
 use gpui::{ClipboardItem, Context, Div, InteractiveElement, Window, actions};
 
 use crate::{
-    Editor, Mode,
+    Editor, Language, Mode,
     buffer::{Point, Selection},
     display_map::foldable_range,
 };
@@ -309,7 +309,8 @@ impl Editor {
         let point = self.buffer.point(range.start);
         let line = self.buffer.row_text(point.row);
         let before = &line[..point.column];
-        self.edit(range, &format!("\n{}", next_indent(before)), false, cx);
+        let indent = next_indent(before, self.language, &self.indent_unit());
+        self.edit(range, &format!("\n{indent}"), false, cx);
     }
 
     fn indent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -318,15 +319,21 @@ impl Editor {
         } else if self.mode == Mode::SingleLine || self.read_only {
             window.focus_next(cx);
         } else if self.selection.is_empty() {
+            let unit = self.indent_unit();
             let column = self.buffer.point(self.selection.head).column;
-            let spaces = if column.is_multiple_of(2) { "  " } else { " " };
-            self.edit(self.selection.range(), spaces, true, cx);
+            // Spaces reach the next multiple of the unit, so a column of values lines up.
+            let text = match unit.len() {
+                _ if unit == "\t" => unit,
+                width => " ".repeat(width - column % width),
+            };
+            self.edit(self.selection.range(), &text, true, cx);
         } else {
+            let unit = self.indent_unit();
             self.edit_rows(cx, |line| {
                 if line.is_empty() {
                     String::new()
                 } else {
-                    format!("  {line}")
+                    format!("{unit}{line}")
                 }
             });
         }
@@ -337,22 +344,46 @@ impl Editor {
             window.focus_prev(cx);
             return;
         }
+        let width = self.indent_unit().len();
         self.edit_rows(cx, |line| {
-            let spaces = line.bytes().take(2).take_while(|b| *b == b' ').count();
+            if let Some(rest) = line.strip_prefix('\t') {
+                return rest.to_string();
+            }
+            let spaces = line.bytes().take(width).take_while(|b| *b == b' ').count();
             line[spaces..].to_string()
         });
     }
 
-    fn toggle_comment(&mut self, cx: &mut Context<Self>) {
-        if self.mode == Mode::SingleLine {
-            return;
+    /// What one level of indentation is in this text: a tab where lines are indented with tabs,
+    /// otherwise as many spaces as the shallowest indented line uses. YAML always uses two.
+    pub(crate) fn indent_unit(&self) -> String {
+        if self.language == Language::Yaml {
+            return "  ".into();
         }
+        let mut narrowest: Option<usize> = None;
+        for row in 0..self.buffer.row_count().min(500) {
+            let line = self.buffer.row_text(row);
+            if line.starts_with('\t') {
+                return "\t".into();
+            }
+            let spaces = line.len() - line.trim_start_matches(' ').len();
+            if spaces > 0 && spaces < line.len() {
+                narrowest = Some(narrowest.map_or(spaces, |narrowest| narrowest.min(spaces)));
+            }
+        }
+        " ".repeat(narrowest.unwrap_or(2).clamp(2, 8))
+    }
+
+    fn toggle_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(prefix) = self.language.comment().filter(|_| self.mode == Mode::Full) else {
+            return;
+        };
         let lines: Vec<_> = self
             .selected_rows()
             .map(|row| self.buffer.row_text(row))
             .collect();
         let filled = || lines.iter().filter(|line| !line.trim().is_empty());
-        let all_commented = filled().all(|line| line.trim_start().starts_with('#'));
+        let all_commented = filled().all(|line| line.trim_start().starts_with(prefix));
         // Comment at the shallowest indentation so the block keeps its shape.
         let indent = filled()
             .map(|line| line.len() - line.trim_start().len())
@@ -363,13 +394,11 @@ impl Editor {
                 line.to_string()
             } else if all_commented {
                 let (space, rest) = line.split_at(line.len() - line.trim_start().len());
-                let rest = rest
-                    .strip_prefix("# ")
-                    .or(rest.strip_prefix('#'))
-                    .unwrap_or(rest);
+                let rest = rest.strip_prefix(prefix).unwrap_or(rest);
+                let rest = rest.strip_prefix(' ').unwrap_or(rest);
                 format!("{space}{rest}")
             } else {
-                format!("{}# {}", &line[..indent], &line[indent..])
+                format!("{}{prefix} {}", &line[..indent], &line[indent..])
             }
         });
     }
@@ -524,7 +553,7 @@ impl Editor {
     pub(crate) fn toggle_fold(&mut self, row: usize, cx: &mut Context<Self>) {
         if self.display_map.is_folded(row) {
             self.display_map.unfold(row);
-        } else if let Some(rows) = foldable_range(&self.buffer, row) {
+        } else if let Some(rows) = foldable_range(&self.buffer, row, self.language) {
             self.fold_rows(rows);
         }
         cx.notify();
@@ -547,7 +576,7 @@ impl Editor {
         let rows = (0..=caret)
             .rev()
             .filter(|row| !self.display_map.is_folded(*row))
-            .filter_map(|row| foldable_range(&self.buffer, row))
+            .filter_map(|row| foldable_range(&self.buffer, row, self.language))
             .find(|rows| rows.end >= caret);
         if let Some(rows) = rows {
             self.fold_rows(rows);
@@ -558,7 +587,7 @@ impl Editor {
     fn fold_all(&mut self, cx: &mut Context<Self>) {
         let mut row = 0;
         while row < self.buffer.row_count() {
-            row = match foldable_range(&self.buffer, row) {
+            row = match foldable_range(&self.buffer, row, self.language) {
                 Some(rows) => {
                     let next = rows.end + 1;
                     self.fold_rows(rows);
@@ -584,39 +613,93 @@ impl Editor {
     }
 }
 
-/// The indentation for a line that follows `before`.
-fn next_indent(before: &str) -> String {
-    let trimmed = before.trim_start_matches(' ');
-    let mut indent = before.len() - trimmed.len();
+/// The indentation for a line that follows `before`: the same as that line's, and one level more
+/// after whatever opens a block in the language.
+fn next_indent(before: &str, language: Language, unit: &str) -> String {
+    let trimmed = before.trim_start_matches([' ', '\t']);
+    let mut indent = before[..before.len() - trimmed.len()].to_string();
     let content = trimmed.trim_end();
-    if content.starts_with('#') {
-        return " ".repeat(indent);
+    if language
+        .comment()
+        .is_some_and(|prefix| content.starts_with(prefix))
+    {
+        return indent;
     }
-    let mut rest = trimmed;
-    // Keys after a dash line up with the first key.
-    while let Some(item) = rest.strip_prefix("- ") {
-        indent += 2;
-        rest = item;
+    let opens_block = match language {
+        Language::Yaml => {
+            let mut rest = trimmed;
+            // Keys after a dash line up with the first key.
+            while let Some(item) = rest.strip_prefix("- ") {
+                indent.push_str("  ");
+                rest = item;
+            }
+            content.ends_with(':')
+                || content.ends_with(": |")
+                || content.ends_with(": >")
+                || content.ends_with(": |-")
+                || content.ends_with(": >-")
+        }
+        Language::Shell => {
+            content.ends_with(['{', '(', '['])
+                || [" then", " do", "else", " in"]
+                    .iter()
+                    .any(|word| content.ends_with(word))
+                || matches!(content, "then" | "do")
+        }
+        Language::Apache => {
+            content.starts_with('<') && !content.starts_with("</") && content.ends_with('>')
+        }
+        _ if language.has_braces() => content.ends_with(['{', '[', '(']),
+        _ => content.ends_with(['{', '[']) && !content.starts_with('['),
+    };
+    if opens_block && language != Language::Yaml {
+        indent.push_str(unit);
+    } else if opens_block {
+        indent.push_str("  ");
     }
-    let opens_block = content.ends_with(':')
-        || content.ends_with(": |")
-        || content.ends_with(": >")
-        || content.ends_with(": |-")
-        || content.ends_with(": >-");
-    " ".repeat(indent + if opens_block { 2 } else { 0 })
+    indent
 }
 
 #[cfg(test)]
 mod tests {
     use super::next_indent;
+    use crate::Language;
 
     #[test]
     fn indents_after_yaml_structure() {
-        assert_eq!(next_indent("spec:"), "  ");
-        assert_eq!(next_indent("  - name: web"), "    ");
-        assert_eq!(next_indent("  - env:"), "      ");
-        assert_eq!(next_indent("  image: nginx"), "  ");
-        assert_eq!(next_indent("  run: |"), "    ");
-        assert_eq!(next_indent("  # note:"), "  ");
+        let yaml = |before| next_indent(before, Language::Yaml, "  ");
+        assert_eq!(yaml("spec:"), "  ");
+        assert_eq!(yaml("  - name: web"), "    ");
+        assert_eq!(yaml("  - env:"), "      ");
+        assert_eq!(yaml("  image: nginx"), "  ");
+        assert_eq!(yaml("  run: |"), "    ");
+        assert_eq!(yaml("  # note:"), "  ");
+    }
+
+    #[test]
+    fn indents_after_brackets_and_blocks() {
+        assert_eq!(next_indent("\tserver {", Language::Nginx, "\t"), "\t\t");
+        assert_eq!(
+            next_indent("    listen 80;", Language::Nginx, "    "),
+            "    "
+        );
+        assert_eq!(next_indent("{", Language::Json, "  "), "  ");
+        assert_eq!(
+            next_indent("if [ -n \"$A\" ]; then", Language::Shell, "  "),
+            "  "
+        );
+        assert_eq!(
+            next_indent("  for a in b; do", Language::Shell, "  "),
+            "    "
+        );
+        assert_eq!(next_indent("[server]", Language::Toml, "  "), "");
+        assert_eq!(next_indent("ports = [", Language::Toml, "  "), "  ");
+        assert_eq!(next_indent("key:", Language::Ini, "  "), "");
+        assert_eq!(next_indent("<IfModule a>", Language::Apache, "  "), "  ");
+        assert_eq!(
+            next_indent("  RewriteEngine On", Language::Apache, "  "),
+            "  "
+        );
+        assert_eq!(next_indent("function a() {", Language::Php, "    "), "    ");
     }
 }

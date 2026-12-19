@@ -1,14 +1,17 @@
-//! Keeps a YAML syntax tree in step with the buffer.
+//! Keeps a syntax tree in step with the buffer.
 
 use std::{ops::Range, sync::LazyLock};
 
 use ropey::Rope;
 use tree_sitter::{
-    InputEdit, Language, Node, ParseOptions, Parser, Query, QueryCursor, StreamingIterator as _,
+    InputEdit, Node, ParseOptions, Parser, Query, QueryCursor, StreamingIterator as _,
     TextProvider, Tree,
 };
 
-use crate::buffer::{Edit, Point};
+use crate::{
+    Language,
+    buffer::{Edit, Point},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Highlight {
@@ -20,55 +23,60 @@ pub enum Highlight {
     Comment,
     Anchor,
     Tag,
+    Keyword,
+    Function,
+    Variable,
     Punctuation,
 }
 
-fn language() -> Language {
-    tree_sitter_yaml::LANGUAGE.into()
-}
-
-/// Later patterns win, so keys come last: they are also strings, numbers or booleans.
-const HIGHLIGHTS: &str = r#"
-[(double_quote_scalar) (single_quote_scalar) (block_scalar) (string_scalar)] @string
-[(integer_scalar) (float_scalar)] @number
-(boolean_scalar) @boolean
-(null_scalar) @null
-(comment) @comment
-[(anchor_name) (alias_name)] @anchor
-[(tag) (yaml_directive) (tag_directive) (reserved_directive)] @tag
-["," "-" ":" ">" "?" "|" "[" "]" "{" "}" "*" "&" "---" "..."] @punctuation
-(block_mapping_pair key: (_) @key)
-(flow_pair key: (_) @key)
-"#;
-
-static QUERY: LazyLock<Option<(Query, Vec<Highlight>)>> = LazyLock::new(|| {
-    let query = Query::new(&language(), HIGHLIGHTS)
-        .inspect_err(|error| log::error!("invalid highlight query: {error}"))
-        .ok()?;
-    let highlights = query
-        .capture_names()
+/// Each language's highlight query, compiled once, in the order of [`Language::ALL`].
+static QUERIES: LazyLock<Vec<Option<(Query, Vec<Highlight>)>>> = LazyLock::new(|| {
+    Language::ALL
         .iter()
-        .map(|name| match *name {
-            "string" => Highlight::String,
-            "number" => Highlight::Number,
-            "boolean" => Highlight::Boolean,
-            "null" => Highlight::Null,
-            "comment" => Highlight::Comment,
-            "anchor" => Highlight::Anchor,
-            "tag" => Highlight::Tag,
-            "key" => Highlight::Key,
-            _ => Highlight::Punctuation,
+        .map(|language| {
+            let grammar = language.grammar()?;
+            let query = Query::new(&grammar, language.highlights())
+                .inspect_err(|error| {
+                    log::error!("invalid {} highlight query: {error}", language.name())
+                })
+                .ok()?;
+            let highlights = query
+                .capture_names()
+                .iter()
+                .map(|name| match *name {
+                    "string" => Highlight::String,
+                    "number" => Highlight::Number,
+                    "boolean" => Highlight::Boolean,
+                    "null" => Highlight::Null,
+                    "comment" => Highlight::Comment,
+                    "anchor" => Highlight::Anchor,
+                    "tag" => Highlight::Tag,
+                    "key" => Highlight::Key,
+                    "keyword" => Highlight::Keyword,
+                    "function" => Highlight::Function,
+                    "variable" => Highlight::Variable,
+                    _ => Highlight::Punctuation,
+                })
+                .collect();
+            Some((query, highlights))
         })
-        .collect();
-    Some((query, highlights))
+        .collect()
 });
 
 #[derive(Clone, Default)]
 pub struct Syntax {
+    language: Language,
     tree: Option<Tree>,
 }
 
 impl Syntax {
+    pub fn new(language: Language) -> Self {
+        Self {
+            language,
+            tree: None,
+        }
+    }
+
     /// Shifts the existing tree so that highlights stay in place until the next parse lands.
     pub fn interpolate(&mut self, edit: &Edit) {
         if let Some(tree) = &mut self.tree {
@@ -85,9 +93,15 @@ impl Syntax {
 
     /// Parses `text`, reusing whatever the interpolated tree still describes.
     pub fn parse(&self, text: &Rope) -> Self {
+        let Some(grammar) = self.language.grammar() else {
+            return self.clone();
+        };
         let mut parser = Parser::new();
-        if let Err(error) = parser.set_language(&language()) {
-            log::error!("could not load the YAML grammar: {error}");
+        if let Err(error) = parser.set_language(&grammar) {
+            log::error!(
+                "could not load the {} grammar: {error}",
+                self.language.name()
+            );
             return self.clone();
         }
         let tree = parser.parse_with_options(
@@ -101,12 +115,19 @@ impl Syntax {
             self.tree.as_ref(),
             None::<ParseOptions>,
         );
-        Self { tree }
+        Self {
+            language: self.language,
+            tree,
+        }
     }
 
     /// Highlights overlapping `range`, in order and without overlaps.
     pub fn highlights(&self, text: &Rope, range: Range<usize>) -> Vec<(Range<usize>, Highlight)> {
-        let (Some(tree), Some((query, names))) = (&self.tree, &*QUERY) else {
+        if self.language == Language::Apache {
+            return crate::apache::highlights(text, range);
+        }
+        let query = QUERIES.get(self.language.index()).and_then(Option::as_ref);
+        let (Some(tree), Some((query, names))) = (&self.tree, query) else {
             return Vec::new();
         };
         let mut cursor = QueryCursor::new();
@@ -196,6 +217,118 @@ mod tests {
         assert_eq!(
             highlight_at(&syntax, &text, "echo"),
             Some(Highlight::String)
+        );
+    }
+
+    #[test]
+    fn every_language_has_a_working_query() {
+        for language in Language::ALL {
+            let compiled = QUERIES[language.index()].is_some();
+            assert_eq!(compiled, language.grammar().is_some(), "{language:?}");
+        }
+    }
+
+    #[test]
+    fn highlights_other_languages() {
+        let check = |language: Language, text: &str, expected: &[(&str, Highlight)]| {
+            let text = Rope::from_str(text);
+            let syntax = Syntax::new(language).parse(&text);
+            for (needle, highlight) in expected {
+                assert_eq!(
+                    highlight_at(&syntax, &text, needle),
+                    Some(*highlight),
+                    "{needle:?} in {language:?}"
+                );
+            }
+        };
+        check(
+            Language::Json,
+            "{\"enabled\": true, \"count\": 3, \"name\": \"web\"}",
+            &[
+                ("enabled", Highlight::Key),
+                ("true", Highlight::Boolean),
+                ("3", Highlight::Number),
+                ("web", Highlight::String),
+            ],
+        );
+        check(
+            Language::Toml,
+            "# top\n[server]\nport = 8080\nname = \"web\"\n",
+            &[
+                ("# top", Highlight::Comment),
+                ("server", Highlight::Tag),
+                ("port", Highlight::Key),
+                ("8080", Highlight::Number),
+                ("web", Highlight::String),
+            ],
+        );
+        check(
+            Language::Ini,
+            "; note\n[db]\nhost = example\n",
+            &[
+                ("; note", Highlight::Comment),
+                ("db", Highlight::Tag),
+                ("host", Highlight::Key),
+                ("example", Highlight::String),
+            ],
+        );
+        check(
+            Language::Properties,
+            "# note\nserver.port=8080\n",
+            &[("# note", Highlight::Comment), ("server", Highlight::Key)],
+        );
+        check(
+            Language::Nginx,
+            "# note\nserver {\n    listen 80;\n    location / {\n        proxy_pass http://app;\n    }\n}\n",
+            &[
+                ("# note", Highlight::Comment),
+                ("listen", Highlight::Key),
+                ("location", Highlight::Keyword),
+            ],
+        );
+        check(
+            Language::Shell,
+            "#!/bin/sh\nset -e\nif [ -n \"$HOME\" ]; then\n  echo \"hi $USER\"\nfi\n",
+            &[
+                ("#!/bin/sh", Highlight::Comment),
+                ("set", Highlight::Function),
+                ("-e", Highlight::Tag),
+                ("if", Highlight::Keyword),
+                ("echo", Highlight::Function),
+                ("hi", Highlight::String),
+                ("$USER", Highlight::Variable),
+                ("fi", Highlight::Keyword),
+            ],
+        );
+        check(
+            Language::Php,
+            "<?php\n// note\nreturn ['debug' => false, 'port' => 8080];\nfunction greet($name) { echo strtoupper($name); }\n",
+            &[
+                ("<?php", Highlight::Tag),
+                ("// note", Highlight::Comment),
+                ("return", Highlight::Keyword),
+                ("'debug'", Highlight::Key),
+                ("false", Highlight::Boolean),
+                ("8080", Highlight::Number),
+                ("greet", Highlight::Function),
+                ("$name", Highlight::Variable),
+                ("strtoupper", Highlight::Function),
+            ],
+        );
+        check(
+            Language::Apache,
+            "RewriteEngine On\n",
+            &[
+                ("RewriteEngine", Highlight::Key),
+                ("On", Highlight::Boolean),
+            ],
+        );
+        let text = Rope::from_str("anything: at all");
+        assert!(
+            Syntax::new(Language::PlainText)
+                .parse(&text)
+                .highlights(&text, 0..5)
+                .is_empty()
         );
     }
 

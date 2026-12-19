@@ -428,7 +428,10 @@ impl State {
         let address = format!("10.96.{}.{}", hash(name) % 250, hash(&uid) % 250);
         let cells = vec!["ClusterIP".into(), address, port.into()];
         self.add(context, "services", namespace, name, plain(""), cells);
-        let cells = vec!["application.yaml, features.json".into()];
+        let cells = vec![
+            "application.yaml, features.json, nginx.conf, entrypoint.sh, .htaccess, config.php"
+                .into(),
+        ];
         self.add(
             context,
             "configmaps",
@@ -438,7 +441,7 @@ impl State {
             cells,
         );
         if plural == "statefulsets" {
-            let cells = vec!["Opaque".into(), "password, username".into()];
+            let cells = vec!["Opaque".into(), "password, username, settings.toml".into()];
             self.add(
                 context,
                 "secrets",
@@ -761,6 +764,48 @@ fn columns(plural: &str) -> Vec<Column> {
         .collect()
 }
 
+const CONFIG_MAP_DATA: &str = r#"data:
+  application.yaml: |
+    server:
+      port: 8080
+    logging:
+      level: info
+  features.json: |
+    {
+      "newCheckout": true,
+      "regions": ["eu", "us"]
+    }
+  nginx.conf: |
+    server {
+        listen 80;
+        location / {
+            proxy_pass http://127.0.0.1:8080;
+            proxy_set_header Host $host;
+        }
+    }
+  entrypoint.sh: |
+    #!/bin/sh
+    set -e
+    if [ -n "$MIGRATE" ]; then
+      echo "Migrating $DATABASE"
+    fi
+    exec /app/server "$@"
+  .htaccess: |
+    RewriteEngine On
+    <IfModule mod_headers.c>
+      Header set X-Frame-Options "DENY"
+    </IfModule>
+    RewriteCond %{HTTPS} off
+    RewriteRule ^(.*)$ https://%{HTTP_HOST}/$1 [L,R=301]
+  config.php: |
+    <?php
+    // Read once at start-up.
+    return [
+        'debug' => false,
+        'cache' => ['driver' => 'redis', 'ttl' => 300],
+    ];
+"#;
+
 fn manifest(row: &Row, app: &str) -> String {
     let object = &row.object;
     let mut text = format!(
@@ -790,10 +835,14 @@ fn manifest(row: &Row, app: &str) -> String {
                 "spec:\n  replicas: {replicas}\n  revisionHistoryLimit: 10\n  selector:\n    matchLabels:\n      app: {app}\n  template:\n    metadata:\n      labels:\n        app: {app}\n    spec:\n"
             ) + &template(6)
         }
-        "configmaps" => {
-            text + "data:\n  application.yaml: |\n    server:\n      port: 8080\n  features.json: '{\"newCheckout\": true}'\n"
+        "configmaps" if &*object.name == "kube-root-ca.crt" => {
+            text + "data:\n  ca.crt: |\n    -----BEGIN CERTIFICATE-----\n    MIIDBTCCAe2gAwIBAgIIDemoOnlyMA0GCSqGSIb3DQEBCwUAMBUxEzARBgNVBAMT\n    -----END CERTIFICATE-----\n"
         }
-        "secrets" => text + "type: Opaque\ndata:\n  password: aHVudGVyMg==\n  username: YWRtaW4=\n",
+        "configmaps" => text + CONFIG_MAP_DATA,
+        // `settings.toml` reads `[database]\nurl = "postgres://db:5432/app"\npool = 10\n`.
+        "secrets" => {
+            text + "type: Opaque\ndata:\n  password: aHVudGVyMg==\n  username: YWRtaW4=\n  settings.toml: W2RhdGFiYXNlXQp1cmwgPSAicG9zdGdyZXM6Ly9kYjo1NDMyL2FwcCIKcG9vbCA9IDEwCg==\n"
+        }
         "services" => {
             text + &format!(
                 "spec:\n  type: ClusterIP\n  selector:\n    app: {app}\n  ports:\n    - name: http\n      port: 80\n      targetPort: http\n"

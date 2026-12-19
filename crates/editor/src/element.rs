@@ -15,6 +15,7 @@ use crate::{
     assist::Severity,
     buffer::Selection,
     display_map::{DisplayRow, is_foldable},
+    language::TAB_WIDTH,
     style::EditorStyle,
 };
 
@@ -30,8 +31,129 @@ pub(crate) struct PositionMap {
     scroll: ScreenPoint<Pixels>,
     scroll_max: ScreenPoint<Pixels>,
     line_height: Pixels,
-    rows: Rc<Vec<(usize, DisplayRow, ShapedLine)>>,
+    rows: Rc<Vec<(usize, DisplayRow, RowLine)>>,
     row_count: usize,
+}
+
+/// A row as shaped for the screen. Tabs are drawn as spaces up to the next tab stop, so the
+/// shaped text can be longer than the row; `columns` maps each byte of the row to where it
+/// starts in the shaped text. Everything outside this type speaks in the row's own bytes.
+pub(crate) struct RowLine {
+    line: ShapedLine,
+    columns: Option<Box<[usize]>>,
+}
+
+impl RowLine {
+    fn plain(line: ShapedLine) -> Self {
+        Self {
+            line,
+            columns: None,
+        }
+    }
+
+    /// Shapes `text`, coloured by `runs` measured in its own bytes, with tabs expanded.
+    fn shape(
+        text: String,
+        runs: &[TextRun],
+        shape: impl Fn(String, &[TextRun]) -> ShapedLine,
+    ) -> Self {
+        if !text.contains('\t') {
+            return Self::plain(shape(text, runs));
+        }
+        let mut shown = String::with_capacity(text.len() + 8);
+        let mut columns = vec![0; text.len() + 1];
+        let mut cells = 0;
+        for (index, character) in text.char_indices() {
+            columns[index..index + character.len_utf8()].fill(shown.len());
+            if character == '\t' {
+                let spaces = TAB_WIDTH - cells % TAB_WIDTH;
+                shown.extend(std::iter::repeat_n(' ', spaces));
+                cells += spaces;
+            } else {
+                shown.push(character);
+                cells += 1;
+            }
+        }
+        columns[text.len()] = shown.len();
+        let mut at = 0;
+        let runs: Vec<TextRun> = runs
+            .iter()
+            .map(|run| {
+                let end = (at + run.len).min(text.len());
+                let len = columns[end] - columns[at];
+                at = end;
+                TextRun { len, ..run.clone() }
+            })
+            .collect();
+        Self {
+            line: shape(shown, &runs),
+            columns: Some(columns.into()),
+        }
+    }
+
+    /// Bytes of the row, not of what was shaped.
+    pub fn len(&self) -> usize {
+        match &self.columns {
+            Some(columns) => columns.len() - 1,
+            None => self.line.len(),
+        }
+    }
+
+    pub fn width(&self) -> Pixels {
+        self.line.width()
+    }
+
+    pub fn x_for_index(&self, index: usize) -> Pixels {
+        let shown = match &self.columns {
+            Some(columns) => columns[index.min(columns.len() - 1)],
+            None => index,
+        };
+        self.line.x_for_index(shown)
+    }
+
+    pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
+        self.line.index_for_x(x).map(|shown| self.row_index(shown))
+    }
+
+    pub fn closest_index_for_x(&self, x: Pixels) -> usize {
+        let shown = self.line.closest_index_for_x(x);
+        let index = self.row_index(shown);
+        // Past the middle of a tab is closer to the character after it.
+        match &self.columns {
+            Some(columns) if index < self.len() && shown > columns[index] => {
+                let start = self.line.x_for_index(columns[index]);
+                let end = self.line.x_for_index(columns[index + 1]);
+                if x - start > end - x {
+                    index + 1
+                } else {
+                    index
+                }
+            }
+            _ => index,
+        }
+    }
+
+    /// The byte of the row that a byte of the shaped text belongs to.
+    fn row_index(&self, shown: usize) -> usize {
+        match &self.columns {
+            Some(columns) => columns
+                .partition_point(|start| *start <= shown)
+                .saturating_sub(1),
+            None => shown,
+        }
+    }
+
+    fn paint(
+        &self,
+        origin: ScreenPoint<Pixels>,
+        line_height: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.line
+            .paint(origin, line_height, TextAlign::Left, None, window, cx)
+            .ok();
+    }
 }
 
 impl PositionMap {
@@ -116,7 +238,7 @@ impl EditorElement {
 pub(crate) struct Layout {
     hitbox: Hitbox,
     gutter: Pixels,
-    rows: Rc<Vec<(usize, DisplayRow, ShapedLine)>>,
+    rows: Rc<Vec<(usize, DisplayRow, RowLine)>>,
     line_numbers: Vec<(ScreenPoint<Pixels>, ShapedLine)>,
     chevrons: Vec<Chevron>,
     backgrounds: Vec<PaintQuad>,
@@ -236,15 +358,7 @@ impl Element for EditorElement {
             };
             for (index, _, line) in layout.rows.iter() {
                 if let Some(origin) = positions(*index, cx) {
-                    line.paint(
-                        origin,
-                        layout.line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    )
-                    .ok();
+                    line.paint(origin, layout.line_height, window, cx);
                 }
             }
             for (origin, line) in &layout.ellipses {
@@ -386,10 +500,10 @@ fn layout(
         let start = editor.buffer.row_start(row.buffer_row);
         let range = start + row.columns.start..start + row.columns.end;
         let line = if placeholder {
-            shape(
+            RowLine::plain(shape(
                 editor.placeholder.to_string(),
                 &[run(editor.placeholder.len(), style.muted)],
-            )
+            ))
         } else {
             let text = editor.buffer.slice(range.clone()).to_string();
             let mut runs = Vec::new();
@@ -417,7 +531,7 @@ fn layout(
             if let Some(marked) = &editor.marked {
                 underline(&mut runs, &range, marked, color);
             }
-            shape(text, &runs)
+            RowLine::shape(text, &runs, shape)
         };
         rows.push((index, row, line));
     }
@@ -482,7 +596,7 @@ fn layout(
         let x = text_bounds.left() - px(24.) - number.width();
         line_numbers.push((point(x, row_origin.y), number));
         let folded = editor.display_map.is_folded(row.buffer_row);
-        if folded || is_foldable(&editor.buffer, row.buffer_row) {
+        if folded || is_foldable(&editor.buffer, row.buffer_row, editor.language) {
             let origin = point(text_bounds.left() - px(20.), row_origin.y);
             let area = Bounds::new(origin, size(px(16.), line_height));
             // Faint until the pointer is near, so they show where folds are without crowding.
@@ -616,7 +730,7 @@ fn underline(runs: &mut Vec<TextRun>, row: &Range<usize>, marked: &Range<usize>,
 /// The rectangles covering `range` on the visible rows.
 fn range_bounds(
     editor: &Editor,
-    rows: &[(usize, DisplayRow, ShapedLine)],
+    rows: &[(usize, DisplayRow, RowLine)],
     positions: &PositionMap,
     range: &Range<usize>,
     cell: Pixels,
@@ -648,24 +762,33 @@ fn range_bounds(
 
 fn paint_guides(
     editor: &Editor,
-    rows: &[(usize, DisplayRow, ShapedLine)],
+    rows: &[(usize, DisplayRow, RowLine)],
     positions: &PositionMap,
     cell: Pixels,
     style: &EditorStyle,
     quads: &mut Vec<PaintQuad>,
 ) {
+    let step = match editor.indent_unit() {
+        unit if unit == "\t" => TAB_WIDTH,
+        unit => unit.len(),
+    };
     let mut previous = 0;
     for (index, row, _) in rows {
         let line = editor.buffer.row_text(row.buffer_row);
-        let trimmed = line.trim_start_matches(' ');
+        let trimmed = line.trim_start_matches([' ', '\t']);
         // Blank lines continue the guides above them.
         let indent = if trimmed.is_empty() {
             previous
         } else {
-            line.len() - trimmed.len()
+            line[..line.len() - trimmed.len()]
+                .chars()
+                .fold(0, |cells, character| match character {
+                    '\t' => (cells / TAB_WIDTH + 1) * TAB_WIDTH,
+                    _ => cells + 1,
+                })
         };
         previous = indent;
-        for column in (2..indent.min(60)).step_by(2) {
+        for column in (step..indent.min(60)).step_by(step) {
             let origin = positions.row_origin(*index) + point(cell * column as f32, px(0.));
             quads.push(fill(
                 Bounds::new(origin, size(px(1.), positions.line_height)),

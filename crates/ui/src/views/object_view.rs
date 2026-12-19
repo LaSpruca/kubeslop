@@ -11,6 +11,7 @@ use services_api::{
 };
 
 use super::{
+    data_view::DataView,
     logs_view::LogsView,
     terminal_view::TerminalView,
     usage_charts::{Metric, UsageCharts, amount_text},
@@ -37,6 +38,7 @@ const ROWS_SHOWN: usize = 50;
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Overview,
+    Data,
     Yaml,
     Events,
     Logs,
@@ -56,6 +58,7 @@ pub struct ObjectView {
     events: Option<Entity<ResourceList>>,
     charts: Option<Entity<UsageCharts>>,
     yaml: Option<Entity<YamlView>>,
+    data: Option<Entity<DataView>>,
     logs: Option<Entity<LogsView>>,
     terminal: Option<Entity<TerminalView>>,
     action: Option<(&'static str, Task<()>)>,
@@ -112,6 +115,7 @@ impl ObjectView {
             events: None,
             charts,
             yaml: None,
+            data: None,
             logs: None,
             terminal: None,
             action: None,
@@ -128,6 +132,11 @@ impl ObjectView {
         self.yaml.clone()
     }
 
+    #[doc(hidden)]
+    pub fn data(&self) -> Option<Entity<DataView>> {
+        self.data.clone()
+    }
+
     #[cfg(test)]
     #[cfg(test)]
     pub fn logs(&self) -> Option<Entity<LogsView>> {
@@ -136,6 +145,18 @@ impl ObjectView {
 
     pub fn terminal(&self) -> Option<Entity<TerminalView>> {
         self.terminal.clone()
+    }
+
+    fn yaml_unsaved(&self, cx: &App) -> bool {
+        self.yaml
+            .as_ref()
+            .is_some_and(|yaml| yaml.read(cx).has_unsaved_changes(cx))
+    }
+
+    fn data_unsaved(&self, cx: &App) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|data| data.read(cx).has_unsaved_changes(cx))
     }
 
     fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
@@ -147,6 +168,9 @@ impl ObjectView {
                 self.watch_related(&detail, cx);
                 if let Some(yaml) = &self.yaml {
                     yaml.update(cx, |yaml, cx| yaml.update(detail.clone(), cx));
+                }
+                if let Some(data) = &self.data {
+                    data.update(cx, |data, cx| data.update(detail.clone(), cx));
                 }
                 self.detail = Some(detail);
             }
@@ -207,6 +231,7 @@ impl ObjectView {
         self.create_tab(window, cx);
         let focus = match tab {
             Tab::Yaml => self.yaml.as_ref().map(|view| view.focus_handle(cx)),
+            Tab::Data => self.data.as_ref().map(|view| view.focus_handle(cx)),
             Tab::Logs => self.logs.as_ref().map(|view| view.focus_handle(cx)),
             Tab::Shell => self.terminal.as_ref().map(|view| view.focus_handle(cx)),
             Tab::Overview | Tab::Events => None,
@@ -238,6 +263,11 @@ impl ObjectView {
                 // The tab shows when there are unsaved changes.
                 cx.observe(&yaml, |_, _, cx| cx.notify()).detach();
                 self.yaml = Some(yaml);
+            }
+            Tab::Data if self.data.is_none() => {
+                let data = cx.new(|cx| DataView::new(detail, window, cx));
+                cx.observe(&data, |_, _, cx| cx.notify()).detach();
+                self.data = Some(data);
             }
             Tab::Events if self.events.is_none() => {
                 let ObjectRef {
@@ -922,9 +952,7 @@ impl Item for ObjectView {
     }
 
     fn has_unsaved_changes(&self, cx: &App) -> bool {
-        self.yaml
-            .as_ref()
-            .is_some_and(|yaml| yaml.read(cx).has_unsaved_changes(cx))
+        self.yaml_unsaved(cx) || self.data_unsaved(cx)
     }
 }
 
@@ -945,11 +973,11 @@ impl Render for ObjectView {
         };
         let capabilities = *AppState::get(cx).capabilities.read(cx);
         let kind = &self.object.kind;
-        let mut tabs = vec![
-            (Tab::Overview, "Overview"),
-            (Tab::Yaml, "YAML"),
-            (Tab::Events, "Events"),
-        ];
+        let mut tabs = vec![(Tab::Overview, "Overview")];
+        if kind.is("", "configmaps") || kind.is("", "secrets") {
+            tabs.push((Tab::Data, "Data"));
+        }
+        tabs.extend([(Tab::Yaml, "YAML"), (Tab::Events, "Events")]);
         if kind.runs_pods() {
             tabs.push((Tab::Logs, "Logs"));
         }
@@ -957,7 +985,7 @@ impl Render for ObjectView {
         if shell {
             tabs.push((Tab::Shell, "Shell"));
         }
-        let unsaved = self.has_unsaved_changes(cx);
+        let (yaml_unsaved, data_unsaved) = (self.yaml_unsaved(cx), self.data_unsaved(cx));
         let mut actions = match capabilities.edit && !self.deleted {
             true => self.render_actions(&detail, cx),
             false => Vec::new(),
@@ -1018,9 +1046,10 @@ impl Render for ObjectView {
                     .cursor_pointer()
                     .hover(|this| this.text_color(theme::text()))
                     .child(label)
-                    .when(tab == Tab::Yaml && unsaved, |this| {
-                        this.child(div().size(px(6.)).rounded_full().bg(theme::accent()))
-                    })
+                    .when(
+                        (tab == Tab::Yaml && yaml_unsaved) || (tab == Tab::Data && data_unsaved),
+                        |this| this.child(div().size(px(6.)).rounded_full().bg(theme::accent())),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
             }));
         let body = match self.tab {
@@ -1030,6 +1059,11 @@ impl Render for ObjectView {
                 .flex_1()
                 .min_h_0()
                 .children(self.yaml.clone())
+                .into_any_element(),
+            Tab::Data => div()
+                .flex_1()
+                .min_h_0()
+                .children(self.data.clone())
                 .into_any_element(),
             Tab::Logs => div()
                 .flex_1()
@@ -1085,6 +1119,7 @@ pub fn running_pods(pods: &Entity<ResourceList>, cx: &App) -> Vec<ObjectRef> {
 pub fn show_tab(view: &Entity<ObjectView>, name: &str, window: &mut Window, cx: &mut App) {
     let tab = match name {
         "YAML" => Tab::Yaml,
+        "Data" => Tab::Data,
         "Events" => Tab::Events,
         "Logs" => Tab::Logs,
         "Shell" => Tab::Shell,

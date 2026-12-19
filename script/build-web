@@ -12,9 +12,10 @@ target=wasm32-unknown-unknown
 
 rustup target list --installed | grep -q "$target" || rustup target add "$target"
 
-# The YAML grammar is C. It needs a clang that can target wasm, an archiver that
+# The grammars are C. They need a clang that can target wasm, an archiver that
 # understands wasm objects (the macOS one doesn't), and the small set of libc
-# headers that the tree-sitter-language crate ships for this purpose.
+# headers that the tree-sitter-language crate ships for this purpose, with our
+# additions to them in front.
 host=$(rustc -vV | sed -n 's/^host: //p')
 llvm_ar="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-ar"
 [[ -x "$llvm_ar" ]] || llvm_ar=$(command -v llvm-ar || true)
@@ -26,7 +27,7 @@ manifest=$(cargo metadata --format-version 1 --filter-platform "$target" |
   python3 -c 'import json,sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "tree-sitter-language"))')
 export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
 export AR_wasm32_unknown_unknown="$llvm_ar"
-export CFLAGS_wasm32_unknown_unknown="-I$(dirname "$manifest")/wasm/include"
+export CFLAGS_wasm32_unknown_unknown="-I$PWD/crates/editor/wasm/include -I$(dirname "$manifest")/wasm/include"
 
 # wasm-bindgen's CLI must match the library version exactly.
 version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/version = "\(.*\)"/\1/p;}' Cargo.lock)

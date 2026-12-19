@@ -31,6 +31,9 @@ pub struct SyntaxColors {
     pub constant: Hsla,
     pub comment: Hsla,
     pub reference: Hsla,
+    pub keyword: Hsla,
+    pub function: Hsla,
+    pub variable: Hsla,
     pub punctuation: Hsla,
 }
 
@@ -43,6 +46,9 @@ impl SyntaxColors {
             Highlight::Boolean | Highlight::Null => self.constant,
             Highlight::Comment => self.comment,
             Highlight::Anchor | Highlight::Tag => self.reference,
+            Highlight::Keyword => self.keyword,
+            Highlight::Function => self.function,
+            Highlight::Variable => self.variable,
             Highlight::Punctuation => self.punctuation,
         }
     }
@@ -74,6 +80,9 @@ impl Default for EditorStyle {
                 constant: rgb(0xd69ad0).into(),
                 comment: muted,
                 reference: rgb(0x79c7c0).into(),
+                keyword: rgb(0xb89cf0).into(),
+                function: rgb(0xe6cf86).into(),
+                variable: rgb(0xe8998a).into(),
                 punctuation: rgb(0x9aa1ad).into(),
             },
         }

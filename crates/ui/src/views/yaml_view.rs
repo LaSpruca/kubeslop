@@ -2,16 +2,15 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 
 use editor::{Editor, EditorEvent, Severity};
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement, Render,
-    SharedString, Styled, Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
-    uniform_list,
+    App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement, Render, Styled, Task,
+    UniformListScrollHandle, Window, actions, div, prelude::*, px,
 };
 use services_api::{ErrorKind, ObjectDetail, ObjectRef, Request, Response, ServiceError, Tone};
-use similar::{ChangeTag, TextDiff};
 
+use super::review::{self, DiffLine};
 use crate::{
     assets::IconName,
-    components::{Button, Icon, OneWayScroll as _, ScrollbarState, banner, empty, scrollbar},
+    components::{Button, Icon, ScrollbarState, banner, empty},
     schema::{Schema, SchemaAssist, structural_problems},
     stores::AppState,
     theme,
@@ -45,13 +44,6 @@ enum Step {
         manifest: String,
         diff: Rc<Vec<DiffLine>>,
     },
-}
-
-struct DiffLine {
-    tag: Option<ChangeTag>,
-    old: Option<usize>,
-    new: Option<usize>,
-    text: SharedString,
 }
 
 pub fn bind_keys(cx: &mut App) {
@@ -221,37 +213,11 @@ impl YamlView {
         let services = AppState::get(cx).services.clone();
         let object = self.object.clone();
         let base = self.base.clone();
-        let mut resource_version = self.base_version.clone();
+        let resource_version = self.base_version.clone();
+        let sent = manifest.clone();
         self.working = Some(cx.spawn(async move |this, cx| {
-            let mut retries = 3;
-            let (result, latest) = loop {
-                let result = services
-                    .request(Request::Apply {
-                        object: object.clone(),
-                        manifest: manifest.clone(),
-                        resource_version: resource_version.clone(),
-                        dry_run,
-                    })
-                    .await;
-                if !matches!(&result, Err(error) if error.kind == ErrorKind::Conflict) {
-                    break (result, None);
-                }
-                match services
-                    .request(Request::GetObject {
-                        object: object.clone(),
-                    })
-                    .await
-                {
-                    // Only its status moved on, which happens all the time on a busy object.
-                    Ok(Response::Object(detail)) if detail.manifest == base && retries > 0 => {
-                        retries -= 1;
-                        resource_version = detail.resource_version;
-                    }
-                    Ok(Response::Object(detail)) => break (result, Some(Arc::from(detail))),
-                    Ok(_) => break (result, None),
-                    Err(error) => break (Err(error), None),
-                }
-            };
+            let (result, latest) =
+                review::apply(services, object, sent, base, resource_version, dry_run).await;
             this.update(cx, |this, cx| {
                 this.working = None;
                 this.finish(result, latest, manifest, dry_run, cx);
@@ -274,7 +240,7 @@ impl YamlView {
             Ok(Response::Applied(detail)) if dry_run => {
                 // The server's answer rather than the text as typed: it includes whatever
                 // defaults and admission hooks would change.
-                let diff = Rc::new(diff(&self.base, &detail.manifest));
+                let diff = Rc::new(review::line_diff(&self.base, &detail.manifest));
                 self.diff_scroll = UniformListScrollHandle::new();
                 self.step = Step::Reviewing { manifest, diff };
             }
@@ -309,97 +275,6 @@ impl YamlView {
             }
         }
     }
-
-    fn render_diff(&self, diff: Rc<Vec<DiffLine>>) -> AnyElement {
-        let count = diff.len();
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .font_family(theme::MONO)
-            .text_size(px(12.))
-            .child(
-                uniform_list("diff", count, move |range, _, _| {
-                    diff.get(range)
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|line| {
-                            let number = |number: Option<usize>| {
-                                div()
-                                    .flex_none()
-                                    .w(px(40.))
-                                    .pr_2()
-                                    .text_right()
-                                    .text_color(theme::faint())
-                                    .children(number.map(|number| number.to_string()))
-                            };
-                            let (sign, color) = match line.tag {
-                                Some(ChangeTag::Insert) => ("+", Some(theme::good())),
-                                Some(ChangeTag::Delete) => ("−", Some(theme::error())),
-                                _ => (" ", None),
-                            };
-                            div()
-                                .h(px(19.))
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .when(line.tag.is_none(), |this| {
-                                    this.bg(theme::panel()).text_color(theme::faint())
-                                })
-                                .when_some(color, |this, color| this.bg(color.opacity(0.12)))
-                                .child(number(line.old))
-                                .child(number(line.new))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(18.))
-                                        .text_color(color.unwrap_or_else(theme::faint))
-                                        .child(sign),
-                                )
-                                .child(line.text.clone())
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .track_scroll(&self.diff_scroll)
-                .one_way_scroll()
-                .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
-                .size_full(),
-            )
-            .child(scrollbar(
-                &self.diff_scroll.0.borrow().base_handle,
-                &self.diff_bar,
-                gpui::Axis::Vertical,
-            ))
-            .into_any_element()
-    }
-}
-
-/// Changed lines with three lines of context around them.
-fn diff(old: &str, new: &str) -> Vec<DiffLine> {
-    let diff = TextDiff::from_lines(old, new);
-    let mut lines = Vec::new();
-    for (index, group) in diff.grouped_ops(3).iter().enumerate() {
-        if index > 0 {
-            lines.push(DiffLine {
-                tag: None,
-                old: None,
-                new: None,
-                text: "…".into(),
-            });
-        }
-        for change in group
-            .iter()
-            .flat_map(|operation| diff.iter_changes(operation))
-        {
-            lines.push(DiffLine {
-                tag: Some(change.tag()),
-                old: change.old_index().map(|index| index + 1),
-                new: change.new_index().map(|index| index + 1),
-                text: change.value().trim_end_matches('\n').to_string().into(),
-            });
-        }
-    }
-    lines
 }
 
 impl Focusable for YamlView {
@@ -441,17 +316,8 @@ impl Render for YamlView {
 
         let (bar, body) = match &self.step {
             Step::Reviewing { diff, .. } => {
-                let count = |tag| diff.iter().filter(|line| line.tag == Some(tag)).count();
-                let summary = match (count(ChangeTag::Insert), count(ChangeTag::Delete)) {
-                    (0, 0) => "The cluster accepts this, but it changes nothing.".to_string(),
-                    (added, removed) => {
-                        format!(
-                            "The cluster accepts this change: {added} added, {removed} removed."
-                        )
-                    }
-                };
                 let bar = bar
-                    .child(div().flex_1().child(summary))
+                    .child(div().flex_1().child(review::summary(diff)))
                     .child(Button::new("back", "Keep editing").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.step = Step::Editing;
@@ -465,7 +331,8 @@ impl Render for YamlView {
                             .disabled(diff.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
                     );
-                (bar, self.render_diff(diff.clone()))
+                let diff = review::render_diff(diff.clone(), &self.diff_scroll, &self.diff_bar);
+                (bar, diff)
             }
             Step::Editing => {
                 let problems = self.editor.read(cx).diagnostics();

@@ -20,6 +20,7 @@ use crate::{
     theme,
     views::{
         clusters::{self, Clusters},
+        data_view,
         filter_bar::{Filter, Filters},
         logs_view,
         notifications::{CloseDrawer, NotificationDrawer},
@@ -66,6 +67,7 @@ pub fn init(services: ServicesHandle, host: Rc<dyn Host>, cx: &mut App) {
     terminal_view::bind_keys(cx);
     logs_view::bind_keys(cx);
     yaml_view::bind_keys(cx);
+    data_view::bind_keys(cx);
     editor::bind(
         cx,
         None,

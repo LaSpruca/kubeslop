@@ -602,6 +602,223 @@ async fn somebody_elses_change_is_not_overwritten(cx: &mut TestAppContext) {
     assert_eq!(detail(&services).await.replicas, Some(9));
 }
 
+fn credentials() -> ObjectRef {
+    ObjectRef {
+        context: ContextId::from("gke-prod-us-east1"),
+        kind: KindId::new("", "v1", "secrets"),
+        kind_name: "Secret".into(),
+        namespace: "data".into(),
+        name: "postgres-credentials".into(),
+    }
+}
+
+async fn manifest_of(object: ObjectRef, services: &ServicesHandle) -> String {
+    match services.request(Request::GetObject { object }).await {
+        Ok(Response::Object(detail)) => detail.manifest,
+        other => panic!("unexpected answer: {other:?}"),
+    }
+}
+
+#[gpui::test]
+async fn secret_values_are_edited_as_text(cx: &mut TestAppContext) {
+    let (_, services, cx) = start(cx);
+    let view = open(credentials(), "Data", cx);
+    let data = view.read_with(cx, |view, _| view.data().unwrap());
+    data.update(cx, |data, cx| data.reveal(cx));
+    let editor = cx
+        .update(|window, cx| data.update(cx, |data, cx| data.select_key("password", window, cx)))
+        .unwrap();
+    assert_eq!(editor.read_with(cx, |editor, _| editor.text()), "hunter2");
+    let toml = data.read_with(cx, |data, _| data.language_of("settings.toml"));
+    assert_eq!(toml, Some(editor::Language::Toml));
+
+    select(&editor, "hunter2", cx);
+    cx.simulate_input("correct horse");
+    assert!(data.read_with(cx, |data, cx| data.has_unsaved_changes(cx)));
+    cx.simulate_keystrokes("secondary-s");
+    settle(cx);
+    assert!(data.read_with(cx, |data, _| data.is_reviewing()));
+    assert!(
+        manifest_of(credentials(), &services)
+            .await
+            .contains("aHVudGVyMg=="),
+        "reviewing must change nothing"
+    );
+
+    data.update(cx, |data, cx| data.apply(cx));
+    settle(cx);
+    let saved = manifest_of(credentials(), &services).await;
+    assert!(saved.contains("password: Y29ycmVjdCBob3JzZQ=="), "{saved}");
+    assert!(
+        saved.contains("username: YWRtaW4="),
+        "other keys stay as they were"
+    );
+    assert!(!data.read_with(cx, |data, cx| data.has_unsaved_changes(cx)));
+}
+
+#[gpui::test]
+fn the_list_of_keys_is_resized_by_its_divider(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    let view = open(credentials(), "Data", cx);
+    let data = view.read_with(cx, |view, _| view.data().unwrap());
+    data.update(cx, |data, cx| data.reveal(cx));
+    settle(cx);
+    let width = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| AppState::get(cx).settings.read(cx).get().data_keys_width)
+    };
+    let divider = cx
+        .debug_bounds("keys divider")
+        .expect("the divider is on screen");
+    drag(
+        divider.center(),
+        divider.center() + point(px(100.), px(0.)),
+        cx,
+    );
+    let wider = width(cx).expect("the width is remembered");
+    assert!((wider - 340.).abs() < 2., "{wider}");
+
+    // Never so wide that the value has less room than the list.
+    let divider = cx.debug_bounds("keys divider").unwrap();
+    drag(
+        divider.center(),
+        divider.center() + point(px(2000.), px(0.)),
+        cx,
+    );
+    let widest = width(cx).unwrap();
+    assert!(widest < 700., "{widest}");
+
+    let at = cx.debug_bounds("keys divider").unwrap().center();
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: at,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: at,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+    });
+    assert_eq!(width(cx), None, "a double click puts it back");
+}
+
+#[gpui::test]
+fn keys_are_filtered_by_name(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let config = ObjectRef {
+        kind: KindId::new("", "v1", "configmaps"),
+        kind_name: "ConfigMap".into(),
+        name: "checkout-config".into(),
+        ..checkout()
+    };
+    let view = open(config, "Data", cx);
+    let data = view.read_with(cx, |view, _| view.data().unwrap());
+    let shown = |cx: &mut VisualTestContext| data.read_with(cx, |data, _| data.shown_keys());
+    let filter = cx
+        .debug_bounds("keys filter")
+        .expect("the filter is on screen");
+    cx.simulate_click(filter.center(), Modifiers::default());
+    cx.simulate_input("CONF");
+    assert_eq!(
+        shown(cx),
+        ["nginx.conf", "config.php"],
+        "any case, anywhere in the name"
+    );
+
+    cx.simulate_keystrokes("enter");
+    let editor = data.read_with(cx, gpui::Focusable::focus_handle);
+    assert!(
+        cx.update(|window, _| editor.is_focused(window)),
+        "Enter opens the first match"
+    );
+
+    cx.simulate_click(filter.center(), Modifiers::default());
+    cx.simulate_input("zzz");
+    assert!(shown(cx).is_empty());
+    cx.simulate_keystrokes("escape");
+    assert_eq!(shown(cx).len(), 6, "Escape clears the filter");
+}
+
+#[gpui::test]
+async fn removing_a_key_asks_first(cx: &mut TestAppContext) {
+    let (_, services, cx) = start(cx);
+    let config = ObjectRef {
+        kind: KindId::new("", "v1", "configmaps"),
+        kind_name: "ConfigMap".into(),
+        name: "checkout-config".into(),
+        ..checkout()
+    };
+    let view = open(config.clone(), "Data", cx);
+    let data = view.read_with(cx, |view, _| view.data().unwrap());
+    let keys = |cx: &mut VisualTestContext| data.read_with(cx, |data, _| data.shown_keys());
+    let bin = |cx: &mut VisualTestContext| {
+        cx.debug_bounds("remove key nginx.conf")
+            .expect("each row has its own bin")
+            .center()
+    };
+
+    let at = bin(cx);
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.simulate_click(at, Modifiers::default());
+    settle(cx);
+    assert!(keys(cx).contains(&"nginx.conf".into()), "it asks first");
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(keys(cx).contains(&"nginx.conf".into()));
+
+    let at = bin(cx);
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.simulate_click(at, Modifiers::default());
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(!keys(cx).contains(&"nginx.conf".into()));
+    assert!(data.read_with(cx, |data, cx| data.has_unsaved_changes(cx)));
+    assert!(
+        manifest_of(config, &services).await.contains("nginx.conf"),
+        "nothing changes in the cluster before it is applied"
+    );
+}
+
+#[gpui::test]
+fn config_files_are_recognised(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let config = ObjectRef {
+        kind: KindId::new("", "v1", "configmaps"),
+        kind_name: "ConfigMap".into(),
+        name: "checkout-config".into(),
+        ..checkout()
+    };
+    let view = open(config, "Data", cx);
+    let data = view.read_with(cx, |view, _| view.data().unwrap());
+    let languages = data.read_with(cx, |data, _| {
+        [
+            "application.yaml",
+            "features.json",
+            "nginx.conf",
+            "entrypoint.sh",
+            ".htaccess",
+            "config.php",
+        ]
+        .map(|key| data.language_of(key))
+    });
+    use editor::Language::*;
+    assert_eq!(
+        languages,
+        [
+            Some(Yaml),
+            Some(Json),
+            Some(Nginx),
+            Some(Shell),
+            Some(Apache),
+            Some(Php)
+        ]
+    );
+}
+
 #[gpui::test]
 fn completion_comes_from_the_schema(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
