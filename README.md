@@ -42,8 +42,49 @@ The screenshots show made-up data. To look around without a cluster, start kubes
 
 ## Install on your computer
 
-There are no downloads yet, so build it from a clone of this repository. Everything ends up in
-`target/packages/`.
+Every release has downloads for macOS, Linux and Windows, on x86-64 and ARM, on the
+[releases page](https://github.com/LaSpruca/kubeslop/releases). `SHA256SUMS` lists their
+checksums.
+
+| System | Download | Install |
+|---|---|---|
+| macOS | `kubeslop-*-macos-aarch64.zip` for Apple silicon, `-x86_64` for Intel | Unzip it and drag `kubeslop.app` into Applications, then see [below](#opening-it-on-macos) |
+| Debian 13, Ubuntu 24.04 and later | `kubeslop_*_amd64.deb` or `_arm64.deb` | `sudo apt install ./kubeslop_*.deb` |
+| Fedora | `kubeslop-*.x86_64.rpm` or `.aarch64.rpm` | `sudo dnf install ./kubeslop-*.rpm` |
+| Flatpak | `kubeslop-*-linux-*.flatpak` | `flatpak install --user ./kubeslop-*.flatpak` |
+| Other Linux | `kubeslop-*-linux-*.tar.gz` | `tar -xzf kubeslop-*.tar.gz --strip-components=1 -C ~/.local` |
+| Windows | `kubeslop-*-windows-*.zip` | Unzip it anywhere and start `kubeslop.exe` |
+
+Windows doesn't know the program, as it isn't signed. If SmartScreen says "Windows protected
+your PC", choose **More info**, then **Run anyway**. The Windows downloads are new, so please open
+an issue if they don't work.
+
+### Opening it on macOS
+
+kubeslop isn't signed with an Apple Developer ID or notarised by Apple. Both need a paid Apple
+Developer account, which this project doesn't pay for. So the first time you open the app,
+macOS says "Apple could not verify kubeslop is free of malware" and won't open it. To open it
+anyway, do one of these, once:
+
+- Choose **Done**. Then open **System Settings**, go to **Privacy & Security**, and scroll down
+  to Security. Next to "kubeslop was blocked to protect your Mac", choose **Open Anyway** and
+  confirm with your password or Touch ID.
+- Or remove the mark the browser put on the download, which is what makes macOS check it:
+
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/kubeslop.app
+  ```
+
+Right-clicking the app and choosing Open no longer gets past this, as of macOS 15. Each new
+version has to be allowed again. Because it has no certificate, macOS may also ask again for
+permissions it was given before, such as the keychain.
+
+If you'd rather not do that, build it yourself, as below. What you build on your own Mac opens
+without any of this.
+
+## Build it yourself
+
+Build it from a clone of this repository. Everything ends up in `target/packages/`.
 
 ### macOS
 
@@ -53,8 +94,9 @@ Needs [Rust](https://rustup.rs), Xcode's command line tools and Zig 0.17 (`brew 
 script/build-macos --install
 ```
 
-This builds `kubeslop.app` and puts it in `/Applications`. It is signed for your own Mac only, so
-copies on other Macs are stopped by Gatekeeper. Set `CODESIGN_IDENTITY` to use a certificate.
+This builds `kubeslop.app` and puts it in `/Applications`. It is signed without a certificate,
+which is enough to run it on the Mac that built it. Set `CODESIGN_IDENTITY` to use a certificate
+from your keychain instead.
 
 ### Linux
 
@@ -85,8 +127,7 @@ Build Tools with "Desktop development with C++".
 powershell -ExecutionPolicy Bypass -File script\build-windows.ps1
 ```
 
-Unpack the zip anywhere and start `kubeslop.exe`. It isn't signed, so SmartScreen may ask first.
-This script has not been tried on a real Windows machine yet; please open an issue if it fails.
+Unpack the zip anywhere and start `kubeslop.exe`.
 
 ## Install in a cluster
 
@@ -144,10 +185,14 @@ building needs are listed in [`packaging/linux/Dockerfile`](packaging/linux/Dock
 
 | Tag | Publishes |
 |---|---|
-| `app/v1.2.3` | `ghcr.io/laspruca/kubeslop:1.2.3` and `latest`, for x86-64 and ARM |
+| `app/v1.2.3` | `ghcr.io/laspruca/kubeslop:1.2.3` and `latest`, for x86-64 and ARM, and a GitHub release with the desktop app for every platform |
 | `chart/v1.2.3` | `oci://ghcr.io/laspruca/charts/kubeslop`, version 1.2.3 |
 
-The app's tag has to match `version` in `Cargo.toml`. The chart installs the image named by
+The app's tag has to match `version` in `Cargo.toml`. A version with a suffix, such as
+`1.2.3-rc.1`, becomes a pre-release. To try the desktop builds without releasing, start the
+"Publish the downloads" workflow by hand. Its packages are kept with the run. Until the Windows
+builds have worked once, a failed Windows build leaves those files out of the release rather than
+stopping it. The chart installs the image named by
 `appVersion` in `Chart.yaml`, so release the app first.
 
 ## Licence

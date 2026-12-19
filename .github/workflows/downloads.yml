@@ -1,0 +1,108 @@
+# Builds the desktop app for every platform when a tag like app/v1.2.3 is pushed, and attaches
+# the packages to a GitHub release for that tag. Started by hand, it only builds them, and keeps
+# them as the run's artifacts, to try a change before releasing.
+name: Publish the downloads
+
+on:
+  push:
+    tags: ["app/v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86-64, runner: ubuntu-24.04, os: linux }
+          - { name: Linux ARM, runner: ubuntu-24.04-arm, os: linux }
+          - { name: macOS Apple silicon, runner: macos-26, os: macos }
+          - { name: macOS Intel, runner: macos-26-intel, os: macos }
+          # The Windows build hasn't been proven yet, so it can't hold up a release.
+          - { name: Windows x86-64, runner: windows-2025, os: windows, untried: true }
+          - { name: Windows ARM, runner: windows-11-arm, os: windows, untried: true }
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.untried == true }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=${GITHUB_REF_NAME#app/v}
+          declared=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [[ "$version" != "$declared" ]]; then
+            echo "::error::the tag says $version, but Cargo.toml says $declared"
+            exit 1
+          fi
+
+      # A release build of everything doesn't fit in what the runner has free.
+      - name: Make room
+        if: matrix.os == 'linux'
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Build the Linux packages
+        if: matrix.os == 'linux'
+        run: script/build-linux
+
+      - if: matrix.os != 'linux'
+        uses: dtolnay/rust-toolchain@stable
+      - if: matrix.os != 'linux'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Build the macOS app
+        if: matrix.os == 'macos'
+        run: script/build-macos
+
+      - name: Build the Windows zip
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: ./script/build-windows.ps1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.runner }}
+          path: |
+            target/packages/*.tar.gz
+            target/packages/*.deb
+            target/packages/*.rpm
+            target/packages/*.flatpak
+            target/packages/*.zip
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: packages
+          merge-multiple: true
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=${GITHUB_REF_NAME#app/v}
+          cd packages
+          sha256sum -- * > SHA256SUMS
+          flags=()
+          # Not the latest for versions such as 1.2.3-rc.1.
+          [[ "$version" != *-* ]] || flags+=(--prerelease)
+          # A draft until every file is there, so nobody downloads from half a release.
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "kubeslop $version" "${flags[@]}" -- *
+          gh release edit "$GITHUB_REF_NAME" --draft=false
