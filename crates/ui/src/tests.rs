@@ -28,7 +28,7 @@ use crate::{
         object_view::{ObjectView, show_tab},
         port_forward::ForwardDialog,
         resource_table::ResourceTable,
-        usage_charts::UsageCharts,
+        usage_charts::{Metric, UsageCharts, amount_text},
     },
     workspace::{SplitDown, pane::Pane},
 };
@@ -1919,6 +1919,37 @@ async fn a_cronjob_runs_now_in_a_job_of_its_own(cx: &mut TestAppContext) {
     assert_eq!(&*job.namespace, "data");
     let answer = services.request(Request::GetObject { object: job }).await;
     assert!(matches!(answer, Ok(Response::Object(_))), "{answer:?}");
+}
+
+#[gpui::test]
+fn charts_show_the_limits_of_the_time_pointed_at(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.simulate_resize(size(px(1600.), px(1000.)));
+    let view = open(checkout(), "Overview", cx);
+    let charts = view.read_with(cx, |view, _| view.charts()).expect("charts");
+    settle(cx);
+    let limit = charts.read_with(cx, |charts, _| {
+        charts.shown().1.and_then(|metrics| metrics.cpu_limit)
+    });
+    let limit = limit.expect("checkout has a CPU limit");
+    let legend = |amount: f64| -> &'static str {
+        Box::leak(format!("CPU Limit {}", amount_text(amount, Metric::Cpu)).into_boxed_str())
+    };
+    assert!(cx.debug_bounds(legend(limit)).is_some(), "the limit now");
+
+    // The demo raised the limits 25 minutes into the hour shown, from half of what they are.
+    let plot = cx.debug_bounds("CPU plot").expect("the chart is on screen");
+    let early = plot.origin + point(plot.size.width * 0.05, plot.size.height / 2.);
+    cx.simulate_mouse_move(early, None, Modifiers::default());
+    settle(cx);
+    assert!(
+        cx.debug_bounds(legend(limit / 2.)).is_some(),
+        "the limit then"
+    );
+    let late = plot.origin + point(plot.size.width * 0.95, plot.size.height / 2.);
+    cx.simulate_mouse_move(late, None, Modifiers::default());
+    settle(cx);
+    assert!(cx.debug_bounds(legend(limit)).is_some(), "and now again");
 }
 
 #[gpui::test]

@@ -349,7 +349,19 @@ pub struct MetricsSnapshot {
     pub source: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+impl MetricsSnapshot {
+    /// What the pods running now ask for and may use.
+    pub fn allotted(&self) -> Allotted {
+        Allotted {
+            cpu_request: self.cpu_request,
+            cpu_limit: self.cpu_limit,
+            memory_request: self.memory_request,
+            memory_limit: self.memory_limit,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sample {
     /// Seconds since the Unix epoch.
     pub time: i64,
@@ -357,6 +369,22 @@ pub struct Sample {
     pub cpu: f64,
     /// Bytes.
     pub memory: f64,
+    /// What the pods running then asked for and might use, where that is known. Without it the
+    /// snapshot's, for now, are all there is.
+    #[serde(default)]
+    pub allotted: Option<Allotted>,
+}
+
+/// Requests and limits summed over the containers of running pods. One is not set when any
+/// container leaves it out, as then there is no total.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Allotted {
+    /// Cores.
+    pub cpu_request: Option<f64>,
+    pub cpu_limit: Option<f64>,
+    /// Bytes.
+    pub memory_request: Option<f64>,
+    pub memory_limit: Option<f64>,
 }
 
 /// A Helm release as of its latest revision.

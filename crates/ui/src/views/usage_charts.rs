@@ -5,7 +5,7 @@ use gpui::{
     Bounds, Context, Div, Hsla, IntoElement, MouseMoveEvent, ParentElement, PathBuilder, Pixels,
     Render, Styled, Task, Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
-use services_api::{Event, MetricsSnapshot, ObjectRef, Sample, Topic};
+use services_api::{Allotted, Event, MetricsSnapshot, ObjectRef, Sample, Topic};
 
 use crate::{
     components::{popover, spinner},
@@ -128,9 +128,10 @@ impl UsageCharts {
     ) -> Div {
         let end = now();
         let start = end - self.range;
-        let (title, request, limit) = match metric {
-            Metric::Cpu => ("CPU", metrics.cpu_request, metrics.cpu_limit),
-            Metric::Memory => ("Memory", metrics.memory_request, metrics.memory_limit),
+        type Of = fn(&Allotted) -> Option<f64>;
+        let (title, request_of, limit_of): (_, Of, Of) = match metric {
+            Metric::Cpu => ("CPU", |it| it.cpu_request, |it| it.cpu_limit),
+            Metric::Memory => ("Memory", |it| it.memory_request, |it| it.memory_limit),
         };
         let value = move |sample: &Sample| match metric {
             Metric::Cpu => sample.cpu,
@@ -142,11 +143,34 @@ impl UsageCharts {
             .filter(|sample| sample.time >= start)
             .copied()
             .collect();
+        // What was allotted at each sample, where the source knows; otherwise what is allotted now,
+        // across the whole chart.
+        let history = samples.iter().any(|sample| sample.allotted.is_some());
+        let allotted_lines = [
+            (request_of, theme::chart_requested()),
+            (limit_of, theme::chart_limit()),
+        ]
+        .map(|(of, color)| {
+            let points: Vec<(i64, Option<f64>)> = match history {
+                true => samples
+                    .iter()
+                    .map(|sample| (sample.time, sample.allotted.as_ref().and_then(of)))
+                    .collect(),
+                false => {
+                    let now = of(&metrics.allotted());
+                    vec![(start, now), (end, now)]
+                }
+            };
+            (points, color)
+        });
         let highest = samples
             .iter()
             .map(value)
-            .chain(request)
-            .chain(limit)
+            .chain(
+                allotted_lines
+                    .iter()
+                    .flat_map(|(points, _)| points.iter().filter_map(|(_, amount)| *amount)),
+            )
             .fold(0., f64::max);
         let top = nice_ceiling(highest * 1.05, metric);
 
@@ -162,22 +186,30 @@ impl UsageCharts {
                 .copied()
         });
         let shown = pointed.or(samples.last().copied());
+        let allotted = match history {
+            true => shown.and_then(|sample| sample.allotted).unwrap_or_default(),
+            false => metrics.allotted(),
+        };
+        let (request, limit) = (request_of(&allotted), limit_of(&allotted));
         let x = |time: i64| ((time - start) as f64 / self.range as f64) as f32;
 
-        let legend = |color: Hsla, label: &str, amount: Option<f64>| {
+        let legend = |color: Hsla, label: &'static str, amount: Option<f64>| {
+            let text = amount.map_or("not set".into(), |amount| amount_text(amount, metric));
             div()
                 .flex()
                 .items_center()
                 .gap_1p5()
                 .child(div().w(px(10.)).h(px(3.)).rounded_sm().bg(color))
-                .child(label.to_string())
+                .child(label)
                 .child(
                     div()
+                        .debug_selector({
+                            let text = text.clone();
+                            move || format!("{title} {label} {text}")
+                        })
                         .font_family(theme::MONO)
                         .text_color(theme::text())
-                        .child(
-                            amount.map_or("not set".into(), |amount| amount_text(amount, metric)),
-                        ),
+                        .child(text),
                 )
         };
 
@@ -200,19 +232,47 @@ impl UsageCharts {
                             Bounds::new(point(area.left(), y), size(area.size.width, px(1.)));
                         window.paint_quad(fill(line, theme::border()));
                     }
-                    for (amount, color) in [
-                        (request, theme::chart_requested()),
-                        (limit, theme::chart_limit()),
-                    ] {
-                        if let Some(amount) = amount {
-                            let y = at(0., (amount / top) as f32).y - px(1.);
-                            let line =
-                                Bounds::new(point(area.left(), y), size(area.size.width, px(2.)));
-                            window.paint_quad(fill(line, color));
-                        }
-                    }
                     // A gap in the recording is a gap in the line, not a guess across it.
                     let longest_gap = (range / 20).max(90);
+                    let x = |time: i64| ((time - (end - range)) as f64 / range as f64) as f32;
+                    // Level until the next sample, then straight up or down to it: a limit
+                    // changes at once, not gradually.
+                    for (points, color) in &allotted_lines {
+                        let runs = points.chunk_by(|a, b| {
+                            a.1.is_some() && b.1.is_some() && (!history || b.0 - a.0 <= longest_gap)
+                        });
+                        for run in runs {
+                            let run: Vec<_> = run
+                                .iter()
+                                .filter_map(|(time, amount)| {
+                                    Some(at(x(*time), ((*amount)? / top) as f32))
+                                })
+                                .collect();
+                            let Some(first) = run.first() else {
+                                continue;
+                            };
+                            if run.len() == 1 {
+                                let tick = Bounds::new(
+                                    *first - point(px(1.), px(1.)),
+                                    size(px(3.), px(2.)),
+                                );
+                                window.paint_quad(fill(tick, *color));
+                                continue;
+                            }
+                            let mut line = PathBuilder::stroke(px(2.));
+                            line.move_to(*first);
+                            for pair in run.windows(2) {
+                                let (from, to) = (pair[0], pair[1]);
+                                line.line_to(point(to.x, from.y));
+                                if to.y != from.y {
+                                    line.line_to(to);
+                                }
+                            }
+                            if let Ok(path) = line.build() {
+                                window.paint_path(path, *color);
+                            }
+                        }
+                    }
                     for run in samples.chunk_by(|a, b| b.time - a.time <= longest_gap) {
                         let points: Vec<_> = run
                             .iter()
@@ -336,6 +396,7 @@ impl UsageCharts {
                     .child(
                         div()
                             .id(title)
+                            .debug_selector(move || format!("{title} plot"))
                             .relative()
                             .flex_1()
                             .min_w_0()

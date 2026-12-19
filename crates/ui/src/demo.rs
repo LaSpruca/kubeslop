@@ -1663,10 +1663,20 @@ impl DemoServices {
                         let time = end - (points - 1 - index) * step;
                         let at = time as f64 / 600. + seed;
                         let wave = at.sin() * 0.5 + (at * 2.7).sin() * 0.3 + (at * 9.1).sin() * 0.2;
+                        // The limits were raised 25 minutes ago, after a slow afternoon.
+                        let raised = time >= now() - 25 * 60;
                         Sample {
                             time,
                             cpu: pods * (0.16 + wave * 0.06),
                             memory: pods * 1_048_576. * (205. + wave * 14.),
+                            allotted: Some(Allotted {
+                                cpu_request: Some(pods * 0.25),
+                                cpu_limit: Some(pods * if raised { 1. } else { 0.5 }),
+                                memory_request: Some(pods * 268_435_456.),
+                                memory_limit: Some(
+                                    pods * if raised { 536_870_912. } else { 402_653_184. },
+                                ),
+                            }),
                         }
                     })
                     .collect();

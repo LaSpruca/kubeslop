@@ -579,10 +579,10 @@ async fn sample(
     let items = measured["items"]
         .as_array()
         .map_or(std::slice::from_ref(&measured), Vec::as_slice);
+    // Kept with each sample, so that the charts show what was allotted then as well as now.
     let mut sample = Sample {
-        time: 0,
-        cpu: 0.,
-        memory: 0.,
+        allotted: Some(limits.allotted()),
+        ..Sample::default()
     };
     for pod in items {
         if !pod["metadata"]["name"]

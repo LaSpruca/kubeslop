@@ -10,7 +10,9 @@ use std::{
 
 use jiff::Timestamp;
 use serde_json::Value;
-use services_api::{ErrorKind, Event, KindId, MetricsSnapshot, ObjectRef, Sample, ServiceError};
+use services_api::{
+    Allotted, ErrorKind, Event, KindId, MetricsSnapshot, ObjectRef, Sample, ServiceError,
+};
 use tokio::{sync::mpsc, time::sleep};
 
 use crate::{
@@ -93,6 +95,52 @@ impl Source {
                 )
             }
         }
+    }
+
+    /// The CPU requests and limits, then the memory ones, of the containers of running pods, as
+    /// [`allotted`] writes them. Prometheus learns them from kube-state-metrics, if it is there.
+    fn allotted_queries(&self, namespace: &str, pods: &str) -> [String; 4] {
+        let (containers, of): (String, Box<dyn Fn(&str, &str) -> String>) = match self {
+            Self::Prometheus(_) => {
+                let pods = format!(r#"namespace="{namespace}",pod=~"{pods}""#);
+                // Each once: two copies of kube-state-metrics are scraped twice.
+                let running = format!(
+                    r#"(max by (namespace, pod) (kube_pod_status_phase{{{pods},phase="Running"}}) == 1)"#
+                );
+                let of_running = move |series: String| {
+                    format!(
+                        "max by (namespace, pod, container) ({series}) \
+                         * on (namespace, pod) group_left () {running}"
+                    )
+                };
+                (
+                    of_running(format!("kube_pod_container_info{{{pods}}}")),
+                    Box::new(move |which, resource| {
+                        of_running(format!(
+                            r#"kube_pod_container_resource_{which}s{{{pods},resource="{resource}"}}"#
+                        ))
+                    }),
+                )
+            }
+            // GKE measures running containers only.
+            Self::CloudMonitoring(gke) => {
+                let containers = gke.selector(namespace, pods);
+                (
+                    format!("kubernetes_io:container_uptime{{{containers}}}"),
+                    Box::new(move |which, resource| {
+                        let unit = if resource == "cpu" { "cores" } else { "bytes" };
+                        format!("kubernetes_io:container_{resource}_{which}_{unit}{{{containers}}}")
+                    }),
+                )
+            }
+        };
+        [
+            ("request", "cpu"),
+            ("limit", "cpu"),
+            ("request", "memory"),
+            ("limit", "memory"),
+        ]
+        .map(|(which, resource)| allotted(&of(which, resource), &containers))
     }
 
     async fn range(
@@ -326,8 +374,18 @@ async fn usage(
             .await
             .and_then(|answer| series(&answer))
     };
-    let (cpu, memory) = futures::try_join!(ask(cpu), ask(memory))?;
-    let samples = combine(cpu, memory);
+    let allotted = source.allotted_queries(&object.namespace, &pods_pattern);
+    // Without them the charts show what is allotted now, as they would without history.
+    let allotted = async {
+        let asked = allotted.map(&ask);
+        futures::future::try_join_all(asked).await.ok()
+    };
+    let (usage, allotted) = futures::join!(
+        async { futures::try_join!(ask(cpu), ask(memory)) },
+        allotted
+    );
+    let (cpu, memory) = usage?;
+    let samples = combine(cpu, memory, allotted);
     if samples.is_empty() {
         return Ok(None);
     }
@@ -363,6 +421,16 @@ fn pods_pattern(kind: &KindId, name: &str, pods: &[&str]) -> Option<String> {
     Some(pattern)
 }
 
+/// The sum of `set` over `containers`, which it is part of, where every one of them has it; -1
+/// where some don't, as then there is no total; and nothing where nothing is known. Zero counts as
+/// left out, which is how GKE may report a limit that isn't set.
+fn allotted(set: &str, containers: &str) -> String {
+    let set = format!("({set} > 0)");
+    format!(
+        "(sum({set}) and (count({set}) == count({containers}))) or (count({containers}) * 0 - 1)"
+    )
+}
+
 /// A name as it matches itself in a PromQL regular expression. Names hold only letters, digits,
 /// `-` and `.`, and the dot needs escaping twice: once for the string and once for the pattern.
 fn literal(name: &str) -> String {
@@ -395,12 +463,36 @@ fn series(answer: &Value) -> Result<BTreeMap<i64, f64>, ServiceError> {
         .collect())
 }
 
-/// The moments both were measured.
-fn combine(cpu: BTreeMap<i64, f64>, memory: BTreeMap<i64, f64>) -> Vec<Sample> {
+/// The moments both were measured, with what was allotted then, as [`allotted`] answers. A
+/// source that knows nothing of what was allotted, at any time, leaves it out.
+fn combine(
+    cpu: BTreeMap<i64, f64>,
+    memory: BTreeMap<i64, f64>,
+    allotted: Option<Vec<BTreeMap<i64, f64>>>,
+) -> Vec<Sample> {
+    let allotted = allotted.filter(|series| series.iter().any(|points| !points.is_empty()));
     cpu.into_iter()
         .filter_map(|(time, cpu)| {
             let memory = *memory.get(&time)?;
-            Some(Sample { time, cpu, memory })
+            let at = |which: usize| {
+                let series = allotted.as_ref()?;
+                series[which]
+                    .get(&time)
+                    .copied()
+                    .filter(|value| *value >= 0.)
+            };
+            let allotted = allotted.as_ref().map(|_| Allotted {
+                cpu_request: at(0),
+                cpu_limit: at(1),
+                memory_request: at(2),
+                memory_limit: at(3),
+            });
+            Some(Sample {
+                time,
+                cpu,
+                memory,
+                allotted,
+            })
         })
         .collect()
 }
@@ -507,6 +599,63 @@ mod tests {
     }
 
     #[test]
+    fn limits_are_asked_for_running_containers_and_left_out_when_one_has_none() {
+        let prometheus = Source::Prometheus(Prometheus {
+            namespace: "monitoring".into(),
+            service: "prometheus".into(),
+            port: "9090".into(),
+        });
+        let [cpu_request, cpu_limit, memory_request, memory_limit] =
+            prometheus.allotted_queries("shop", "web-.*");
+        let pods = r#"namespace="shop",pod=~"web-.*""#;
+        let running = format!(
+            r#"(max by (namespace, pod) (kube_pod_status_phase{{{pods},phase="Running"}}) == 1)"#
+        );
+        let set = format!(
+            r#"(max by (namespace, pod, container) (kube_pod_container_resource_limits{{{pods},resource="cpu"}}) * on (namespace, pod) group_left () {running} > 0)"#
+        );
+        let all = format!(
+            "max by (namespace, pod, container) (kube_pod_container_info{{{pods}}}) * on (namespace, pod) group_left () {running}"
+        );
+        assert_eq!(
+            cpu_limit,
+            format!("(sum({set}) and (count({set}) == count({all}))) or (count({all}) * 0 - 1)")
+        );
+        assert!(cpu_request.contains(
+            r#"kube_pod_container_resource_requests{namespace="shop",pod=~"web-.*",resource="cpu"}"#
+        ));
+        assert!(
+            memory_request
+                .contains(r#"resource_requests{namespace="shop",pod=~"web-.*",resource="memory"}"#)
+        );
+        assert!(
+            memory_limit
+                .contains(r#"resource_limits{namespace="shop",pod=~"web-.*",resource="memory"}"#)
+        );
+
+        let gke = Source::CloudMonitoring(Gke {
+            project: "acme".into(),
+            location: "us-east1".into(),
+            cluster: "prod".into(),
+        });
+        let [cpu_request, cpu_limit, memory_request, memory_limit] =
+            gke.allotted_queries("shop", "web-.*");
+        let containers = r#"monitored_resource="k8s_container",project_id="acme",location="us-east1",cluster_name="prod",namespace_name="shop",pod_name=~"web-.*""#;
+        assert!(cpu_request.contains(&format!(
+            "kubernetes_io:container_cpu_request_cores{{{containers}}}"
+        )));
+        assert!(cpu_limit.contains(&format!(
+            "kubernetes_io:container_cpu_limit_cores{{{containers}}}"
+        )));
+        assert!(memory_request.contains(&format!(
+            "kubernetes_io:container_memory_request_bytes{{{containers}}}"
+        )));
+        assert!(memory_limit.contains(&format!(
+            "count(kubernetes_io:container_uptime{{{containers}}})"
+        )));
+    }
+
+    #[test]
     fn answers_are_lined_up_by_time() {
         let answer = |values: Value| {
             json!({ "status": "success", "data": { "resultType": "matrix", "result": [
@@ -521,12 +670,36 @@ mod tests {
         .unwrap();
         let memory = series(&answer(json!([[115, "2048"], [130, "4096"]]))).unwrap();
         assert_eq!(
-            combine(cpu, memory),
+            combine(cpu.clone(), memory.clone(), None),
             vec![Sample {
                 time: 115,
                 cpu: 0.25,
-                memory: 2048.
+                memory: 2048.,
+                allotted: None,
             }]
+        );
+        // A source with no history of limits is as one that wasn't asked.
+        let nothing = vec![BTreeMap::new(); 4];
+        assert_eq!(
+            combine(cpu.clone(), memory.clone(), Some(nothing))[0].allotted,
+            None
+        );
+        // -1 is a limit some container leaves out.
+        let points = |values: &[(i64, f64)]| values.iter().copied().collect::<BTreeMap<_, _>>();
+        let allotted = vec![
+            points(&[(115, 0.5)]),
+            points(&[(115, -1.)]),
+            points(&[]),
+            points(&[(115, 4096.)]),
+        ];
+        assert_eq!(
+            combine(cpu, memory, Some(allotted))[0].allotted,
+            Some(Allotted {
+                cpu_request: Some(0.5),
+                cpu_limit: None,
+                memory_request: None,
+                memory_limit: Some(4096.),
+            })
         );
         let none = json!({ "status": "success", "data": { "resultType": "matrix", "result": [] } });
         assert!(series(&none).unwrap().is_empty());
