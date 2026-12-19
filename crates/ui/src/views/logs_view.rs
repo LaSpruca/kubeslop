@@ -294,6 +294,37 @@ impl LogsView {
         }
     }
 
+    /// Copy and Select all, which the keys also do.
+    fn context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        window.focus(&self.lines_focus, cx);
+        let focus = &self.lines_focus;
+        let items = vec![
+            overlays::command(
+                "Copy",
+                Box::new(Copy),
+                self.selected_text().is_some(),
+                focus,
+                window,
+                cx,
+            ),
+            overlays::command(
+                "Select all",
+                Box::new(SelectAll),
+                !self.matching.is_empty(),
+                focus,
+                window,
+                cx,
+            ),
+        ];
+        overlays::show_menu(items, event.position, window, cx);
+    }
+
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         let (Some(first), Some(last)) = (self.matching.front(), self.matching.back()) else {
             return;
@@ -711,6 +742,7 @@ impl Render for LogsView {
                     .on_action(cx.listener(Self::copy))
                     .on_action(cx.listener(Self::select_all))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::context_menu))
                     .on_mouse_move(cx.listener(Self::mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
                     .cursor_text()

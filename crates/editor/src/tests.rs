@@ -286,3 +286,102 @@ fn json_has_no_comments(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("secondary-/");
     assert_eq!(text(&editor, cx), "{\"a\": 1}");
 }
+
+/// The labels a right click at `offset` offers, with whether each can be used.
+fn menu_at(
+    editor: &gpui::Entity<Editor>,
+    offset: usize,
+    cx: &mut VisualTestContext,
+) -> Vec<(String, bool)> {
+    let shown: Rc<std::cell::RefCell<Vec<(String, bool)>>> = Rc::default();
+    let record = shown.clone();
+    cx.update(|_, cx| {
+        crate::set_context_menu_handler(cx, move |request, _, _| {
+            *record.borrow_mut() = request
+                .entries
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    crate::ContextMenuEntry::Command { label, enabled, .. } => {
+                        Some((label.to_string(), enabled))
+                    }
+                    crate::ContextMenuEntry::Separator => None,
+                })
+                .collect();
+        })
+    });
+    let at = editor.read_with(cx, |editor, _| {
+        let positions = editor.positions.as_ref().unwrap();
+        positions.caret_bounds(editor, offset).unwrap().center()
+    });
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    shown.take()
+}
+
+fn offered(menu: &[(String, bool)]) -> Vec<&str> {
+    menu.iter().map(|(label, _)| label.as_str()).collect()
+}
+
+fn enabled(menu: &[(String, bool)], label: &str) -> bool {
+    menu.iter().any(|(item, on)| item == label && *on)
+}
+
+#[gpui::test]
+fn right_clicks_offer_what_fits(cx: &mut TestAppContext) {
+    let (editor, cx) = open("name: web\nport: 80", cx);
+    let menu = menu_at(&editor, 3, cx);
+    assert_eq!(
+        offered(&menu),
+        [
+            "Undo",
+            "Redo",
+            "Cut",
+            "Copy",
+            "Paste",
+            "Select all",
+            "Find…",
+            "Toggle comment",
+            "Fold all",
+            "Unfold all"
+        ]
+    );
+    assert!(!enabled(&menu, "Copy"), "nothing is selected");
+    assert!(!enabled(&menu, "Undo"), "nothing to undo yet");
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.caret(), 3, "the caret moves to the click")
+    });
+
+    // A click inside the selection keeps it, for the commands to act on.
+    editor.update(cx, |editor, cx| editor.go_to(0..4, cx));
+    let menu = menu_at(&editor, 2, cx);
+    assert!(enabled(&menu, "Copy") && enabled(&menu, "Cut"));
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.selection(), Selection { tail: 0, head: 4 })
+    });
+
+    cx.simulate_input("x");
+    let menu = menu_at(&editor, 0, cx);
+    assert!(enabled(&menu, "Undo"));
+
+    editor.update(cx, |editor, cx| editor.set_read_only(true, cx));
+    let menu = menu_at(&editor, 0, cx);
+    assert_eq!(
+        offered(&menu),
+        ["Copy", "Select all", "Find…", "Fold all", "Unfold all"],
+        "nothing that would change the text"
+    );
+}
+
+#[gpui::test]
+fn text_fields_offer_editing_only(cx: &mut TestAppContext) {
+    cx.update(bind_keys);
+    let (editor, cx) = cx.add_window_view(|window, cx| Editor::single_line("", window, cx));
+    cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+    cx.simulate_input("hello");
+    let menu = menu_at(&editor, 1, cx);
+    assert_eq!(
+        offered(&menu),
+        ["Undo", "Redo", "Cut", "Copy", "Paste", "Select all"]
+    );
+}

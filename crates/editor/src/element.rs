@@ -839,6 +839,22 @@ impl EditorElement {
 
         window.on_mouse_event({
             let (editor, hitbox) = (self.editor.clone(), layout.hitbox.clone());
+            move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Right
+                    && hitbox.is_hovered(window)
+                {
+                    editor.update(cx, |editor, cx| {
+                        editor.open_context_menu(event.position, window, cx)
+                    });
+                    // Not also the menu of whatever row or panel the editor sits in.
+                    cx.stop_propagation();
+                }
+            }
+        });
+
+        window.on_mouse_event({
+            let (editor, hitbox) = (self.editor.clone(), layout.hitbox.clone());
             let (thumb, chevrons, gutter) = (layout.thumb, layout.chevrons.clone(), layout.gutter);
             move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble

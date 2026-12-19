@@ -36,6 +36,7 @@ impl Overlays {
     pub fn init(cx: &mut App) -> Entity<Self> {
         let overlays = cx.new(|_| Self::default());
         cx.set_global(Handle(overlays.clone()));
+        editor::set_context_menu_handler(cx, show_editor_menu);
         overlays
     }
 
@@ -59,6 +60,75 @@ impl Overlays {
         }
         cx.notify();
     }
+}
+
+/// A key as the title bar writes them: symbols on a Mac, and words elsewhere, as in "Ctrl Shift Z".
+fn keys_text(keystroke: &gpui::KeybindingKeystroke, os: gpui::OperatingSystem) -> String {
+    if os == gpui::OperatingSystem::Mac {
+        return keystroke.display(os).to_string();
+    }
+    let modifiers = keystroke.modifiers();
+    let mut parts: Vec<String> = [
+        (modifiers.control, "Ctrl"),
+        (modifiers.alt, "Alt"),
+        (modifiers.shift, "Shift"),
+        (modifiers.platform, "Super"),
+    ]
+    .into_iter()
+    .filter(|(held, _)| *held)
+    .map(|(_, name)| name.to_string())
+    .collect();
+    let key = keystroke.key();
+    let mut letters = key.chars();
+    parts.push(match (letters.next(), letters.as_str()) {
+        (Some(first), rest) => first.to_uppercase().chain(rest.chars()).collect(),
+        (None, _) => String::new(),
+    });
+    parts.join(" ")
+}
+
+/// The menu for a right click in any editor or text field, in the style of the app's other menus,
+/// with each command's keys beside it.
+fn show_editor_menu(request: editor::ContextMenuRequest, window: &mut Window, cx: &mut App) {
+    let items = request
+        .entries
+        .into_iter()
+        .map(|entry| match entry {
+            editor::ContextMenuEntry::Separator => MenuItem::Separator,
+            editor::ContextMenuEntry::Command {
+                label,
+                action,
+                enabled,
+            } => command(label, action, enabled, &request.focus, window, cx),
+        })
+        .collect();
+    show_menu(items, request.position, window, cx);
+}
+
+/// A menu item that sends `action` to what `focus` belongs to, showing the keys that do the same.
+pub fn command(
+    label: impl Into<SharedString>,
+    action: Box<dyn gpui::Action>,
+    enabled: bool,
+    focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+) -> MenuItem {
+    let os = cx.platform_info().os;
+    let keys = window
+        .highest_precedence_binding_for_action_in(action.as_ref(), focus)
+        .map(|binding| {
+            let keys = binding.keystrokes().iter();
+            let keys = keys.map(|keystroke| keys_text(keystroke, os));
+            keys.collect::<Vec<_>>().join(", ").into()
+        });
+    let focus = focus.clone();
+    MenuItem::plain(label, move |window, cx| {
+        window.focus(&focus, cx);
+        window.dispatch_action(action.boxed_clone(), cx);
+    })
+    .disabled(!enabled)
+    .shortcut(keys)
 }
 
 pub fn show_menu(items: Vec<MenuItem>, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
@@ -314,4 +384,30 @@ pub(crate) fn bind_keys(cx: &mut App) {
             ("escape", Box::new(menu::Cancel)),
         ],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{KeybindingKeystroke, Keystroke, OperatingSystem};
+
+    use super::keys_text;
+
+    #[test]
+    fn writes_keys_as_the_title_bar_does() {
+        let keys = |text: &'static str, os| {
+            let keystroke = Keystroke::parse(text).expect("a valid keystroke");
+            keys_text(&KeybindingKeystroke::from_keystroke(keystroke), os)
+        };
+        assert_eq!(keys("ctrl-c", OperatingSystem::Linux), "Ctrl C");
+        assert_eq!(
+            keys("ctrl-shift-z", OperatingSystem::Windows),
+            "Ctrl Shift Z"
+        );
+        assert_eq!(
+            keys("ctrl-alt-shift-[", OperatingSystem::Linux),
+            "Ctrl Alt Shift ["
+        );
+        assert_eq!(keys("ctrl-space", OperatingSystem::Linux), "Ctrl Space");
+        assert_eq!(keys("cmd-c", OperatingSystem::Mac), "⌘C");
+    }
 }

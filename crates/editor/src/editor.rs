@@ -9,6 +9,7 @@ mod actions;
 mod apache;
 pub mod assist;
 mod buffer;
+mod context_menu;
 mod display_map;
 mod element;
 mod find;
@@ -32,6 +33,7 @@ pub use actions::*;
 use assist::CompletionMenu;
 pub use assist::{Assist, Completion, Diagnostic, Hover, Severity};
 pub use buffer::{Buffer, Point, Selection};
+pub use context_menu::{ContextMenuEntry, ContextMenuRequest, set_context_menu_handler};
 use display_map::DisplayMap;
 use element::{EditorElement, PositionMap};
 use find::FindState;
@@ -235,6 +237,13 @@ impl Editor {
 
     pub fn set_suggest_on_focus(&mut self, suggest: bool) {
         self.suggest_on_focus = suggest;
+    }
+
+    /// Where `offset` is drawn, for tests that click on text.
+    #[doc(hidden)]
+    pub fn caret_position(&self, offset: usize) -> Option<ScreenPoint<Pixels>> {
+        let positions = self.positions.as_ref()?;
+        Some(positions.caret_bounds(self, offset)?.center())
     }
 
     /// The suggestions on show, for tests of views that give an editor some.

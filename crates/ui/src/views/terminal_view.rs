@@ -295,6 +295,28 @@ impl TerminalView {
         }
     }
 
+    /// Copy and Paste, which the keys also do.
+    fn context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        window.focus(&self.focus_handle, cx);
+        let selected = self.selection.is_some_and(|(start, end)| start != end);
+        let clipboard = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|text| !text.is_empty());
+        let focus = &self.focus_handle;
+        let items = vec![
+            overlays::command("Copy", Box::new(Copy), selected, focus, window, cx),
+            overlays::command("Paste", Box::new(Paste), clipboard, focus, window, cx),
+        ];
+        overlays::show_menu(items, event.position, window, cx);
+    }
+
     fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
@@ -633,6 +655,7 @@ impl Render for TerminalView {
             .child(
                 div()
                     .id("terminal")
+                    .debug_selector(|| "terminal".into())
                     .key_context("Terminal")
                     .track_focus(&self.focus_handle)
                     .flex_1()
@@ -654,6 +677,7 @@ impl Render for TerminalView {
                             cx.notify();
                         }),
                     )
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::context_menu))
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                         if event.pressed_button == Some(MouseButton::Left) {
                             let at = this.cell_at(event.position);

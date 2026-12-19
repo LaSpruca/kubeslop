@@ -1077,6 +1077,139 @@ fn config_files_are_recognised(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn editors_have_a_menu_on_right_click(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let view = open(checkout(), "YAML", cx);
+    let editor = view.read_with(cx, |view, cx| {
+        view.yaml().unwrap().read(cx).editor().clone()
+    });
+    let right_click = |at: Point<Pixels>, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+        settle(cx);
+    };
+    let choose = |label: &'static str, cx: &mut VisualTestContext| {
+        let selector: &'static str = Box::leak(format!("menu {label}").into_boxed_str());
+        let item = cx.debug_bounds(selector).expect("the menu offers it");
+        cx.simulate_click(item.center(), Modifiers::default());
+        settle(cx);
+    };
+    let inside = editor.read_with(cx, |editor, _| editor.text().len() / 2);
+    let at = cx
+        .update(|_, cx| editor.read(cx).caret_position(inside))
+        .expect("the text is on screen");
+
+    right_click(at, cx);
+    choose("Select all", cx);
+    let (selected, text) =
+        editor.read_with(cx, |editor, _| (editor.selection().range(), editor.text()));
+    assert_eq!(selected, 0..text.len());
+    right_click(at, cx);
+    choose("Copy", cx);
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some(text.as_str()));
+
+    // A text field in a list gets the same menu, not the list's.
+    cx.update(|window, cx| shell::open_list(ListKey::kind("", "pods"), None, window, cx));
+    settle(cx);
+    let filter = cx
+        .debug_bounds("filter input")
+        .expect("the filter is on screen");
+    right_click(filter.center(), cx);
+    assert!(cx.debug_bounds("menu Paste").is_some());
+    assert!(
+        cx.debug_bounds("menu Find…").is_none(),
+        "a field has no find"
+    );
+}
+
+fn right_click(at: Point<Pixels>, cx: &mut VisualTestContext) {
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+    settle(cx);
+}
+
+/// Whether the open menu offers `label`, and whether it can be chosen.
+fn menu_item(label: &str, cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+    let selector: &'static str = Box::leak(format!("menu {label}").into_boxed_str());
+    cx.debug_bounds(selector)
+}
+
+fn clipboard(cx: &mut VisualTestContext) -> String {
+    cx.read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default()
+}
+
+#[gpui::test]
+fn logs_copy_from_a_right_click(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    let view = open(checkout(), "Logs", cx);
+    let logs = view.read_with(cx, |view, _| view.logs().unwrap());
+    let line = (0..1000)
+        .find_map(|index| {
+            let selector: &'static str = Box::leak(format!("log text {index}").into_boxed_str());
+            cx.debug_bounds(selector)
+        })
+        .expect("some lines are on screen");
+    let at = line.center() + point(px(0.), px(60.));
+
+    right_click(at, cx);
+    let select_all = menu_item("Select all", cx).expect("logs offer Select all");
+    assert!(menu_item("Copy", cx).is_some(), "and Copy");
+    cx.simulate_click(select_all.center(), Modifiers::default());
+    settle(cx);
+    right_click(at, cx);
+    let copy = menu_item("Copy", cx).unwrap();
+    cx.simulate_click(copy.center(), Modifiers::default());
+    settle(cx);
+    let copied = clipboard(cx);
+    let first = logs.read_with(cx, |logs, _| logs.shown(0).unwrap().to_string());
+    assert!(copied.starts_with(&first), "every line: {copied:?}");
+    assert!(copied.lines().count() > 3);
+}
+
+#[gpui::test]
+fn the_terminal_copies_and_pastes_from_a_right_click(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let pods = cx.update(|_, cx| {
+        AppState::get(cx)
+            .resources
+            .clone()
+            .update(cx, |resources, cx| {
+                resources.list(&ListKey::kind("", "pods"), cx)
+            })
+    });
+    settle(cx);
+    let pod = pods.read_with(cx, |pods, _| pods.entries()[0].row.object.clone());
+    let view = open(pod, "Shell", cx);
+    let terminal = view.read_with(cx, |view, _| view.terminal().unwrap());
+    let screen = |cx: &mut VisualTestContext| terminal.read_with(cx, |view, _| view.contents());
+    let area = cx
+        .debug_bounds("terminal")
+        .expect("the terminal is on screen");
+
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("whoami\n".into()));
+    right_click(area.center(), cx);
+    let paste = menu_item("Paste", cx).expect("the terminal offers Paste");
+    cx.simulate_click(paste.center(), Modifiers::default());
+    settle(cx);
+    assert!(screen(cx).contains("whoami\napp\n"), "{}", screen(cx));
+
+    // Copy takes what was dragged over.
+    let top = area.origin + point(px(12.), px(12.));
+    drag(top, top + point(px(300.), px(0.)), cx);
+    right_click(area.center(), cx);
+    let copy = menu_item("Copy", cx).expect("and Copy");
+    cx.simulate_click(copy.center(), Modifiers::default());
+    settle(cx);
+    let copied = clipboard(cx);
+    assert!(!copied.trim().is_empty());
+    assert!(screen(cx).contains(copied.trim()), "{copied:?}");
+}
+
+#[gpui::test]
 fn completion_comes_from_the_schema(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
     let view = open(checkout(), "YAML", cx);

@@ -20,6 +20,8 @@ pub enum MenuItem {
         checked: bool,
         danger: bool,
         disabled: bool,
+        /// The keys that do the same, shown at the right.
+        shortcut: Option<SharedString>,
         handler: Handler,
     },
     Header(SharedString),
@@ -43,6 +45,7 @@ impl MenuItem {
             checked: false,
             danger: false,
             disabled: false,
+            shortcut: None,
             handler: Rc::new(handler),
         }
     }
@@ -57,6 +60,7 @@ impl MenuItem {
             checked: false,
             danger: false,
             disabled: false,
+            shortcut: None,
             handler: Rc::new(handler),
         }
     }
@@ -78,6 +82,13 @@ impl MenuItem {
     pub fn disabled(mut self, value: bool) -> Self {
         if let Self::Action { disabled, .. } = &mut self {
             *disabled = value;
+        }
+        self
+    }
+
+    pub fn shortcut(mut self, keys: Option<SharedString>) -> Self {
+        if let Self::Action { shortcut, .. } = &mut self {
+            *shortcut = keys;
         }
         self
     }
@@ -214,6 +225,7 @@ impl Render for Menu {
                         checked,
                         danger,
                         disabled,
+                        shortcut,
                         ..
                     } => {
                         let color = match (*danger, *disabled) {
@@ -240,6 +252,14 @@ impl Render for Menu {
                             })
                             .children(icon.map(|icon| Icon::new(icon).size(14.).color(icon_color)))
                             .child(div().flex_1().truncate().child(label.clone()))
+                            .children(shortcut.clone().map(|keys| {
+                                div()
+                                    .flex_none()
+                                    .pl_4()
+                                    .text_size(px(11.))
+                                    .text_color(theme::faint())
+                                    .child(keys)
+                            }))
                             .when(*checked, |this| {
                                 this.child(
                                     Icon::new(IconName::Check).size(12.).color(theme::accent()),

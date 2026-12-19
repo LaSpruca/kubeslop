@@ -543,7 +543,13 @@ impl Render for FilterBar {
             }))
             .child(Icon::new(IconName::Search).size(13.).color(theme::faint()))
             .children(chips)
-            .child(div().flex_1().min_w(px(120.)).child(self.input.clone()))
+            .child(
+                div()
+                    .debug_selector(|| "filter input".into())
+                    .flex_1()
+                    .min_w(px(120.))
+                    .child(self.input.clone()),
+            )
             .children(suggestions)
     }
 }
