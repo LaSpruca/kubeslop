@@ -1252,6 +1252,57 @@ fn the_terminal_copies_and_pastes_from_a_right_click(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn simple_objects_show_their_contents_on_the_overview(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    let tabs = |cx: &mut VisualTestContext| {
+        ["Overview", "Data", "YAML", "Events"]
+            .into_iter()
+            .filter(|name| {
+                let selector: &'static str = Box::leak(format!("page tab {name}").into_boxed_str());
+                cx.debug_bounds(selector).is_some()
+            })
+            .collect::<Vec<_>>()
+    };
+    let object = |plural: &str, kind_name: &str, name: &str| ObjectRef {
+        kind: KindId::new("", "v1", plural),
+        kind_name: kind_name.into(),
+        name: name.into(),
+        ..checkout()
+    };
+
+    // A ConfigMap's keys are on its overview; its manifest keeps a tab.
+    let view = open(
+        object("configmaps", "ConfigMap", "checkout-config"),
+        "Overview",
+        cx,
+    );
+    assert_eq!(tabs(cx), ["Overview", "YAML", "Events"]);
+    assert!(view.read_with(cx, |view, _| view.data().is_some()));
+    assert!(
+        cx.debug_bounds("keys filter").is_some(),
+        "the keys are shown"
+    );
+
+    // Something with only metadata shows its manifest there instead.
+    let view = open(
+        object("serviceaccounts", "ServiceAccount", "default"),
+        "Overview",
+        cx,
+    );
+    assert_eq!(tabs(cx), ["Overview", "Events"]);
+    assert!(view.read_with(cx, |view, _| view.yaml().is_some()));
+    // Asking for the YAML tab goes to where the YAML is.
+    cx.update(|window, cx| show_tab(&view, "YAML", window, cx));
+    settle(cx);
+    assert_eq!(tabs(cx), ["Overview", "Events"]);
+
+    // A workload has plenty of its own to show, so its YAML stays on a tab.
+    open(checkout(), "Overview", cx);
+    assert!(tabs(cx).contains(&"YAML"));
+}
+
+#[gpui::test]
 fn completion_comes_from_the_schema(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
     let view = open(checkout(), "YAML", cx);

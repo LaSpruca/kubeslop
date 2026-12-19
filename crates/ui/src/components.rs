@@ -224,8 +224,11 @@ pub fn page_tab(
     label: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
+    let label = label.into();
+    let name = label.clone();
     div()
         .id(id)
+        .debug_selector(move || format!("page tab {name}"))
         .flex()
         .items_center()
         .gap_1p5()
@@ -239,7 +242,7 @@ pub fn page_tab(
         .text_color(if on { theme::text() } else { theme::muted() })
         .cursor_pointer()
         .hover(|this| this.text_color(theme::text()))
-        .child(label.into())
+        .child(label)
 }
 
 pub fn section_title(text: impl Into<SharedString>) -> Div {

@@ -45,6 +45,15 @@ enum Tab {
     Shell,
 }
 
+/// What the overview shows beneath an object's details, in place of a tab of its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Below {
+    /// The keys of a ConfigMap or Secret.
+    Data,
+    /// The manifest, for objects with nothing to show but their metadata.
+    Yaml,
+}
+
 /// Everything about one object, in a tab of its own.
 pub struct ObjectView {
     object: ObjectRef,
@@ -226,7 +235,59 @@ impl ObjectView {
         }
     }
 
+    /// What goes beneath the details: a ConfigMap's or Secret's keys, or the manifest of an
+    /// object the overview would otherwise have little to say about.
+    fn below(&self) -> Option<Below> {
+        let kind = &self.object.kind;
+        if kind.is("", "configmaps") || kind.is("", "secrets") {
+            return Some(Below::Data);
+        }
+        let detail = self.detail.as_ref()?;
+        let more = kind.runs_pods()
+            || self.charts.is_some()
+            || self.pods.is_some()
+            || !detail.containers.is_empty()
+            || !detail.conditions.is_empty();
+        (!more).then_some(Below::Yaml)
+    }
+
+    /// The tab that shows `tab`'s view, which is the overview for one shown beneath it.
+    fn shown_in(&self, tab: Tab) -> Tab {
+        match (tab, self.below()) {
+            (Tab::Data, Some(Below::Data)) | (Tab::Yaml, Some(Below::Yaml)) => Tab::Overview,
+            _ => tab,
+        }
+    }
+
+    fn ensure_yaml(
+        &mut self,
+        detail: Arc<ObjectDetail>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.yaml.is_none() {
+            let yaml = cx.new(|cx| YamlView::new(detail, window, cx));
+            // Its tab shows when there are unsaved changes.
+            cx.observe(&yaml, |_, _, cx| cx.notify()).detach();
+            self.yaml = Some(yaml);
+        }
+    }
+
+    fn ensure_data(
+        &mut self,
+        detail: Arc<ObjectDetail>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.is_none() {
+            let data = cx.new(|cx| DataView::new(detail, window, cx));
+            cx.observe(&data, |_, _, cx| cx.notify()).detach();
+            self.data = Some(data);
+        }
+    }
+
     fn select(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.shown_in(tab);
         self.tab = tab;
         self.create_tab(window, cx);
         let focus = match tab {
@@ -257,18 +318,13 @@ impl ObjectView {
                 .collect()
         };
         match self.tab {
-            Tab::Overview => {}
-            Tab::Yaml if self.yaml.is_none() => {
-                let yaml = cx.new(|cx| YamlView::new(detail, window, cx));
-                // The tab shows when there are unsaved changes.
-                cx.observe(&yaml, |_, _, cx| cx.notify()).detach();
-                self.yaml = Some(yaml);
-            }
-            Tab::Data if self.data.is_none() => {
-                let data = cx.new(|cx| DataView::new(detail, window, cx));
-                cx.observe(&data, |_, _, cx| cx.notify()).detach();
-                self.data = Some(data);
-            }
+            Tab::Overview => match self.below() {
+                Some(Below::Data) => self.ensure_data(detail.clone(), window, cx),
+                Some(Below::Yaml) => self.ensure_yaml(detail.clone(), window, cx),
+                None => {}
+            },
+            Tab::Yaml => self.ensure_yaml(detail.clone(), window, cx),
+            Tab::Data => self.ensure_data(detail.clone(), window, cx),
             Tab::Events if self.events.is_none() => {
                 let ObjectRef {
                     context,
@@ -518,8 +574,10 @@ impl ObjectView {
                 pods_bar(ready, wanted).into_any_element(),
             ));
         }
+        let keys_below = self.below() == Some(Below::Data);
         for (column, cell) in detail.columns.iter().zip(&row.cells) {
-            if !cell.is_empty() {
+            // The list's Keys column, which the keys beneath show in full.
+            if !cell.is_empty() && !(keys_below && column.name == "Keys") {
                 facts.push(fact(&column.name, text(cell.clone())));
             }
         }
@@ -579,7 +637,8 @@ impl ObjectView {
                 div().children(annotations).into_any_element(),
             ));
         }
-        if !detail.data_keys.is_empty() {
+        // Listed in full beneath, when the keys are.
+        if !detail.data_keys.is_empty() && self.below() != Some(Below::Data) {
             facts.push(fact(
                 "Keys",
                 tags(detail.data_keys.clone()).into_any_element(),
@@ -707,29 +766,56 @@ impl ObjectView {
             sections.push(section("Conditions").child(table().child(header).children(rows)));
         }
 
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .id("overview")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .restrict_scroll_to_axis()
-                    .track_scroll(&self.scroll)
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
-                    .children(sections.into_iter().map(|section| section.flex_none())),
-            )
-            .child(scrollbar(
-                &self.scroll,
-                &self.scrollbar,
-                gpui::Axis::Vertical,
-            ))
-            .into_any_element()
+        let below: Option<AnyElement> = match self.below() {
+            Some(Below::Data) => self.data.clone().map(|data| data.into_any_element()),
+            Some(Below::Yaml) => self.yaml.clone().map(|yaml| yaml.into_any_element()),
+            None => None,
+        };
+        let details = div()
+            .id("overview")
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.scroll)
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .children(sections.into_iter().map(|section| section.flex_none()));
+        let scrollbar = scrollbar(&self.scroll, &self.scrollbar, gpui::Axis::Vertical);
+        match below {
+            // The details stay in view above it, scrolling on their own when there are many.
+            Some(below) => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .max_h(relative(0.4))
+                        .flex()
+                        .flex_col()
+                        .child(details.min_h_0().flex_shrink(1.))
+                        .child(scrollbar),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .child(below),
+                )
+                .into_any_element(),
+            None => div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(details.size_full())
+                .child(scrollbar)
+                .into_any_element(),
+        }
     }
 
     fn render_events(&self, cx: &App) -> AnyElement {
@@ -973,11 +1059,12 @@ impl Render for ObjectView {
         };
         let capabilities = *AppState::get(cx).capabilities.read(cx);
         let kind = &self.object.kind;
+        let below = self.below();
         let mut tabs = vec![(Tab::Overview, "Overview")];
-        if kind.is("", "configmaps") || kind.is("", "secrets") {
-            tabs.push((Tab::Data, "Data"));
+        if below != Some(Below::Yaml) {
+            tabs.push((Tab::Yaml, "YAML"));
         }
-        tabs.extend([(Tab::Yaml, "YAML"), (Tab::Events, "Events")]);
+        tabs.push((Tab::Events, "Events"));
         if kind.runs_pods() {
             tabs.push((Tab::Logs, "Logs"));
         }
@@ -1008,7 +1095,15 @@ impl Render for ObjectView {
         let bar = page_tabs().children(tabs.into_iter().map(|(tab, label)| {
             page_tab(label, label, self.tab == tab)
                 .when(
-                    (tab == Tab::Yaml && yaml_unsaved) || (tab == Tab::Data && data_unsaved),
+                    match self.shown_in(tab) {
+                        Tab::Overview if tab == Tab::Overview => match below {
+                            Some(Below::Data) => data_unsaved,
+                            Some(Below::Yaml) => yaml_unsaved,
+                            None => false,
+                        },
+                        Tab::Yaml => yaml_unsaved,
+                        _ => false,
+                    },
                     |this| this.child(div().size(px(6.)).rounded_full().bg(theme::accent())),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
