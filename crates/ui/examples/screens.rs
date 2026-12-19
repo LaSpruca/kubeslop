@@ -1,9 +1,15 @@
 //! Draws the main screens to PNG files without opening a window:
 //! `cargo run -p ui --example screens -- <directory>`
+//!
+//! With `--readme`, draws the README's screenshots, dark and 2000 pixels wide:
+//! `cargo run -p ui --example screens -- --readme assets/screenshots`
+//!
+//! The README's are kept as 256-colour PNGs (`pngquant` or Pillow's `quantize`), a third the size.
 
 use std::{path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{AnyWindowHandle, App, AppContext as _, Entity, HeadlessAppContext, Window, px, size};
+use image::imageops::FilterType;
 use services_api::{ContextId, KindId, ObjectRef};
 use ui::{
     demo::DemoServices,
@@ -16,11 +22,18 @@ use ui::{
     views::resource_table,
 };
 
-struct DemoHost;
+struct DemoHost {
+    dark: bool,
+}
 
 impl Host for DemoHost {
     fn load_settings(&self) -> Option<String> {
-        Some(ui::demo::SETTINGS.into())
+        if !self.dark {
+            return Some(ui::demo::SETTINGS.into());
+        }
+        let mut settings: serde_json::Value = serde_json::from_str(ui::demo::SETTINGS).ok()?;
+        settings["theme"] = "dark".into();
+        Some(settings.to_string())
     }
 
     fn save_settings(&self, _: &str) -> anyhow::Result<()> {
@@ -33,6 +46,8 @@ struct Screens {
     window: AnyWindowHandle,
     directory: PathBuf,
     pods: Option<Entity<ResourceList>>,
+    /// How wide to scale what is drawn down to, if at all.
+    width: Option<u32>,
 }
 
 impl Screens {
@@ -86,7 +101,11 @@ impl Screens {
         self.cx
             .update_window(self.window, |_, window, _| window.refresh())?;
         self.cx.run_until_parked();
-        let image = self.cx.capture_screenshot(self.window)?;
+        let mut image = self.cx.capture_screenshot(self.window)?;
+        if let Some(width) = self.width {
+            let height = image.height() * width / image.width();
+            image = image::imageops::resize(&image, width, height, FilterType::Lanczos3);
+        }
         image.save(self.directory.join(format!("{name}.png")))?;
         Ok(())
     }
@@ -102,8 +121,8 @@ fn object(plural: &str, group: &str, kind: &str, name: &str) -> ObjectRef {
     }
 }
 
-fn main() -> anyhow::Result<()> {
-    let directory = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| ".".into()));
+/// The demo in a window, drawn into `directory`.
+fn start(directory: PathBuf, dark: bool, scaled_to: Option<u32>) -> anyhow::Result<Screens> {
     std::fs::create_dir_all(&directory)?;
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::bench_text_system(),
@@ -112,7 +131,7 @@ fn main() -> anyhow::Result<()> {
     );
     cx.update(|cx| {
         let services = DemoServices::new(cx.background_executor().clone(), false);
-        shell::init(Arc::new(services), Rc::new(DemoHost), cx);
+        shell::init(Arc::new(services), Rc::new(DemoHost { dark }), cx);
     });
     let window = cx.open_window(size(px(1360.), px(860.)), |window, cx| {
         cx.new(|cx| Shell::new(window, cx))
@@ -122,8 +141,38 @@ fn main() -> anyhow::Result<()> {
         window: window.into(),
         directory,
         pods: None,
+        width: scaled_to,
     };
     screens.settle(5);
+    Ok(screens)
+}
+
+/// What the README shows, under the names it uses: dark, and 2000 pixels wide.
+fn readme(directory: PathBuf) -> anyhow::Result<()> {
+    let mut screens = start(directory, true, Some(2000))?;
+    let checkout = object("deployments", "apps", "Deployment", "checkout");
+    screens.save("workloads")?;
+    screens.show_tab(checkout.clone(), "Overview")?;
+    screens.save("deployment")?;
+    screens.show_tab(checkout.clone(), "YAML")?;
+    screens.save("yaml")?;
+    screens.show_tab(checkout, "Logs")?;
+    let pod = screens.first_pod("checkout")?;
+    screens.show_tab(pod, "Shell")?;
+    screens.act(|window, cx| window.dispatch_action(Box::new(ui::workspace::SplitRight), cx))?;
+    screens.save("logs-and-shell")
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut arguments = std::env::args().skip(1).peekable();
+    if arguments.next_if_eq("--readme").is_some() {
+        let directory = arguments
+            .next()
+            .unwrap_or_else(|| "assets/screenshots".into());
+        return readme(PathBuf::from(directory));
+    }
+    let directory = PathBuf::from(arguments.next().unwrap_or_else(|| ".".into()));
+    let mut screens = start(directory, false, None)?;
     screens.save("workloads")?;
 
     screens.act(|window, cx| shell::open_list(ListKey::kind("", "pods"), None, window, cx))?;
