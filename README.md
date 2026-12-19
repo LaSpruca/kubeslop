@@ -15,10 +15,13 @@ A Kubernetes client for your desktop or your browser. It is written in Rust with
 - Opens shells in containers and on nodes, using [Ghostty](https://ghostty.org)'s terminal core.
   A node's shell comes from a short-lived privileged pod in `kube-system`; if the cluster can't
   pull `busybox`, set `node_shell_image` in the settings file to an image that has `nsenter`.
-- Charts CPU and memory against requests and limits. If the cluster runs Prometheus, the charts
-  reach back a week; kubeslop finds it through the API server, and you can name it per context
-  as `"prometheus": "namespace/service:port"` in the settings file, or `"off"`. Without it, the
-  metrics server's readings are recorded while you watch.
+- Charts CPU and memory against requests and limits. On GKE the charts reach back through
+  Google Cloud Monitoring, signed in the way the context's `gke-gcloud-auth-plugin` is (or, in a
+  pod, as the node's service account), which needs the Monitoring Viewer role. Elsewhere, if the
+  cluster runs Prometheus, they reach back a week; kubeslop finds it through the API server, and
+  you can name it per context as `"prometheus": "namespace/service:port"` in the settings file,
+  or `"off"` for neither. Without them, the metrics server's readings are recorded while you
+  watch.
 - Lists Helm releases across clusters, with their values, manifest, notes, history and what
   they made, read from the Secrets Helm keeps them in. Rolls them back and uninstalls them by
   running `helm`, which has to be installed where kubeslop runs for that. It doesn't install or

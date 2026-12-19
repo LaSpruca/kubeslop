@@ -1859,13 +1859,17 @@ async fn usage_reaches_back_as_far_as_prometheus_remembers(cx: &mut TestAppConte
             let (range, metrics) = charts.shown();
             let metrics = metrics.expect("usage");
             let first = metrics.samples.first().map(|sample| sample.time);
-            (range, first, metrics.prometheus.clone())
+            (range, first, metrics.source.clone())
         })
     };
 
     let from_prometheus = charts(cx);
     let (range, first, source) = first_and_range(&from_prometheus, cx);
-    assert_eq!(source.as_deref(), Some("monitoring/prometheus"));
+    assert_eq!(
+        source.as_deref(),
+        Some("Google Cloud Monitoring"),
+        "checkout runs in a GKE cluster"
+    );
     assert_eq!(range, 3600);
     let now = crate::time::now();
     assert!(

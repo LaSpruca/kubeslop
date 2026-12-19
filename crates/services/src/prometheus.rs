@@ -1,6 +1,7 @@
-//! Usage history from a Prometheus in the cluster. It is reached through the API server's
-//! proxy, so it needs nothing beyond what kubeconfig already allows, and it remembers usage from
-//! before anybody looked.
+//! Usage history from a Prometheus in the cluster, or from Google Cloud Monitoring for a GKE
+//! cluster, which answers the same queries. Prometheus is reached through the API server's proxy,
+//! so it needs nothing beyond what kubeconfig already allows. Either remembers usage from before
+//! anybody looked.
 
 use std::{
     collections::BTreeMap,
@@ -14,6 +15,7 @@ use tokio::{sync::mpsc, time::sleep};
 
 use crate::{
     cluster::Cluster,
+    gcp::{self, Gke},
     streams::{query_value, requests_and_limits},
 };
 
@@ -21,10 +23,6 @@ use crate::{
 const LOOK_AGAIN: Duration = Duration::from_secs(300);
 /// About this many points across a chart, whatever its range.
 const POINTS: i64 = 240;
-/// The fewest seconds between points: Prometheus seldom scrapes more often.
-const FINEST_STEP: i64 = 15;
-/// A rate needs a few scrapes inside its window to mean anything.
-const SHORTEST_WINDOW: i64 = 120;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prometheus {
@@ -37,11 +35,89 @@ pub struct Prometheus {
 /// The last search for Prometheus, and when it was made.
 pub type Found = tokio::sync::Mutex<Option<(Instant, Option<Prometheus>)>>;
 
-impl Prometheus {
+/// Somewhere usage history can be asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Prometheus(Prometheus),
+    CloudMonitoring(Gke),
+}
+
+impl Source {
+    /// How the charts say where usage came from.
     pub fn name(&self) -> String {
-        format!("{}/{}", self.namespace, self.service)
+        match self {
+            Self::Prometheus(prometheus) => format!(
+                "Prometheus at {}/{}",
+                prometheus.namespace, prometheus.service
+            ),
+            Self::CloudMonitoring(_) => "Google Cloud Monitoring".into(),
+        }
     }
 
+    /// The fewest seconds between points. Prometheus seldom scrapes more often than every 15
+    /// seconds; GKE measures every minute.
+    fn finest_step(&self) -> i64 {
+        match self {
+            Self::Prometheus(_) => 15,
+            Self::CloudMonitoring(_) => 60,
+        }
+    }
+
+    /// CPU and memory used by the containers of the pods in `namespace` that match `pods`.
+    /// A rate needs a few measurements inside its window to mean anything.
+    fn queries(&self, namespace: &str, pods: &str, step: i64) -> (String, String) {
+        match self {
+            Self::Prometheus(_) => {
+                let window = step.max(120);
+                let containers = format!(
+                    r#"namespace="{namespace}",pod=~"{pods}",container!="",container!="POD""#
+                );
+                (
+                    format!(
+                        "sum(rate(container_cpu_usage_seconds_total{{{containers}}}[{window}s]))"
+                    ),
+                    format!("sum(container_memory_working_set_bytes{{{containers}}})"),
+                )
+            }
+            Self::CloudMonitoring(gke) => {
+                let window = step.max(180);
+                let containers = gke.selector(namespace, pods);
+                (
+                    format!(
+                        "sum(rate(kubernetes_io:container_cpu_core_usage_time{{{containers}}}[{window}s]))"
+                    ),
+                    // What can't be reclaimed, as the working set is.
+                    format!(
+                        r#"sum(kubernetes_io:container_memory_used_bytes{{{containers},memory_type="non-evictable"}})"#
+                    ),
+                )
+            }
+        }
+    }
+
+    async fn range(
+        &self,
+        cluster: &Cluster,
+        query: &str,
+        start: i64,
+        end: i64,
+        step: i64,
+    ) -> Result<Value, ServiceError> {
+        let query_string = format!(
+            "query={}&start={start}&end={end}&step={step}",
+            query_value(query)
+        );
+        match self {
+            Self::Prometheus(prometheus) => {
+                let path = prometheus.path(&format!("query_range?{query_string}"));
+                cluster.get(&path).await
+            }
+            Self::CloudMonitoring(gke) => gcp::query_range(cluster, gke, &query_string).await,
+        }
+    }
+}
+
+impl Prometheus {
     fn path(&self, api: &str) -> String {
         format!(
             "/api/v1/namespaces/{}/services/{}:{}/proxy/api/v1/{api}",
@@ -67,19 +143,31 @@ impl Prometheus {
     }
 }
 
-/// The Prometheus to ask: the one named, unless that says `off`, or else one found in the
-/// cluster.
-pub async fn find(cluster: &Cluster, named: Option<&str>) -> Option<Prometheus> {
+/// Where to ask for usage history, in order: the Prometheus named, alone; or else Cloud
+/// Monitoring for a GKE cluster, then a Prometheus found in the cluster. Nothing when the name is
+/// `off`.
+pub async fn sources(cluster: &Cluster, named: Option<&str>) -> Vec<Source> {
     if let Some(named) = named.map(str::trim).filter(|named| !named.is_empty()) {
         if named.eq_ignore_ascii_case("off") {
-            return None;
+            return Vec::new();
         }
         let parsed = Prometheus::parse(named);
         if parsed.is_none() {
             log::warn!("{named:?} isn't a Prometheus service; write it as namespace/name:port");
         }
-        return parsed;
+        return parsed.map(Source::Prometheus).into_iter().collect();
     }
+    let mut sources: Vec<_> = gcp::find(cluster)
+        .await
+        .map(Source::CloudMonitoring)
+        .into_iter()
+        .collect();
+    sources.extend(find(cluster).await.map(Source::Prometheus));
+    sources
+}
+
+/// A Prometheus found in the cluster.
+async fn find(cluster: &Cluster) -> Option<Prometheus> {
     // Held while looking, so charts opening together share one search.
     let mut found = cluster.prometheus.lock().await;
     if let Some((when, found)) = &*found
@@ -173,21 +261,27 @@ fn candidate(service: &Value) -> Option<(u8, Prometheus)> {
 /// nothing, when Prometheus has no usage for the object, so it can be measured another way.
 pub async fn follow(
     cluster: &Cluster,
-    prometheus: &Prometheus,
+    source: &Source,
     object: &ObjectRef,
     range: i64,
     events: &mpsc::Sender<Event>,
 ) -> bool {
     let range = range.clamp(300, 30 * 86_400);
-    let step = (range / POINTS).max(FINEST_STEP);
+    let step = (range / POINTS).max(source.finest_step());
     let mut first = true;
     loop {
-        let event = match usage(cluster, prometheus, object, range, step).await {
+        let event = match usage(cluster, source, object, range, step).await {
             Ok(Some(snapshot)) => Event::Metrics(snapshot),
-            Ok(None) | Err(_) if first => return false,
+            Err(error) if first => {
+                if let Source::CloudMonitoring(_) = source {
+                    gcp::failed(cluster, &error.message).await;
+                }
+                return false;
+            }
+            Ok(None) if first => return false,
             Ok(None) => Event::Metrics(MetricsSnapshot {
-                unavailable: Some("Prometheus has no usage for this lately.".into()),
-                prometheus: Some(prometheus.name()),
+                unavailable: Some(format!("{} has no usage for this lately.", source.name())),
+                source: Some(source.name()),
                 ..MetricsSnapshot::default()
             }),
             Err(error) => Event::Failed(error),
@@ -205,7 +299,7 @@ pub async fn follow(
 
 async fn usage(
     cluster: &Cluster,
-    prometheus: &Prometheus,
+    source: &Source,
     object: &ObjectRef,
     range: i64,
     step: i64,
@@ -222,22 +316,15 @@ async fn usage(
         .iter()
         .filter(|pod| pod.data["status"]["phase"] == "Running")
         .collect();
-    let containers = format!(
-        r#"namespace="{}",pod=~"{pods_pattern}",container!="",container!="POD""#,
-        object.namespace
-    );
-    let window = step.max(SHORTEST_WINDOW);
-    let cpu = format!("sum(rate(container_cpu_usage_seconds_total{{{containers}}}[{window}s]))");
-    let memory = format!("sum(container_memory_working_set_bytes{{{containers}}})");
+    let (cpu, memory) = source.queries(&object.namespace, &pods_pattern, step);
     // Whole steps, so points stay where they were from one answer to the next.
     let end = Timestamp::now().as_second() / step * step;
     let start = end - range / step * step;
     let ask = |query: String| async move {
-        let path = prometheus.path(&format!(
-            "query_range?query={}&start={start}&end={end}&step={step}",
-            query_value(&query)
-        ));
-        cluster.get(&path).await.and_then(|answer| series(&answer))
+        source
+            .range(cluster, &query, start, end, step)
+            .await
+            .and_then(|answer| series(&answer))
     };
     let (cpu, memory) = futures::try_join!(ask(cpu), ask(memory))?;
     let samples = combine(cpu, memory);
@@ -246,7 +333,7 @@ async fn usage(
     }
     Ok(Some(MetricsSnapshot {
         samples,
-        prometheus: Some(prometheus.name()),
+        source: Some(source.name()),
         ..requests_and_limits(&running)
     }))
 }

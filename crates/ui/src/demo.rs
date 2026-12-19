@@ -1612,13 +1612,15 @@ impl DemoServices {
             .boxed()
     }
 
-    /// From the pretend Prometheus, as far back as asked, unless it is turned off: then six
-    /// hours, as if recorded.
+    /// From the pretend Prometheus (or, in the pretend GKE clusters, Cloud Monitoring), as far
+    /// back as asked, unless it is turned off: then six hours, as if recorded.
     fn metrics(&self, object: ObjectRef, range: i64, prometheus: Option<String>) -> EventStream {
         let prometheus = match prometheus.as_deref().map(str::trim) {
             Some(off) if off.eq_ignore_ascii_case("off") => None,
-            Some(named) if !named.is_empty() => Some(named.to_string()),
-            _ => Some("monitoring/prometheus".to_string()),
+            Some(named) if !named.is_empty() => Some(format!("Prometheus at {named}")),
+            // The pretend GKE clusters have Cloud Monitoring, as real ones do.
+            _ if object.context.0.starts_with("gke-") => Some("Google Cloud Monitoring".into()),
+            _ => Some("Prometheus at monitoring/prometheus".to_string()),
         };
         let (step, points) = match &prometheus {
             Some(_) => {
@@ -1665,7 +1667,7 @@ impl DemoServices {
                     memory_limit: Some(pods * 536_870_912.),
                     unavailable: (pods == 0.)
                         .then(|| "No running pods, so there is no usage to chart.".into()),
-                    prometheus,
+                    source: prometheus,
                 };
                 Some((Event::Metrics(snapshot), false))
             }

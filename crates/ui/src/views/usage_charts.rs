@@ -77,7 +77,7 @@ impl UsageCharts {
                     match event {
                         Event::Metrics(metrics) => {
                             // Recorded usage goes back only so far.
-                            if metrics.prometheus.is_none() {
+                            if metrics.source.is_none() {
                                 this.range = this.range.min(RECORDED);
                             }
                             this.metrics = Some(metrics)
@@ -102,11 +102,12 @@ impl UsageCharts {
 
     pub fn show_range(&mut self, range: i64, cx: &mut Context<Self>) {
         self.range = range;
-        // Prometheus is asked for each range; what was recorded is all here already.
+        // Prometheus or Cloud Monitoring is asked for each range; what was recorded is all here
+        // already.
         if self
             .metrics
             .as_ref()
-            .is_some_and(|metrics| metrics.prometheus.is_some())
+            .is_some_and(|metrics| metrics.source.is_some())
         {
             self._task = Self::subscribe(self.object.clone(), range, cx);
         }
@@ -470,7 +471,7 @@ impl Render for UsageCharts {
             .samples
             .first()
             .map_or(0, |first| now() - first.time);
-        let source = metrics.prometheus.clone();
+        let source = metrics.source.clone();
         let offered = match source {
             Some(_) => RANGES.len(),
             None => RANGES.partition_point(|(_, length)| *length <= RECORDED),
@@ -500,7 +501,7 @@ impl Render for UsageCharts {
                     .child(*label)
             });
         let note = match &source {
-            Some(name) => Some(format!("From Prometheus at {name}")),
+            Some(name) => Some(format!("From {name}")),
             None => (recorded < self.range).then(|| {
                 format!(
                     "Recorded while you watch: {} so far",

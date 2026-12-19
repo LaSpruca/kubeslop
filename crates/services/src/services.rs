@@ -3,6 +3,7 @@
 mod actions;
 mod cluster;
 mod forwards;
+mod gcp;
 mod helm;
 mod json_path;
 mod node_shell;

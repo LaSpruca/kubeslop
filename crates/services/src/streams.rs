@@ -399,10 +399,10 @@ pub async fn metrics(
     prometheus: Option<String>,
     events: mpsc::Sender<Event>,
 ) {
-    if let Some(found) = prometheus::find(&cluster, prometheus.as_deref()).await
-        && prometheus::follow(&cluster, &found, &object, range, &events).await
-    {
-        return;
+    for source in prometheus::sources(&cluster, prometheus.as_deref()).await {
+        if prometheus::follow(&cluster, &source, &object, range, &events).await {
+            return;
+        }
     }
     let (recording, mut updates) = {
         let mut open = cluster.recordings.lock();

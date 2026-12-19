@@ -165,7 +165,8 @@ pub enum Topic {
         /// Seconds back from now. Usage from Prometheus covers this much; usage recorded here
         /// covers what was recorded, whatever this says.
         range: i64,
-        /// Where Prometheus is, as `namespace/service[:port]`, or `off`. Otherwise one is
+        /// Where Prometheus is, as `namespace/service[:port]`, or `off` to only record usage
+        /// here. Otherwise Cloud Monitoring is asked for a GKE cluster, then a Prometheus is
         /// looked for.
         prometheus: Option<String>,
     },

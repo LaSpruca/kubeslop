@@ -70,6 +70,8 @@ pub struct Cluster {
     pub recordings: Recordings,
     /// Where Prometheus was found, if it was, so each chart needn't look again.
     pub prometheus: crate::prometheus::Found,
+    /// What is known of Google Cloud Monitoring for this cluster.
+    pub gcp: crate::gcp::State,
     /// Set once kubeconfig says to reach this context in another way.
     successor: watch::Sender<Option<Arc<Cluster>>>,
 }
@@ -129,6 +131,23 @@ fn run_outside_sandbox(helper: &mut ExecConfig, path: Option<String>) {
     helper.args = Some(arguments);
 }
 
+/// A client for `config`. Building one can run a sign-in helper, which blocks until it is done.
+pub async fn connect(config: Config) -> Result<Client, ServiceError> {
+    let failed = |message: String| ServiceError::new(ErrorKind::Disconnected, message);
+    let built = tokio::task::spawn_blocking({
+        let runtime = tokio::runtime::Handle::current();
+        move || {
+            let _entered = runtime.enter();
+            Client::try_from(config)
+        }
+    });
+    match tokio::time::timeout(SIGN_IN_TIMEOUT, built).await {
+        Ok(Ok(client)) => client.map_err(|error| failed(root_cause(&error))),
+        Ok(Err(panic)) => Err(failed(panic.to_string())),
+        Err(_) => Err(failed("Signing in took too long".into())),
+    }
+}
+
 /// The server and user of a context, which is all that connecting depends on: other contexts, the
 /// current one and its namespace can change without disturbing anything.
 ///
@@ -180,6 +199,7 @@ impl Cluster {
             lists: Lists::default(),
             recordings: Recordings::default(),
             prometheus: Default::default(),
+            gcp: Default::default(),
             successor: watch::Sender::new(None),
         }
     }
@@ -309,19 +329,52 @@ impl Cluster {
         let failed = |message: String| ServiceError::new(ErrorKind::Disconnected, message);
         let mut config = self.config().await.map_err(failed)?;
         config.default_retry = retries;
-        // Building a client can run a sign-in helper, which blocks until it is done.
-        let built = tokio::task::spawn_blocking({
-            let runtime = tokio::runtime::Handle::current();
-            move || {
-                let _entered = runtime.enter();
-                Client::try_from(config)
-            }
+        connect(config).await
+    }
+
+    /// The names a kubeconfig gives this context and its cluster, which for GKE say where the
+    /// cluster is. Nothing when running inside a cluster.
+    pub fn kubeconfig_names(&self) -> Vec<String> {
+        let Source::Kubeconfig { config, context } = &self.source else {
+            return Vec::new();
+        };
+        let cluster = config
+            .contexts
+            .iter()
+            .find(|known| known.name == *context)
+            .and_then(|known| Some(known.context.as_ref()?.cluster.clone()));
+        std::iter::once(context.clone()).chain(cluster).collect()
+    }
+
+    pub fn in_cluster(&self) -> bool {
+        matches!(self.source, Source::InCluster { .. })
+    }
+
+    /// A client for a Google API at `url`, signed in the way this context signs in to its
+    /// cluster, when that is with `gke-gcloud-auth-plugin`: its token is a Google one. The plugin
+    /// is asked again whenever the token runs out.
+    pub async fn google_client(&self, url: &str) -> Result<Option<Client>, ServiceError> {
+        let failed = |message: String| ServiceError::new(ErrorKind::Other, message);
+        let mut config = self.config().await.map_err(failed)?;
+        let signs_in_with_gke = config.auth_info.exec.as_ref().is_some_and(|helper| {
+            std::iter::once(helper.command.as_deref().unwrap_or_default())
+                .chain(helper.args.iter().flatten().map(String::as_str))
+                .any(|part| part.contains("gke-gcloud-auth-plugin"))
         });
-        match tokio::time::timeout(SIGN_IN_TIMEOUT, built).await {
-            Ok(Ok(client)) => client.map_err(|error| failed(root_cause(&error))),
-            Ok(Err(panic)) => Err(failed(panic.to_string())),
-            Err(_) => Err(failed("Signing in took too long".into())),
+        if !signs_in_with_gke {
+            return Ok(None);
         }
+        config.cluster_url = url
+            .parse()
+            .map_err(|_| failed(format!("{url} isn't a URL")))?;
+        // The cluster's own certificate authority has nothing to say about Google's.
+        config.root_cert = None;
+        config.root_cert_file = None;
+        config.tls_server_name = None;
+        config.accept_invalid_certs = false;
+        config.auth_info.impersonate = None;
+        config.auth_info.impersonate_groups = None;
+        connect(config).await.map(Some)
     }
 
     pub async fn api(
