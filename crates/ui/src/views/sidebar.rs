@@ -80,6 +80,16 @@ impl Sidebar {
         // For the counts next to the lists that are open.
         cx.observe(&state.resources, |_, _, cx| cx.notify())
             .detach();
+        // The divider above the contexts can be reset by a double click.
+        let mut height = state.settings.read(cx).get().contexts_height;
+        cx.observe(&state.settings, move |_, settings, cx| {
+            let now = settings.read(cx).get().contexts_height;
+            if now != height {
+                height = now;
+                cx.notify();
+            }
+        })
+        .detach();
         let mut sidebar = Self {
             nav: Vec::new(),
             kinds: Vec::new(),

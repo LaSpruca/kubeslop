@@ -153,6 +153,17 @@ impl KeysEditor {
             field.set_read_only(!can_edit, cx);
             field
         });
+        // The width is shared by every list of keys, and reset by a double click on the divider.
+        let mut width = list_width(cx);
+        let settings = AppState::get(cx).settings.clone();
+        cx.observe(&settings, move |_, _, cx| {
+            let now = list_width(cx);
+            if now != width {
+                width = now;
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&name_field, |this, field, event, cx| {
             if *event == EditorEvent::Edited {
                 let name = field.read(cx).text();
@@ -809,7 +820,11 @@ impl KeysEditor {
                 size_text(*size)
             ))
             .into_any_element(),
-            (_, Some(editor)) => div().flex_1().min_h_0().child(editor).into_any_element(),
+            (_, Some(editor)) => div()
+                .flex_1()
+                .min_h_0()
+                .child(editor.cached(crate::components::kept()))
+                .into_any_element(),
             (_, None) => empty("").into_any_element(),
         };
         div()

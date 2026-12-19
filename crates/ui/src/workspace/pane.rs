@@ -686,7 +686,10 @@ impl Render for Pane {
                     .on_drop(cx.listener(|this, tabs: &DraggedTabs, _, cx| {
                         this.dropped(tabs, this.drop, cx)
                     }))
-                    .children(self.active_item().map(|item| item.view()))
+                    .children(
+                        self.active_item()
+                            .map(|item| item.view().cached(crate::components::kept())),
+                    )
                     .children(highlight),
             )
     }

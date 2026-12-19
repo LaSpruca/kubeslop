@@ -713,7 +713,7 @@ impl Render for Shell {
                             .flex_none()
                             .w(px(width))
                             .h_full()
-                            .child(self.sidebar.clone()),
+                            .child(self.sidebar.clone().cached(crate::components::kept())),
                     )
                     .child(
                         div()

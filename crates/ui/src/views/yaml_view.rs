@@ -385,7 +385,10 @@ impl Render for YamlView {
                                 .on_click(cx.listener(|this, _, _, cx| this.review(cx))),
                         )
                     });
-                let editor = div().flex_1().min_h_0().child(self.editor.clone());
+                let editor = div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.editor.clone().cached(crate::components::kept()));
                 (bar, editor.into_any_element())
             }
         };

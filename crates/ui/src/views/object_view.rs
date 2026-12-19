@@ -30,7 +30,7 @@ use crate::{
         resources::{Entry, ResourceList},
     },
     theme,
-    time::{age, format},
+    time::{self, age, format},
     workspace::pane::Item,
 };
 
@@ -77,6 +77,7 @@ pub struct ObjectView {
     scrollbar: ScrollbarState,
     focus_handle: FocusHandle,
     _updates: Task<()>,
+    _ages: Task<()>,
 }
 
 pub fn key(object: &ObjectRef) -> String {
@@ -134,7 +135,27 @@ impl ObjectView {
             scrollbar: ScrollbarState::default(),
             focus_handle: cx.focus_handle(),
             _updates: updates,
+            _ages: time::keep_ages_current(cx, Self::newest),
         }
+    }
+
+    /// When the newest thing it shows an age for was created.
+    fn newest(&self, cx: &App) -> Option<i64> {
+        let detail = self.detail.as_ref()?;
+        let lists = [
+            self.pods.as_ref().map(|(_, list)| list),
+            self.revisions.as_ref(),
+            self.events.as_ref(),
+        ];
+        let listed = lists
+            .into_iter()
+            .flatten()
+            .filter_map(|list| list.read(cx).newest());
+        let conditions = detail.conditions.iter().map(|condition| condition.since);
+        std::iter::once(detail.row.created)
+            .chain(conditions)
+            .chain(listed)
+            .max()
     }
 
     #[cfg(test)]
@@ -1222,7 +1243,7 @@ impl Render for ObjectView {
                 (Some(terminal), _) => div()
                     .flex_1()
                     .min_h_0()
-                    .child(terminal.clone())
+                    .child(terminal.clone().cached(crate::components::kept()))
                     .into_any_element(),
                 (None, Some((_, pods))) if pods.read(cx).is_loading() => {
                     empty("Looking for a running pod…").into_any_element()

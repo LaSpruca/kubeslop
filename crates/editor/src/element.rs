@@ -574,8 +574,8 @@ fn layout(
     let mut line_numbers = Vec::new();
     let mut chevrons = Vec::new();
     let mut ellipses = Vec::new();
-    let hovering_gutter =
-        hitbox.is_hovered(window) && window.mouse_position().x < text_bounds.left();
+    // Hitboxes made in this prepaint can't be hovered yet, so the mouse handler keeps track.
+    let hovering_gutter = editor.hovering_gutter;
     for (index, row, line) in rows.iter() {
         let row_origin = positions.row_origin(*index);
         if full && *index == caret_row && editor.selection.is_empty() {

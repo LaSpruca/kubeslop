@@ -11,9 +11,16 @@ use crate::theme;
 const THICKNESS: Pixels = px(10.);
 const MIN_THUMB: Pixels = px(28.);
 
-/// Where the thumb was grabbed, kept by the view between frames.
+/// Kept by the view between frames.
 #[derive(Clone, Default)]
-pub struct ScrollbarState(Rc<Cell<Option<Pixels>>>);
+pub struct ScrollbarState(Rc<Inner>);
+
+#[derive(Default)]
+struct Inner {
+    /// Where the thumb was grabbed.
+    grab: Cell<Option<Pixels>>,
+    hovered: Cell<bool>,
+}
 
 /// Overlays a scrollbar on a relatively positioned parent. It must come after the element it
 /// scrolls, so that it sees this frame's size and not the last one's.
@@ -31,7 +38,9 @@ pub fn scrollbar(handle: &ScrollHandle, state: &ScrollbarState, axis: Axis) -> i
             let Some((thumb, hitbox)) = state_of_frame else {
                 return;
             };
-            let active = state.0.get().is_some() || hitbox.is_hovered(window);
+            let hovered = hitbox.is_hovered(window);
+            state.0.hovered.set(hovered);
+            let active = state.0.grab.get().is_some() || hovered;
             let mut quad = fill(
                 thumb,
                 theme::muted().opacity(if active { 0.55 } else { 0.28 }),
@@ -52,7 +61,7 @@ pub fn scrollbar(handle: &ScrollHandle, state: &ScrollbarState, axis: Axis) -> i
                 }
             };
             window.on_mouse_event({
-                let (state, drag_to) = (state.clone(), drag_to.clone());
+                let (state, drag_to, hitbox) = (state.clone(), drag_to.clone(), hitbox.clone());
                 move |event: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble
                         && event.button == MouseButton::Left
@@ -63,10 +72,24 @@ pub fn scrollbar(handle: &ScrollHandle, state: &ScrollbarState, axis: Axis) -> i
                         } else {
                             length / 2.
                         };
-                        state.0.set(Some(grab));
+                        state.0.grab.set(Some(grab));
                         drag_to(along(event.position), grab);
                         window.refresh();
                         cx.stop_propagation();
+                    }
+                }
+            });
+            // The thumb brightens under the pointer. A view whose drawing is reused would otherwise
+            // not hear that it has to draw it again.
+            let view = window.current_view();
+            window.on_mouse_event({
+                let state = state.clone();
+                move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hitbox.is_hovered(window) != state.0.hovered.get()
+                    {
+                        state.0.hovered.set(!state.0.hovered.get());
+                        cx.notify(view);
                     }
                 }
             });
@@ -74,7 +97,7 @@ pub fn scrollbar(handle: &ScrollHandle, state: &ScrollbarState, axis: Axis) -> i
                 let state = state.clone();
                 move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture
-                        && let Some(grab) = state.0.get()
+                        && let Some(grab) = state.0.grab.get()
                     {
                         drag_to(along(event.position), grab);
                         window.refresh();
@@ -83,7 +106,7 @@ pub fn scrollbar(handle: &ScrollHandle, state: &ScrollbarState, axis: Axis) -> i
                 }
             });
             window.on_mouse_event(move |_: &MouseUpEvent, _, window, _| {
-                if state.0.take().is_some() {
+                if state.0.grab.take().is_some() {
                     window.refresh();
                 }
             });

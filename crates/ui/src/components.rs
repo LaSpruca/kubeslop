@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use gpui::{
     AnyView, App, AppContext as _, Div, ElementId, Hsla, IntoElement, ParentElement, Pixels,
-    Render, RenderOnce, SharedString, Stateful, Styled, TimedTransformation, Transformation,
-    Window, div, prelude::*, px, radians, relative, svg,
+    Render, RenderOnce, SharedString, Stateful, StyleRefinement, Styled, TimedTransformation,
+    Transformation, Window, div, prelude::*, px, radians, relative, svg,
 };
 use services_api::{Connection, Status, Tone};
 
@@ -18,6 +18,16 @@ pub use menu::{Menu, MenuItem};
 pub use scrollbar::{ScrollbarState, scrollbar};
 
 use crate::{assets::IconName, stores::contexts::Selected, theme};
+
+/// The layout of a view whose drawing is kept between frames: it fills its parent. A kept view
+/// is laid out without being drawn, so it can't size itself to what it holds.
+///
+/// A kept view draws again only when it, or a view inside it, is notified. So it has to observe
+/// every store it reads while drawing, rather than counting on some other view's change to
+/// redraw the window.
+pub fn kept() -> StyleRefinement {
+    StyleRefinement::default().size_full()
+}
 
 #[derive(IntoElement)]
 pub struct Icon {

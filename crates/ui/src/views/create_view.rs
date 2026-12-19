@@ -306,6 +306,9 @@ impl CreateView {
             .update(cx, |resources, cx| {
                 resources.list(&ListKey::kind("", "namespaces"), cx)
             });
+        // The header names the cluster, which can be renamed.
+        let contexts_store = AppState::get(cx).contexts.clone();
+        cx.observe(&contexts_store, |_, _, cx| cx.notify()).detach();
         // Once they arrive, the namespace written can be checked.
         cx.observe(&namespaces, |this, _, cx| {
             this.check_soon(cx);
@@ -902,7 +905,7 @@ impl Render for CreateView {
                 _ => div()
                     .flex_1()
                     .min_h_0()
-                    .child(self.editor.clone())
+                    .child(self.editor.clone().cached(crate::components::kept()))
                     .into_any_element(),
             },
         };

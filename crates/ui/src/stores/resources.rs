@@ -77,8 +77,9 @@ impl ResourceStore {
             )
         });
         self.lists.insert(key.clone(), list.downgrade());
-        // Let the sidebar pick up counts as they arrive.
+        // Let the sidebar pick up counts as they arrive, and drop them when the list closes.
         cx.observe(&list, |_, _, cx| cx.notify()).detach();
+        cx.observe_release(&list, |_, _, cx| cx.notify()).detach();
         list
     }
 
@@ -261,11 +262,19 @@ impl ResourceList {
     }
 
     fn fade_highlights(&mut self, cx: &mut Context<Self>) {
-        if self.fade.is_some() || self.changed.is_empty() {
+        if self.fade.is_some() {
             return;
         }
+        // Until the oldest highlight is due to go, but not so often that a stream of changes
+        // redraws the list over and over.
+        let Some(oldest) = self.changed.values().min() else {
+            return;
+        };
+        let wait = HIGHLIGHT
+            .saturating_sub(oldest.elapsed())
+            .max(Duration::from_millis(250));
         self.fade = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(HIGHLIGHT).await;
+            cx.background_executor().timer(wait).await;
             this.update(cx, |this, cx| {
                 this.fade = None;
                 this.changed.retain(|_, at| at.elapsed() < HIGHLIGHT);
@@ -280,6 +289,15 @@ impl ResourceList {
         self.changed
             .get(uid)
             .is_some_and(|at| at.elapsed() < HIGHLIGHT)
+    }
+
+    /// When the newest row was created.
+    pub fn newest(&self) -> Option<i64> {
+        self.feeds
+            .values()
+            .flat_map(|feed| feed.rows.values())
+            .map(|row| row.created)
+            .max()
     }
 
     pub fn uids(&self) -> impl Iterator<Item = &Arc<str>> {

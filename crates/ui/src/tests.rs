@@ -708,6 +708,7 @@ fn the_list_of_keys_is_resized_by_its_divider(cx: &mut TestAppContext) {
     let divider = cx
         .debug_bounds("keys divider")
         .expect("the divider is on screen");
+    let start = divider.center();
     drag(
         divider.center(),
         divider.center() + point(px(100.), px(0.)),
@@ -741,6 +742,12 @@ fn the_list_of_keys_is_resized_by_its_divider(cx: &mut TestAppContext) {
         click_count: 2,
     });
     assert_eq!(width(cx), None, "a double click puts it back");
+    cx.run_until_parked();
+    let back = cx.debug_bounds("keys divider").unwrap().center();
+    assert!(
+        (back.x - start.x).abs() < px(2.),
+        "and the divider moves back on screen: {back:?}, from {start:?}"
+    );
 }
 
 #[gpui::test]

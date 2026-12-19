@@ -107,6 +107,7 @@ pub struct ResourceTable {
     scroll: UniformListScrollHandle,
     horizontal: ScrollHandle,
     scrollbars: (ScrollbarState, ScrollbarState),
+    _ages: Task<()>,
 }
 
 impl ResourceTable {
@@ -234,6 +235,7 @@ impl ResourceTable {
             scroll: UniformListScrollHandle::new(),
             horizontal: ScrollHandle::new(),
             scrollbars: Default::default(),
+            _ages: time::keep_ages_current(cx, |table: &Self, cx| table.list.read(cx).newest()),
         };
         table.prepare(cx);
         table
