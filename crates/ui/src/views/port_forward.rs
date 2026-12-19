@@ -405,11 +405,16 @@ impl ForwardDialog {
             .map(|entry| {
                 let object = entry.row.object.clone();
                 let cluster = contexts.label(&object.context, cx);
-                let label = match many {
-                    true => format!("{} ({cluster})", target_label(&object)),
-                    false => target_label(&object),
-                };
-                (label, cluster, object)
+                // With several clusters the label names it, to tell the same name apart, so it
+                // isn't said again beside it.
+                match many {
+                    true => (
+                        format!("{} ({cluster})", target_label(&object)),
+                        String::new(),
+                        object,
+                    ),
+                    false => (target_label(&object), cluster, object),
+                }
             })
             .collect();
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
@@ -894,9 +899,10 @@ impl Render for ForwardsPanel {
                             .child(
                                 IconButton::new(
                                     SharedString::from(format!("stop {id}")),
-                                    IconName::Close,
+                                    IconName::Stop,
                                     "Stop forwarding",
                                 )
+                                .danger()
                                 .on_click(move |_, _, cx| {
                                     let forwards = AppState::get(cx).forwards.clone();
                                     forwards.update(cx, |forwards, cx| forwards.stop(&id, cx));

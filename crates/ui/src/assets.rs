@@ -78,6 +78,7 @@ icons! {
     Spinner => "spinner",
     SplitDown => "split-down",
     SplitRight => "split-right",
+    Stop => "stop",
     Storage => "storage",
     Terminal => "terminal",
     Trash => "trash",

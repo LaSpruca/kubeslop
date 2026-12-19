@@ -124,6 +124,7 @@ pub struct IconButton {
     size: f32,
     active: bool,
     disabled: bool,
+    danger: bool,
     tooltip: SharedString,
     on_click: Option<ClickHandler>,
 }
@@ -137,6 +138,7 @@ impl IconButton {
             size: 14.,
             active: false,
             disabled: false,
+            danger: false,
             tooltip: tooltip.into(),
             on_click: None,
         }
@@ -157,6 +159,12 @@ impl IconButton {
         self
     }
 
+    /// Red, for one that ends or removes something.
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -168,7 +176,9 @@ impl IconButton {
 
 impl RenderOnce for IconButton {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let color = if self.active {
+        let color = if self.danger {
+            theme::error()
+        } else if self.active {
             theme::text()
         } else {
             theme::muted()

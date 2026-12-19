@@ -7,6 +7,10 @@ use gpui::{
 
 use crate::{Editor, style::EditorStyle};
 
+/// Above everything else floating, the app's dialogs and menus included: suggestions belong to
+/// the editor being typed in, wherever it is, and an editor drops them once it loses focus.
+const POPOVER_PRIORITY: usize = 10;
+
 const ROW_HEIGHT: f32 = 24.;
 const MAX_ROWS: usize = 10;
 
@@ -165,6 +169,6 @@ fn floating(
             .snap_to_window_with_margin(px(8.))
             .child(content),
     )
-    .with_priority(2)
+    .with_priority(POPOVER_PRIORITY)
     .into_any_element()
 }
