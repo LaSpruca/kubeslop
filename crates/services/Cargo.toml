@@ -26,7 +26,8 @@ services-api.workspace = true
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 base64 = "0.22"
 flate2 = "1"
-tokio = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 
 [dev-dependencies]

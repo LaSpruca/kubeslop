@@ -423,6 +423,69 @@ fn resources(
         .collect()
 }
 
+/// What can be done to a release.
+pub enum Change {
+    Rollback(u32),
+    Uninstall,
+}
+
+/// Has `helm` make the change, so its hooks run and objects are updated the way it does it.
+pub async fn change(
+    cluster: &Cluster,
+    object: &ObjectRef,
+    change: Change,
+) -> Result<(), ServiceError> {
+    let (access, _kubeconfig) = cluster.command_line_access()?;
+    let mut command = tokio::process::Command::new("helm");
+    match change {
+        Change::Rollback(revision) => {
+            command.args(["rollback", &object.name, &revision.to_string()])
+        }
+        Change::Uninstall => command.args(["uninstall", &object.name]),
+    };
+    command
+        .args(["--namespace", &object.namespace, "--timeout", "5m"])
+        .args(access)
+        .stdin(std::process::Stdio::null());
+    let output = command.output().await.map_err(|error| {
+        let message = match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                "This needs helm, which isn't installed where kubeslop runs.".to_string()
+            }
+            _ => format!("helm couldn't be started: {error}"),
+        };
+        ServiceError::new(ErrorKind::Other, message)
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(ServiceError::new(
+        ErrorKind::Other,
+        helm_error(&String::from_utf8_lossy(&output.stderr)),
+    ))
+}
+
+/// What helm said went wrong, without its log lines and prefix.
+fn helm_error(stderr: &str) -> String {
+    let lines: Vec<_> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with("level=") && !line.starts_with("WARNING")
+        })
+        .collect();
+    let message = lines
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix("Error: "))
+        .map(str::to_string)
+        .unwrap_or_else(|| lines.join("\n"));
+    match message.is_empty() {
+        true => "helm failed without saying why".into(),
+        false => message,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
@@ -536,6 +599,14 @@ mod tests {
             .collect();
         assert_eq!(history, [(4, "Deployed".into()), (3, "Superseded".into())]);
         assert!(detail.first_deployed.is_some());
+    }
+
+    #[test]
+    fn helm_errors_are_kept_short() {
+        let stderr = "level=WARN msg=\"upgrade failed\" name=web\nError: release: not found\n";
+        assert_eq!(helm_error(stderr), "release: not found");
+        assert_eq!(helm_error("something odd\n"), "something odd");
+        assert_eq!(helm_error(""), "helm failed without saying why");
     }
 
     #[test]

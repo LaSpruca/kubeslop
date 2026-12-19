@@ -1693,6 +1693,71 @@ fn helm_releases_are_listed_and_opened(cx: &mut TestAppContext) {
     assert_eq!(active_object(cx), made);
 }
 
+#[gpui::test]
+fn a_helm_release_is_rolled_back_then_uninstalled(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let releases = ListKey::kind("helm.sh", "releases");
+    cx.update(|window, cx| shell::navigate(Destination::List(releases.clone()), false, window, cx));
+    settle(cx);
+    click_row("row grafana", cx);
+    let view = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view()
+            .downcast::<crate::views::helm_release_view::HelmReleaseView>()
+            .unwrap()
+    });
+    let release =
+        |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.release().cloned());
+    let before = release(cx).expect("it was read");
+    let context = view.read_with(cx, |view, _| view.object().context.clone());
+    // The row of this release in this context, as the list shows it.
+    let listed = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let list = AppState::get(cx)
+                .resources
+                .read(cx)
+                .open_list(&releases)
+                .unwrap();
+            let entries = list.read(cx).entries();
+            entries
+                .iter()
+                .find(|entry| {
+                    entry.row.object.context == context && &*entry.row.object.name == "grafana"
+                })
+                .map(|entry| entry.cell("Revision").to_string())
+        })
+    };
+    assert_eq!(listed(cx), Some(before.revision.to_string()));
+
+    let earlier = before.revision - 1;
+    view.update(cx, |view, cx| view.roll_back(earlier, cx));
+    settle(cx);
+    let after = release(cx).expect("still there");
+    assert_eq!(
+        after.revision,
+        before.revision + 1,
+        "a rollback is a new revision"
+    );
+    assert_eq!(
+        after.history[0].description,
+        format!("Rollback to {earlier}")
+    );
+    assert_eq!(
+        listed(cx),
+        Some(after.revision.to_string()),
+        "the list follows"
+    );
+
+    view.update(cx, |view, cx| view.uninstall(cx));
+    settle(cx);
+    assert!(
+        release(cx).is_some(),
+        "the last known state stays on screen"
+    );
+    assert!(cx.debug_bounds("page tab History").is_some());
+    assert_eq!(listed(cx), None, "it is gone from the list");
+}
+
 /// Reading a view while it is being updated panics, and only real input finds where that happens.
 #[gpui::test]
 #[ignore = "takes a minute"]

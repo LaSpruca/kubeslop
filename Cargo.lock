@@ -6106,6 +6106,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "services-api",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tower",

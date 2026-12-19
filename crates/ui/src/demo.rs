@@ -34,6 +34,16 @@ struct State {
     /// Pretended: nothing listens on these ports.
     forwards: Vec<PortForward>,
     forwards_revision: u64,
+    /// What was done to the pretend Helm releases, by context, namespace and name.
+    helm: HashMap<(ContextId, String, String), HelmChanges>,
+    helm_revision: u64,
+}
+
+#[derive(Default)]
+struct HelmChanges {
+    /// The revisions rolled back to, in order.
+    rollbacks: Vec<u32>,
+    uninstalled: bool,
 }
 
 #[derive(Clone)]
@@ -273,43 +283,62 @@ fn release_status(status: &str) -> Status {
     }
 }
 
-fn release_rows(context: &ContextId) -> Vec<Arc<Row>> {
+fn release_rows(context: &ContextId, state: &State) -> Vec<Arc<Row>> {
     let seed = i64::from(hash(&context.0) % 50);
-    RELEASES
-        .iter()
-        .enumerate()
-        .map(
-            |(index, (name, namespace, chart, version, app, revision, status, _))| {
-                Arc::new(Row {
-                    uid: format!("helm:{namespace}/{name}").into(),
-                    object: ObjectRef {
-                        context: context.clone(),
-                        kind: KindId::helm_release(),
-                        kind_name: "HelmRelease".into(),
-                        namespace: (*namespace).into(),
-                        name: (*name).into(),
-                    },
-                    status: release_status(status),
-                    created: now() - 3600 * (5 + 31 * index as i64 + seed),
-                    pods: None,
-                    system: false,
-                    cells: vec![
-                        (*chart).into(),
-                        (*version).into(),
-                        (*app).into(),
-                        revision.to_string(),
-                    ],
-                })
+    let mut rows = Vec::new();
+    for (index, (name, namespace, chart, version, app, revision, status, _)) in
+        RELEASES.iter().enumerate()
+    {
+        let key = (context.clone(), namespace.to_string(), name.to_string());
+        let changes = state.helm.get(&key);
+        if changes.is_some_and(|changes| changes.uninstalled) {
+            continue;
+        }
+        let rolled = changes.map_or(0, |changes| changes.rollbacks.len() as u32);
+        let (revision, status, created) = match rolled {
+            0 => (
+                *revision,
+                *status,
+                now() - 3600 * (5 + 31 * index as i64 + seed),
+            ),
+            _ => (revision + rolled, "deployed", now()),
+        };
+        rows.push(Arc::new(Row {
+            uid: format!("helm:{namespace}/{name}").into(),
+            object: ObjectRef {
+                context: context.clone(),
+                kind: KindId::helm_release(),
+                kind_name: "HelmRelease".into(),
+                namespace: (*namespace).into(),
+                name: (*name).into(),
             },
-        )
-        .collect()
+            status: release_status(status),
+            created,
+            pods: None,
+            system: false,
+            cells: vec![
+                (*chart).into(),
+                (*version).into(),
+                (*app).into(),
+                revision.to_string(),
+            ],
+        }));
+    }
+    rows
 }
 
-fn release_detail(object: &ObjectRef) -> Result<Response, ServiceError> {
-    let Some((name, namespace, chart, version, app, revision, status, made)) = RELEASES
+fn release_detail(object: &ObjectRef, state: &State) -> Result<Response, ServiceError> {
+    let key = (
+        object.context.clone(),
+        object.namespace.to_string(),
+        object.name.to_string(),
+    );
+    let changes = state.helm.get(&key);
+    let found = RELEASES
         .iter()
         .find(|release| release.0 == &*object.name && release.1 == &*object.namespace)
-    else {
+        .filter(|_| !changes.is_some_and(|changes| changes.uninstalled));
+    let Some((name, namespace, chart, version, app, revision, status, made)) = found else {
         return Err(ServiceError::new(
             ErrorKind::NotFound,
             "This release no longer exists.",
@@ -373,6 +402,30 @@ fn release_detail(object: &ObjectRef) -> Result<Response, ServiceError> {
             }
         })
         .collect::<Vec<_>>();
+    let mut history = history;
+    let rollbacks = changes.map_or(&[][..], |changes| changes.rollbacks.as_slice());
+    for (index, to) in rollbacks.iter().enumerate() {
+        for earlier in &mut history {
+            earlier.status = release_status("superseded");
+        }
+        history.insert(
+            0,
+            HelmRevision {
+                revision: revision + index as u32 + 1,
+                status: release_status("deployed"),
+                chart: format!("{chart}-{version}"),
+                app_version: (*app).into(),
+                updated: Some(now()),
+                description: format!("Rollback to {to}"),
+            },
+        );
+    }
+    let revision = &history[0].revision;
+    let status = if rollbacks.is_empty() {
+        *status
+    } else {
+        "deployed"
+    };
     Ok(Response::HelmRelease(Box::new(HelmRelease {
         revision: *revision,
         status: release_status(status),
@@ -381,7 +434,7 @@ fn release_detail(object: &ObjectRef) -> Result<Response, ServiceError> {
         app_version: (*app).into(),
         description: history[0].description.clone(),
         first_deployed: Some(updated - i64::from(*revision) * 86_400 * 3),
-        last_deployed: Some(updated),
+        last_deployed: history[0].updated,
         notes: format!(
             "{chart} has been installed in {namespace}.\n\nCheck its pods with:\n  kubectl --namespace {namespace} get pods -l app.kubernetes.io/instance={name}\n"
         ),
@@ -1407,11 +1460,26 @@ impl DemoServices {
 
     fn resources(&self, query: ResourceQuery) -> EventStream {
         if query.kind.is_helm_release() {
-            let snapshot = Event::Snapshot {
-                columns: columns(&query.kind.plural),
-                rows: release_rows(&query.context),
-            };
-            return stream::iter([snapshot]).chain(stream::pending()).boxed();
+            let (state, executor) = (self.state.clone(), self.executor.clone());
+            return stream::unfold(None::<u64>, move |seen| {
+                let (state, executor, query) = (state.clone(), executor.clone(), query.clone());
+                async move {
+                    loop {
+                        if seen.is_some() {
+                            executor.timer(TICK).await;
+                        }
+                        let state = lock(&state);
+                        if seen != Some(state.helm_revision) {
+                            let snapshot = Event::Snapshot {
+                                columns: columns(&query.kind.plural),
+                                rows: release_rows(&query.context, &state),
+                            };
+                            return Some((snapshot, Some(state.helm_revision)));
+                        }
+                    }
+                }
+            })
+            .boxed();
         }
         let first = lock(&self.state).matches(&query);
         let snapshot = Event::Snapshot {
@@ -1686,7 +1754,29 @@ fn answer(state: &mut State, request: Request) -> Result<Response, ServiceError>
             // Pretended on the desktop; a browser has no ports to offer.
             port_forward: !cfg!(target_family = "wasm"),
         })),
-        Request::HelmRelease { object } => release_detail(&object),
+        Request::HelmRelease { object } => release_detail(&object, state),
+        Request::HelmRollback { object, revision } => {
+            release_detail(&object, state)?;
+            let key = (
+                object.context.clone(),
+                object.namespace.to_string(),
+                object.name.to_string(),
+            );
+            state.helm.entry(key).or_default().rollbacks.push(revision);
+            state.helm_revision += 1;
+            Ok(Response::Done)
+        }
+        Request::HelmUninstall { object } => {
+            release_detail(&object, state)?;
+            let key = (
+                object.context.clone(),
+                object.namespace.to_string(),
+                object.name.to_string(),
+            );
+            state.helm.entry(key).or_default().uninstalled = true;
+            state.helm_revision += 1;
+            Ok(Response::Done)
+        }
         Request::StartPortForward(spec) => state.start_forward(spec),
         Request::StopPortForward { id } => {
             let before = state.forwards.len();

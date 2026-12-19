@@ -5,7 +5,7 @@ use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, IntoElement, ParentElement,
     Render, ScrollHandle, SharedString, Styled, Task, Window, div, prelude::*, px, relative,
 };
-use services_api::{HelmRelease, ObjectRef, Request, Response, ServiceError};
+use services_api::{ErrorKind, HelmRelease, ObjectRef, Request, Response, ServiceError, Tone};
 
 use crate::{
     assets::IconName,
@@ -13,7 +13,7 @@ use crate::{
         Button, ScrollbarState, banner, empty, page_header, page_tab, page_tabs, scrollbar,
         section_title, status_label,
     },
-    shell,
+    overlays, shell,
     stores::AppState,
     theme,
     time::{age, format},
@@ -56,6 +56,9 @@ pub struct HelmReleaseView {
     scroll: ScrollHandle,
     scrollbar: ScrollbarState,
     focus_handle: FocusHandle,
+    /// The change being made, as its button says it.
+    action: Option<(&'static str, Task<()>)>,
+    action_error: Option<SharedString>,
     _load: Task<()>,
 }
 
@@ -72,6 +75,8 @@ impl HelmReleaseView {
             scroll: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
             focus_handle: cx.focus_handle(),
+            action: None,
+            action_error: None,
             _load: Task::ready(()),
         };
         view.load(cx);
@@ -101,6 +106,70 @@ impl HelmReleaseView {
             })
             .ok();
         });
+    }
+
+    /// Puts the release back as it was at `revision`, as a new revision.
+    pub fn roll_back(&mut self, revision: u32, cx: &mut Context<Self>) {
+        let request = Request::HelmRollback {
+            object: self.object.clone(),
+            revision,
+        };
+        let done = format!("Rolled {} back to revision {revision}", self.object.name);
+        self.perform("Roll back", request, done, cx);
+    }
+
+    /// Removes the release and what it installed.
+    pub fn uninstall(&mut self, cx: &mut Context<Self>) {
+        let request = Request::HelmUninstall {
+            object: self.object.clone(),
+        };
+        let done = format!("Uninstalled {}", self.object.name);
+        self.perform("Uninstall", request, done, cx);
+    }
+
+    /// Has the backend make a change, says how it went, and reads the release again.
+    fn perform(
+        &mut self,
+        name: &'static str,
+        request: Request,
+        done: String,
+        cx: &mut Context<Self>,
+    ) {
+        let state = AppState::get(cx).clone();
+        let answer = state.services.request(request);
+        let failed = format!("{name} failed for {}", self.object.name);
+        self.action_error = None;
+        let task = cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let (tone, title, body) = match &answer {
+                Ok(_) => (Tone::Good, done, "helm finished".to_string()),
+                Err(error) => (Tone::Error, failed, error.message.clone()),
+            };
+            state.notifications.update(cx, |notifications, cx| {
+                notifications.push(tone, title, body, cx)
+            });
+            this.update(cx, |this, cx| {
+                this.action = None;
+                this.action_error = answer.err().map(|error| error.message.into());
+                this.load(cx);
+            })
+            .ok();
+        });
+        self.action = Some((name, task));
+        cx.notify();
+    }
+
+    /// Whether changes are allowed, and there is still a release to change.
+    fn can_change(&self, cx: &App) -> bool {
+        let gone = self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.kind == ErrorKind::NotFound);
+        AppState::get(cx).capabilities.read(cx).edit && !gone
+    }
+
+    pub fn object(&self) -> &ObjectRef {
+        &self.object
     }
 
     pub fn release(&self) -> Option<&HelmRelease> {
@@ -247,7 +316,9 @@ impl HelmReleaseView {
         self.scrolling(sections)
     }
 
-    fn render_history(&self, release: &HelmRelease) -> AnyElement {
+    fn render_history(&self, release: &HelmRelease, cx: &mut Context<Self>) -> AnyElement {
+        let can_change = self.can_change(cx);
+        let busy = self.action.is_some();
         let header = table_row()
             .border_t_0()
             .bg(theme::panel())
@@ -257,8 +328,35 @@ impl HelmReleaseView {
             .child(cell(1.4).child("Chart"))
             .child(cell(0.8).child("App version"))
             .child(cell(0.8).child("Updated"))
-            .child(cell(2.).child("Description"));
+            .child(cell(2.).child("Description"))
+            .when(can_change, |this| this.child(div().w(px(96.)).flex_none()));
+        let current = release.revision;
+        let name = self.object.name.clone();
         let rows = release.history.iter().map(|revision| {
+            let number = revision.revision;
+            let roll_back = (can_change && number != current).then(|| {
+                let name = name.clone();
+                Button::new(("roll-back", number as usize), "Roll back")
+                    .icon(IconName::Undo)
+                    .disabled(busy)
+                    .tooltip(format!("Put {name} back as it was at revision {number}"))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let this = cx.entity();
+                        overlays::confirm(
+                            format!("Roll {name} back to revision {number}?"),
+                            format!(
+                                "helm applies revision {number}'s manifest again, as a new revision \
+                                 {}, and runs the chart's rollback hooks. Objects it no longer \
+                                 includes are deleted.",
+                                current + 1
+                            ),
+                            "Roll back",
+                            window,
+                            cx,
+                            move |_, cx| this.update(cx, |this, cx| this.roll_back(number, cx)),
+                        );
+                    }))
+            });
             table_row()
                 .child(cell(0.5).child(revision.revision.to_string()))
                 .child(status_label(cell(0.9), &revision.status))
@@ -270,6 +368,9 @@ impl HelmReleaseView {
                         .text_color(theme::muted())
                         .child(revision.description.clone()),
                 )
+                .when(can_change, |this| {
+                    this.child(div().w(px(96.)).flex_none().children(roll_back))
+                })
         });
         let note = div()
             .mt_2()
@@ -459,6 +560,35 @@ impl Render for HelmReleaseView {
             .icon(IconName::Restart)
             .tooltip("Read the release again")
             .on_click(cx.listener(|this, _, _, cx| this.load(cx)));
+        let busy = self.action.as_ref().map(|(name, _)| *name);
+        let uninstall = self.can_change(cx).then(|| {
+            let name = self.object.name.clone();
+            let cluster = AppState::get(cx)
+                .contexts
+                .read(cx)
+                .label(&self.object.context, cx);
+            let place = format!("{} on {cluster}", self.object.namespace);
+            Button::new("uninstall", "Uninstall")
+                .icon(IconName::Trash)
+                .danger()
+                .busy(busy == Some("Uninstall"))
+                .disabled(busy.is_some())
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    let this = cx.entity();
+                    overlays::confirm(
+                        format!("Uninstall {name}?"),
+                        format!(
+                            "helm removes everything the release installed in {place}, runs the \
+                             chart's delete hooks, and forgets its history. Objects the chart \
+                             marks to keep stay. It can't be undone."
+                        ),
+                        "Uninstall",
+                        window,
+                        cx,
+                        move |_, cx| this.update(cx, |this, cx| this.uninstall(cx)),
+                    );
+                }))
+        });
         let header = page_header(SharedString::from(self.object.name.clone()))
             .child(status_label(div(), &release.status).flex_none())
             .child(
@@ -468,7 +598,17 @@ impl Render for HelmReleaseView {
                     .child(format!("{} {}", release.chart, release.chart_version)),
             )
             .child(div().flex_1())
-            .child(reload);
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap_2()
+                    .when(busy == Some("Roll back"), |this| {
+                        this.child(Button::new("rolling-back", "Rolling back").busy(true))
+                    })
+                    .child(reload)
+                    .children(uninstall),
+            );
         let bar = page_tabs().children(Tab::ALL.into_iter().map(|(tab, label)| {
             page_tab(label, label, self.tab == tab)
                 .on_click(cx.listener(move |this, _, window, cx| this.select(tab, window, cx)))
@@ -484,14 +624,19 @@ impl Render for HelmReleaseView {
                     .into_any_element(),
                 None => empty("Loading…").into_any_element(),
             },
-            Tab::History => self.render_history(&release),
+            Tab::History => self.render_history(&release, cx),
         };
         page.child(header)
             .child(bar)
             .children(
                 self.error
                     .as_ref()
-                    .map(|error| banner(services_api::Tone::Error, error.message.clone())),
+                    .map(|error| banner(Tone::Error, error.message.clone())),
+            )
+            .children(
+                self.action_error
+                    .clone()
+                    .map(|error| banner(Tone::Error, error)),
             )
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
     }

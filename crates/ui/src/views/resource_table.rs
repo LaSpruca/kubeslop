@@ -646,7 +646,15 @@ impl ResourceTable {
                 bar.update(cx, |bar, cx| bar.set_namespaces(only, cx))
             }));
         }
-        if can_edit(cx) && !object.kind.is_helm_release() {
+        if can_edit(cx) && object.kind.is_helm_release() {
+            items.push(MenuItem::Separator);
+            items.push(
+                MenuItem::new("Uninstall…", IconName::Trash, move |window, cx| {
+                    uninstall_release(object.clone(), window, cx)
+                })
+                .danger(),
+            );
+        } else if can_edit(cx) {
             let entry = entry.clone();
             items.push(MenuItem::Separator);
             items.push(
@@ -888,6 +896,52 @@ impl ResourceTable {
             ))
             .into_any_element()
     }
+}
+
+/// Asks, then has helm uninstall the release, and says how that went.
+fn uninstall_release(object: services_api::ObjectRef, window: &mut Window, cx: &mut App) {
+    let cluster = AppState::get(cx)
+        .contexts
+        .read(cx)
+        .label(&object.context, cx);
+    let name = object.name.clone();
+    overlays::confirm(
+        format!("Uninstall {name}?"),
+        format!(
+            "helm removes everything the release installed in {} on {cluster}, runs the chart's \
+             delete hooks, and forgets its history. Objects the chart marks to keep stay. It \
+             can't be undone.",
+            object.namespace
+        ),
+        "Uninstall",
+        window,
+        cx,
+        move |_, cx| {
+            let state = AppState::get(cx).clone();
+            let answer = state.services.request(Request::HelmUninstall {
+                object: object.clone(),
+            });
+            let name = name.clone();
+            cx.spawn(async move |cx| {
+                let (tone, title, body) = match answer.await {
+                    Ok(_) => (
+                        Tone::Good,
+                        format!("Uninstalled {name}"),
+                        "helm finished".into(),
+                    ),
+                    Err(error) => (
+                        Tone::Error,
+                        format!("Uninstall failed for {name}"),
+                        error.message,
+                    ),
+                };
+                state.notifications.update(cx, |notifications, cx| {
+                    notifications.push(tone, title, body, cx)
+                });
+            })
+            .detach();
+        },
+    );
 }
 
 fn can_edit(cx: &App) -> bool {

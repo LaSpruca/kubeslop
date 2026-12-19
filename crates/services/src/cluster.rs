@@ -249,6 +249,47 @@ impl Cluster {
         Ok(config)
     }
 
+    /// Arguments that point a `helm` or `kubectl` at this context, and the kubeconfig file they
+    /// name, which is removed when it is dropped. The file holds the credentials, so only its
+    /// owner can read it.
+    pub fn command_line_access(
+        &self,
+    ) -> Result<(Vec<String>, Option<tempfile::TempPath>), ServiceError> {
+        let failed = |error: String| ServiceError::new(ErrorKind::Other, error);
+        match &self.source {
+            Source::Kubeconfig { config, context } => {
+                let text =
+                    serde_yaml::to_string(&**config).map_err(|error| failed(error.to_string()))?;
+                let mut file = tempfile::Builder::new()
+                    .prefix("kubeslop-")
+                    .suffix(".kubeconfig")
+                    .tempfile()
+                    .map_err(|error| failed(error.to_string()))?;
+                std::io::Write::write_all(&mut file, text.as_bytes())
+                    .map_err(|error| failed(error.to_string()))?;
+                let path = file.into_temp_path();
+                let arguments = vec![
+                    "--kubeconfig".into(),
+                    path.display().to_string(),
+                    "--kube-context".into(),
+                    context.clone(),
+                ];
+                Ok((arguments, Some(path)))
+            }
+            // Inside a pod, `helm` finds the service account by itself.
+            Source::InCluster { identity } => {
+                let mut arguments = Vec::new();
+                if let Some(identity) = identity {
+                    arguments.extend(["--kube-as-user".into(), identity.user.clone()]);
+                    for group in &identity.groups {
+                        arguments.extend(["--kube-as-group".into(), group.clone()]);
+                    }
+                }
+                Ok((arguments, None))
+            }
+        }
+    }
+
     pub async fn client(&self) -> Result<Client, ServiceError> {
         self.client
             .get_or_try_init(|| self.build(true))

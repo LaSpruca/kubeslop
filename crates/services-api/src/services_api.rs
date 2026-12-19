@@ -33,6 +33,16 @@ pub enum Request {
     HelmRelease {
         object: ObjectRef,
     },
+    /// Puts a release back as it was at an earlier revision, with `helm rollback`, which makes
+    /// a new revision.
+    HelmRollback {
+        object: ObjectRef,
+        revision: u32,
+    },
+    /// Removes a release and what it installed, with `helm uninstall`.
+    HelmUninstall {
+        object: ObjectRef,
+    },
     ListContexts,
     /// Every kind the cluster serves, custom resources included.
     Discover {

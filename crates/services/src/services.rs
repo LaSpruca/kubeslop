@@ -309,6 +309,8 @@ impl KubeServices {
                 | Request::SetCordoned { .. }
                 | Request::Trigger { .. }
                 | Request::Drain { .. }
+                | Request::HelmRollback { .. }
+                | Request::HelmUninstall { .. }
         );
         if changes && !self.capabilities.edit {
             return Err(ServiceError::new(
@@ -333,6 +335,16 @@ impl KubeServices {
                     kinds.push(helm::kind());
                 }
                 Ok(Response::Kinds(kinds))
+            }
+            Request::HelmRollback { object, revision } => {
+                let cluster = self.cluster(&object.context)?;
+                helm::change(&cluster, &object, helm::Change::Rollback(revision)).await?;
+                Ok(Response::Done)
+            }
+            Request::HelmUninstall { object } => {
+                let cluster = self.cluster(&object.context)?;
+                helm::change(&cluster, &object, helm::Change::Uninstall).await?;
+                Ok(Response::Done)
             }
             Request::HelmRelease { object } => Ok(Response::HelmRelease(Box::new(
                 helm::release(&*self.cluster(&object.context)?, &object).await?,
