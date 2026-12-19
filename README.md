@@ -42,13 +42,13 @@ The screenshots show made-up data. To look around without a cluster, start kubes
 
 ## Install on your computer
 
-Every release has downloads for macOS, Linux and Windows, on x86-64 and ARM, on the
-[releases page](https://github.com/LaSpruca/kubeslop/releases). `SHA256SUMS` lists their
-checksums.
+Every release has downloads for Macs with Apple silicon, and for Linux and Windows on x86-64 and
+ARM, on the [releases page](https://github.com/LaSpruca/kubeslop/releases). `SHA256SUMS` lists
+their checksums. On an Intel Mac, [build it yourself](#build-it-yourself).
 
 | System | Download | Install |
 |---|---|---|
-| macOS | `kubeslop-*-macos-aarch64.zip` for Apple silicon, `-x86_64` for Intel | Unzip it and drag `kubeslop.app` into Applications, then see [below](#opening-it-on-macos) |
+| macOS | `kubeslop-*-macos-aarch64.zip` | Unzip it and drag `kubeslop.app` into Applications, then see [below](#opening-it-on-macos) |
 | Debian 13, Ubuntu 24.04 and later | `kubeslop_*_amd64.deb` or `_arm64.deb` | `sudo apt install ./kubeslop_*.deb` |
 | Fedora | `kubeslop-*.x86_64.rpm` or `.aarch64.rpm` | `sudo dnf install ./kubeslop-*.rpm` |
 | Flatpak | `kubeslop-*-linux-*.flatpak` | `flatpak install --user ./kubeslop-*.flatpak` |
@@ -166,6 +166,7 @@ docker build --tag kubeslop .
 ```bash
 cargo run -p app-desktop -- --demo     # the desktop app
 script/build-web                       # the browser app, into dist/
+script/build-web --demo                # the demo, which needs no server, into dist-demo/
 cargo run -p services-server -- --kubeconfig ~/.kube/config   # serves it on localhost:8080
 cargo test --workspace
 ```
@@ -180,6 +181,20 @@ building needs are listed in [`packaging/linux/Dockerfile`](packaging/linux/Dock
 | `services-server` | Serves the backend and the browser app |
 | `ui`, `editor` | The interface |
 | `app-desktop`, `app-browser` | The two ways to run it |
+
+### Hosting the demo
+
+Built with `--demo`, the browser app shows only the made-up clusters and never looks for a server,
+so `dist-demo/` can be served by anything that serves files. Adding `?demo` to the address of a
+real kubeslop server shows the same thing. To put it on Cloudflare:
+
+```bash
+script/build-web --demo
+npx wrangler deploy --config deploy/cloudflare/wrangler.jsonc
+```
+
+The module is about 15 MB, under Cloudflare's 25 MiB limit for a file, and Cloudflare compresses
+it on the way out.
 
 ### Releasing
 

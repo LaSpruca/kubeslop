@@ -20,8 +20,8 @@ jobs:
         include:
           - { name: Linux x86-64, runner: ubuntu-24.04, os: linux }
           - { name: Linux ARM, runner: ubuntu-24.04-arm, os: linux }
+          # Intel Macs build it themselves: their runners take far longer than all the rest.
           - { name: macOS Apple silicon, runner: macos-26, os: macos }
-          - { name: macOS Intel, runner: macos-26-intel, os: macos }
           # The Windows build hasn't been proven yet, so it can't hold up a release.
           - { name: Windows x86-64, runner: windows-2025, os: windows, untried: true }
           - { name: Windows ARM, runner: windows-11-arm, os: windows, untried: true }
