@@ -38,7 +38,8 @@ A Kubernetes client for your desktop or your browser. It is written in Rust with
 | ![A deployment with its usage and pods](assets/screenshots/deployment.png) | ![Logs beside a shell](assets/screenshots/logs-and-shell.png) |
 | ![Editing YAML](assets/screenshots/yaml.png) | |
 
-The screenshots show made-up data. To look around without a cluster, start kubeslop with `--demo`.
+The screenshots show made-up data. To look around without a cluster, try the demo in your browser at
+<https://kubeslop-demo.laspruca.nz>, or start kubeslop with `--demo`.
 
 ## Install on your computer
 
@@ -193,8 +194,9 @@ script/build-web --demo
 npx wrangler deploy --config deploy/cloudflare/wrangler.jsonc
 ```
 
-The module is about 15 MB, under Cloudflare's 25 MiB limit for a file, and Cloudflare compresses
-it on the way out.
+It is served at kubeslop-demo.laspruca.nz, so set `CLOUDFLARE_ACCOUNT_ID` to the account that holds
+that domain if Wrangler can see more than one. The module is about 15 MB, under Cloudflare's 25 MiB
+limit for a file, and Cloudflare compresses it on the way out.
 
 ### Releasing
 
