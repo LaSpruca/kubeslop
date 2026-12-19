@@ -13,6 +13,7 @@ use services_api::{
 use super::{
     data_view::DataView,
     logs_view::LogsView,
+    port_forward,
     terminal_view::TerminalView,
     usage_charts::{Metric, UsageCharts, amount_text},
     yaml_view::YamlView,
@@ -20,7 +21,7 @@ use super::{
 use crate::{
     assets::IconName,
     components::{
-        Button, ScrollbarState, banner, empty, page_header, page_tab, page_tabs, pods_bar,
+        Button, Icon, ScrollbarState, banner, empty, page_header, page_tab, page_tabs, pods_bar,
         scrollbar, section_title, spinner, status_label, tag, tooltip,
     },
     overlays, shell,
@@ -536,6 +537,41 @@ impl ObjectView {
         buttons
     }
 
+    fn forwardable(&self, cx: &App) -> bool {
+        port_forward::allowed(cx) && port_forward::can_forward(&self.object.kind) && !self.deleted
+    }
+
+    /// Ports as chips that start forwarding them.
+    fn port_chips(&self, group: &str, ports: Vec<String>) -> AnyElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(ports.into_iter().enumerate().map(|(index, text)| {
+                let object = self.object.clone();
+                let port = port_forward::port_in(&text);
+                let selector = text.clone();
+                div()
+                    .id(SharedString::from(format!("{group} port {index}")))
+                    .debug_selector(move || format!("forward port {selector}"))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .rounded_sm()
+                    .bg(theme::raised())
+                    .cursor_pointer()
+                    .hover(|this| this.bg(theme::selected()))
+                    .child(text)
+                    .child(Icon::new(IconName::Network).size(11.).color(theme::faint()))
+                    .tooltip(tooltip("Forward this port"))
+                    .on_click(move |_, window, cx| {
+                        port_forward::open(Some(object.clone()), port, window, cx)
+                    })
+            }))
+            .into_any_element()
+    }
+
     fn render_overview(&self, detail: &ObjectDetail, cx: &mut Context<Self>) -> AnyElement {
         let row = &detail.row;
         let fact = |label: &str, value: AnyElement| {
@@ -577,7 +613,13 @@ impl ObjectView {
         let keys_below = self.below() == Some(Below::Data);
         for (column, cell) in detail.columns.iter().zip(&row.cells) {
             // The list's Keys column, which the keys beneath show in full.
-            if !cell.is_empty() && !(keys_below && column.name == "Keys") {
+            if column.name == "Ports" && !cell.is_empty() && self.forwardable(cx) {
+                let ports = cell
+                    .split(',')
+                    .map(|port| port.trim().to_string())
+                    .collect();
+                facts.push(fact(&column.name, self.port_chips("fact", ports)));
+            } else if !cell.is_empty() && !(keys_below && column.name == "Keys") {
                 facts.push(fact(&column.name, text(cell.clone())));
             }
         }
@@ -708,7 +750,10 @@ impl ObjectView {
                             .font_family(theme::MONO)
                             .child(container.image.clone()),
                     )
-                    .child(cell(1.).child(container.ports.join(", ")))
+                    .child(cell(1.).child(match self.forwardable(cx) {
+                        true => self.port_chips(&container.name, container.ports.clone()),
+                        false => div().child(container.ports.join(", ")).into_any_element(),
+                    }))
                     .child(cell(1.).child(pair(
                         container.cpu_request,
                         container.cpu_limit,
@@ -1077,6 +1122,18 @@ impl Render for ObjectView {
             true => self.render_actions(&detail, cx),
             false => Vec::new(),
         };
+        if port_forward::allowed(cx) && port_forward::can_forward(kind) && !self.deleted {
+            let object = self.object.clone();
+            actions.insert(
+                0,
+                Button::new("port-forward", "Forward port")
+                    .icon(IconName::Network)
+                    .tooltip("Reach one of its ports from this computer")
+                    .on_click(move |_, window, cx| {
+                        port_forward::open(Some(object.clone()), None, window, cx)
+                    }),
+            );
+        }
         if shell && !self.deleted && self.tab != Tab::Shell {
             actions.insert(
                 0,

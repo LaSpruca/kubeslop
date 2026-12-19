@@ -155,6 +155,14 @@ pub fn show_popover<V: ManagedView>(
     });
 }
 
+/// The dialog on show, when it is a `V`.
+#[cfg(test)]
+pub fn dialog<V: ManagedView>(cx: &App) -> Option<Entity<V>> {
+    let overlays = cx.global::<Handle>().0.read(cx);
+    let (view, _) = overlays.dialog.as_ref()?;
+    view.clone().downcast::<V>().ok()
+}
+
 pub fn show_dialog<V: ManagedView>(view: Entity<V>, window: &mut Window, cx: &mut App) {
     let overlays = cx.global::<Handle>().0.clone();
     overlays.update(cx, |overlays, cx| {

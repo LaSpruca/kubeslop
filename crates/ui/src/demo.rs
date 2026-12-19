@@ -31,6 +31,9 @@ struct State {
     rows: HashMap<Arc<str>, Object>,
     revision: u64,
     shells: HashMap<String, mpsc::UnboundedSender<Vec<u8>>>,
+    /// Pretended: nothing listens on these ports.
+    forwards: Vec<PortForward>,
+    forwards_revision: u64,
 }
 
 #[derive(Clone)]
@@ -655,6 +658,60 @@ impl State {
         Ok(Response::Applied(Box::new(detail?)))
     }
 
+    /// Forwards as the real backend would, picking a pod and its port, without listening.
+    fn start_forward(&mut self, spec: PortForwardSpec) -> Result<Response, ServiceError> {
+        let invalid = |message: String| ServiceError::new(ErrorKind::Invalid, message);
+        let target = &spec.target;
+        self.detail(target)?;
+        let (pod, pod_port) = if target.kind.is("", "pods") {
+            (target.name.to_string(), spec.port)
+        } else {
+            let pod = self
+                .pods_of(target)
+                .into_iter()
+                .find(|pod| pod.status.tone == Tone::Good)
+                .ok_or_else(|| invalid(format!("No pod of {} is running", target.name)))?;
+            // Demo Services send port 80 to the containers' 8080.
+            let port = match (target.kind.is("", "services"), spec.port) {
+                (true, 80) => 8080,
+                (true, other) if other != 5432 => {
+                    return Err(invalid(format!("{} has no port {other}", target.name)));
+                }
+                (_, port) => port,
+            };
+            (pod.object.name.to_string(), port)
+        };
+        let taken = |port: u16| {
+            self.forwards
+                .iter()
+                .any(|forward| forward.local_port == port)
+        };
+        let local_port = match spec.local_port {
+            Some(port) if taken(port) => {
+                return Err(invalid(format!(
+                    "Port {port} on this computer can't be used: it is in use"
+                )));
+            }
+            Some(port) => port,
+            None => (40_000..)
+                .map(|port| port + (hash(&target.name) % 9_000) as u16)
+                .find(|port| !taken(*port))
+                .unwrap_or(40_000),
+        };
+        self.forwards_revision += 1;
+        let forward = PortForward {
+            id: format!("forward-{}", self.forwards_revision),
+            spec,
+            local_port,
+            pod,
+            pod_port,
+            connections: 0,
+            error: None,
+        };
+        self.forwards.push(forward.clone());
+        Ok(Response::PortForward(forward))
+    }
+
     fn touch(&mut self, uid: &str, change: impl FnOnce(&mut Object)) {
         self.revision += 1;
         if let Some(object) = self.rows.get_mut(uid) {
@@ -1101,6 +1158,26 @@ impl DemoServices {
         stream::once(async { snapshot }).chain(changes).boxed()
     }
 
+    fn port_forwards(&self) -> EventStream {
+        let (state, executor) = (self.state.clone(), self.executor.clone());
+        stream::unfold(None::<u64>, move |seen| {
+            let (state, executor) = (state.clone(), executor.clone());
+            async move {
+                loop {
+                    let (revision, list) = {
+                        let state = lock(&state);
+                        (state.forwards_revision, state.forwards.clone())
+                    };
+                    if seen != Some(revision) {
+                        return Some((Event::PortForwards(list), Some(revision)));
+                    }
+                    executor.timer(TICK).await;
+                }
+            }
+        })
+        .boxed()
+    }
+
     fn object(&self, object: ObjectRef) -> EventStream {
         let (state, executor) = (self.state.clone(), self.executor.clone());
         stream::unfold(None::<String>, move |seen| {
@@ -1285,7 +1362,20 @@ fn answer(state: &mut State, request: Request) -> Result<Response, ServiceError>
         Request::Capabilities => Ok(Response::Capabilities(Capabilities {
             edit: true,
             shell: true,
+            // Pretended on the desktop; a browser has no ports to offer.
+            port_forward: !cfg!(target_family = "wasm"),
         })),
+        Request::StartPortForward(spec) => state.start_forward(spec),
+        Request::StopPortForward { id } => {
+            let before = state.forwards.len();
+            state.forwards.retain(|forward| forward.id != id);
+            if state.forwards.len() == before {
+                let message = "That port is no longer being forwarded";
+                return Err(ServiceError::new(ErrorKind::NotFound, message));
+            }
+            state.forwards_revision += 1;
+            Ok(Response::Done)
+        }
         Request::ListContexts => Ok(Response::Contexts(
             CONTEXTS
                 .iter()
@@ -1398,6 +1488,7 @@ impl Services for DemoServices {
             Topic::Logs(query) => self.logs(query),
             Topic::Metrics { object } => self.metrics(object),
             Topic::Shell { session, pod, .. } => self.shell(session, pod),
+            Topic::PortForwards => self.port_forwards(),
         }
     }
 }

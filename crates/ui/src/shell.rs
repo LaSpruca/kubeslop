@@ -25,6 +25,7 @@ use crate::{
         logs_view,
         notifications::{CloseDrawer, NotificationDrawer},
         object_view::{self, ObjectView},
+        port_forward,
         resource_table::{self, ResourceTable},
         sidebar::Sidebar,
         terminal_view, yaml_view,
@@ -273,6 +274,9 @@ impl Shell {
         cx.observe(&state.resources, |_, _, cx| cx.notify())
             .detach();
         cx.observe(&state.settings, |_, _, cx| cx.notify()).detach();
+        cx.observe(&state.forwards, |_, _, cx| cx.notify()).detach();
+        cx.observe(&state.capabilities, |_, _, cx| cx.notify())
+            .detach();
         cx.observe(&workspace, |this, _, cx| this.sync_sidebar(cx))
             .detach();
         // The active pane changes tabs without its workspace knowing.
@@ -352,6 +356,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let unread = AppState::get(cx).notifications.read(cx).unread();
+        let forwards = AppState::get(cx).forwards.read(cx).list().len();
         let room_for_buttons = AppState::get(cx).host.draws_title_bar() && !window.is_fullscreen();
         // The fonts that ship with the app have no ⌘, and a browser offers no others.
         let native = !cfg!(target_family = "wasm");
@@ -426,6 +431,44 @@ impl Shell {
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
             )
+            .when(port_forward::allowed(cx), |this| {
+                this.child(
+                    div()
+                        .id("forwards")
+                        .debug_selector(|| "port forwards".into())
+                        .occlude()
+                        .flex_none()
+                        .p_1p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::raised())
+                        .cursor_pointer()
+                        .hover(|this| this.border_color(theme::faint()))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(Icon::new(IconName::Network).size(14.))
+                        .when(forwards > 0, |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::text())
+                                    .child(forwards.to_string()),
+                            )
+                        })
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(10.)
+                                .color(theme::faint()),
+                        )
+                        .tooltip(tooltip("Port forwards"))
+                        .on_click(|event, window, cx| {
+                            let position = event.position() + point(px(-340.), px(14.));
+                            port_forward::show_panel(position, window, cx)
+                        }),
+                )
+            })
             .child(
                 div()
                     .id("bell")

@@ -21,6 +21,7 @@ use marks::Marks;
 use super::{
     create_view,
     filter_bar::{FilterBar, Filters, FiltersChanged, Labels, labels, property},
+    port_forward,
 };
 use crate::{
     assets::IconName,
@@ -606,6 +607,14 @@ impl ResourceTable {
                 move |window, cx| {
                     shell::show_object_tab_beside(list, object.clone(), "Shell", window, cx)
                 },
+            ));
+        }
+        if port_forward::allowed(cx) && port_forward::can_forward(&object.kind) {
+            let object = object.clone();
+            items.push(MenuItem::new(
+                "Forward port…",
+                IconName::Network,
+                move |window, cx| port_forward::open(Some(object.clone()), None, window, cx),
             ));
         }
         if !object.namespace.is_empty() {

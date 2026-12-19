@@ -94,6 +94,8 @@ async fn main() -> anyhow::Result<()> {
     let capabilities = Capabilities {
         edit: arguments.allow_edit,
         shell: arguments.allow_shell,
+        // A port would open on the server, not on the computer of whoever is using the page.
+        port_forward: false,
     };
     let sign_in = match arguments.sign_in {
         SignInMode::None => SignIn::None,

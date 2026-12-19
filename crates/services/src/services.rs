@@ -1,6 +1,7 @@
 //! The backend: everything that talks to Kubernetes. Credentials never leave it.
 
 mod cluster;
+mod forwards;
 mod json_path;
 mod project;
 mod streams;
@@ -34,6 +35,7 @@ use tokio::{
 
 pub use cluster::HOST_PATH;
 use cluster::{Cluster, Source, error};
+use forwards::Forwards;
 use streams::{Heard, ShellInput, Shells};
 
 const CHECK_FILES_EVERY: Duration = Duration::from_secs(1);
@@ -54,6 +56,7 @@ pub struct KubeServices {
     files: Arc<Mutex<Vec<PathBuf>>>,
     contexts: Arc<RwLock<Vec<KnownContext>>>,
     shells: Shells,
+    forwards: Forwards,
 }
 
 #[derive(Clone)]
@@ -69,6 +72,7 @@ impl KubeServices {
             Capabilities {
                 edit: true,
                 shell: true,
+                port_forward: true,
             },
             runtime,
         );
@@ -104,6 +108,7 @@ impl KubeServices {
             files: Arc::default(),
             contexts: Arc::default(),
             shells: Arc::default(),
+            forwards: Forwards::default(),
         }
     }
 
@@ -346,6 +351,23 @@ impl KubeServices {
                 let created = create(&cluster, &kind, &manifest, dry_run).await?;
                 Ok(Response::Applied(Box::new(created)))
             }
+            Request::StartPortForward(_) | Request::StopPortForward { .. }
+                if !self.capabilities.port_forward =>
+            {
+                Err(ServiceError::new(
+                    ErrorKind::Forbidden,
+                    "Ports can only be forwarded by the desktop app",
+                ))
+            }
+            Request::StartPortForward(spec) => {
+                let cluster = self.cluster(&spec.target.context)?;
+                let started = self.forwards.start(cluster, spec, &self.runtime).await?;
+                Ok(Response::PortForward(started))
+            }
+            Request::StopPortForward { id } => {
+                self.forwards.stop(&id)?;
+                Ok(Response::Done)
+            }
             Request::Delete { object } => {
                 let cluster = self.cluster(&object.context)?;
                 let api = cluster
@@ -425,6 +447,21 @@ impl KubeServices {
     }
 
     /// Runs `task` for as long as somebody holds the stream.
+    /// Every forwarded port, again whenever one starts, stops or changes.
+    fn port_forwards(&self) -> EventStream {
+        let mut changes = self.forwards.subscribe();
+        self.stream(|events| async move {
+            loop {
+                let list = changes.borrow_and_update().clone();
+                if events.send(Event::PortForwards(list)).await.is_err()
+                    || changes.changed().await.is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
     fn stream<F: Future<Output = ()> + Send + 'static>(
         &self,
         task: impl FnOnce(mpsc::Sender<Event>) -> F,
@@ -607,6 +644,8 @@ impl Services for KubeServices {
 
     fn subscribe(&self, topic: Topic) -> EventStream {
         let context = match &topic {
+            // Not one cluster's: they are forwarded from this computer, from any of them.
+            Topic::PortForwards => return self.port_forwards(),
             Topic::Connection { context } | Topic::Shell { context, .. } => context,
             Topic::Resources(query) => &query.context,
             Topic::Object { object } | Topic::Metrics { object } => &object.context,
@@ -643,6 +682,7 @@ impl Services for KubeServices {
             Topic::Metrics { object } => self.stream_latest(cluster, move |cluster, events| {
                 streams::metrics(cluster, object.clone(), events)
             }),
+            Topic::PortForwards => self.port_forwards(),
             Topic::Shell { .. } if !self.capabilities.shell => {
                 let error = ServiceError::new(ErrorKind::Forbidden, "Shells are turned off here");
                 Box::pin(futures::stream::iter([Event::Failed(error)]))

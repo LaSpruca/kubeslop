@@ -86,6 +86,11 @@ pub enum Request {
         columns: u16,
         rows: u16,
     },
+    /// Starts listening on a port of this computer and passes what arrives to the target.
+    StartPortForward(PortForwardSpec),
+    StopPortForward {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,6 +102,7 @@ pub enum Response {
     Object(Box<ObjectDetail>),
     Schema(Arc<serde_json::Value>),
     Applied(Box<ObjectDetail>),
+    PortForward(PortForward),
 }
 
 /// Something that keeps changing.
@@ -121,6 +127,8 @@ pub enum Topic {
     Metrics {
         object: ObjectRef,
     },
+    /// Every port being forwarded, across all clusters.
+    PortForwards,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -141,6 +149,7 @@ pub enum Event {
     ShellOutput(Vec<u8>),
     ShellExited(Option<String>),
     Metrics(MetricsSnapshot),
+    PortForwards(Vec<PortForward>),
     /// The topic is failing but still being retried.
     Failed(ServiceError),
 }

@@ -27,6 +27,38 @@ spec:
             requests: { cpu: 10m, memory: 8Mi }
             limits: { memory: 64Mi }
 ---
+# Answers on a port, for forwarding to.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo
+  namespace: shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: echo }
+  template:
+    metadata:
+      labels: { app: echo }
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: echo
+          image: rancher/mirrored-library-busybox:1.36.1
+          command: [sh, -c, "while true; do echo hello | nc -l -p 8080; done"]
+          ports:
+            - { name: http, containerPort: 8080 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo
+  namespace: shop
+spec:
+  selector: { app: echo }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
 apiVersion: batch/v1
 kind: CronJob
 metadata:

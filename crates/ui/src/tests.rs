@@ -26,6 +26,7 @@ use crate::{
         create_view::{CreateView, Mode},
         filter_bar::Filters,
         object_view::{ObjectView, show_tab},
+        port_forward::ForwardDialog,
         resource_table::ResourceTable,
     },
     workspace::{SplitDown, pane::Pane},
@@ -1300,6 +1301,119 @@ fn simple_objects_show_their_contents_on_the_overview(cx: &mut TestAppContext) {
     // A workload has plenty of its own to show, so its YAML stays on a tab.
     open(checkout(), "Overview", cx);
     assert!(tabs(cx).contains(&"YAML"));
+}
+
+fn forwards(cx: &mut VisualTestContext) -> Vec<services_api::PortForward> {
+    cx.update(|_, cx| AppState::get(cx).forwards.read(cx).list().to_vec())
+}
+
+fn open_dialog(cx: &mut VisualTestContext) -> Entity<ForwardDialog> {
+    let dialog = cx.update(|_, cx| crate::overlays::dialog::<ForwardDialog>(cx));
+    dialog.expect("the dialog is open")
+}
+
+#[gpui::test]
+fn a_workloads_port_is_forwarded_from_its_page(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    open(checkout(), "Overview", cx);
+    // As the page's Forward port button does: the port is read from the manifest.
+    cx.update(|window, cx| crate::views::port_forward::open(Some(checkout()), None, window, cx));
+    settle(cx);
+    let dialog = open_dialog(cx);
+    let (_, port, _) = dialog.read_with(cx, |dialog, _| dialog.fields());
+    assert_eq!(port.read_with(cx, |field, _| field.text()), "8080");
+    assert_eq!(
+        dialog.read_with(cx, |dialog, _| dialog.protocol()),
+        services_api::ForwardProtocol::Http,
+        "8080 is usually spoken to over HTTP"
+    );
+
+    dialog.update(cx, |dialog, cx| dialog.start(cx));
+    settle(cx);
+    let started = forwards(cx);
+    assert_eq!(started.len(), 1);
+    assert!(
+        started[0].pod.starts_with("checkout-"),
+        "{}",
+        started[0].pod
+    );
+    assert_eq!(started[0].pod_port, 8080);
+    assert!(
+        cx.update(|_, cx| crate::overlays::dialog::<ForwardDialog>(cx))
+            .is_none(),
+        "it closes"
+    );
+
+    // The title bar lists it, and stopping it there ends it.
+    click("port forwards", Modifiers::default(), cx);
+    let address = format!("forward localhost:{}", started[0].local_port);
+    let selector: &'static str = Box::leak(address.into_boxed_str());
+    assert!(cx.debug_bounds(selector).is_some(), "the panel lists it");
+    let id = started[0].id.clone();
+    cx.update(|_, cx| {
+        let forwards = AppState::get(cx).forwards.clone();
+        forwards.update(cx, |forwards, cx| forwards.stop(&id, cx));
+    });
+    settle(cx);
+    assert!(forwards(cx).is_empty());
+}
+
+#[gpui::test]
+fn a_services_port_goes_to_its_pods(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    let service = ObjectRef {
+        kind: KindId::new("", "v1", "services"),
+        kind_name: "Service".into(),
+        ..checkout()
+    };
+    open(service, "Overview", cx);
+    click("forward port 80/TCP", Modifiers::default(), cx);
+    let dialog = open_dialog(cx);
+    dialog.update(cx, |dialog, cx| dialog.start(cx));
+    settle(cx);
+    let started = forwards(cx);
+    assert_eq!((started[0].spec.port, started[0].pod_port), (80, 8080));
+}
+
+#[gpui::test]
+fn any_target_can_be_forwarded_to_a_chosen_port(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.update(|window, cx| crate::views::port_forward::open(None, None, window, cx));
+    settle(cx);
+    let dialog = open_dialog(cx);
+    let (target, port, local) = dialog.read_with(cx, |dialog, _| dialog.fields());
+    target.update(cx, |field, cx| field.set_text("Service shop/checkout", cx));
+    settle(cx);
+    assert_eq!(
+        port.read_with(cx, |field, _| field.text()),
+        "80",
+        "its port is offered"
+    );
+    dialog.update(cx, |dialog, cx| dialog.choose_local(false, cx));
+    local.update(cx, |field, cx| field.set_text("18080", cx));
+    dialog.update(cx, |dialog, cx| dialog.start(cx));
+    settle(cx);
+    assert_eq!(forwards(cx)[0].local_port, 18080);
+
+    // A port already taken is refused, and the dialog says why.
+    cx.update(|window, cx| crate::views::port_forward::open(None, None, window, cx));
+    settle(cx);
+    let dialog = open_dialog(cx);
+    let (target, _, local) = dialog.read_with(cx, |dialog, _| dialog.fields());
+    target.update(cx, |field, cx| field.set_text("Service shop/checkout", cx));
+    settle(cx);
+    dialog.update(cx, |dialog, cx| dialog.choose_local(false, cx));
+    local.update(cx, |field, cx| field.set_text("18080", cx));
+    dialog.update(cx, |dialog, cx| dialog.start(cx));
+    settle(cx);
+    assert_eq!(forwards(cx).len(), 1);
+    assert!(
+        cx.update(|_, cx| crate::overlays::dialog::<ForwardDialog>(cx))
+            .is_some(),
+        "it stays open"
+    );
 }
 
 #[gpui::test]

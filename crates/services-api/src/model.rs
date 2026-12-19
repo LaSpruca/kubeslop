@@ -31,6 +31,43 @@ pub struct ContextInfo {
 pub struct Capabilities {
     pub edit: bool,
     pub shell: bool,
+    /// Forwarding ports only makes sense where the backend runs on the user's own computer.
+    #[serde(default)]
+    pub port_forward: bool,
+}
+
+/// How what comes through a forwarded port is meant to be used. Either way it is passed on as it
+/// is; HTTP only means the port can be opened in a browser.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ForwardProtocol {
+    #[default]
+    Tcp,
+    Http,
+}
+
+/// What to forward: a port of a pod, of a Service, or of the pods a workload runs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PortForwardSpec {
+    pub target: ObjectRef,
+    /// The port as the target knows it: a Service's own port, or a container's.
+    pub port: u16,
+    /// Where to listen on this computer; a free port is picked when there is none.
+    pub local_port: Option<u16>,
+    pub protocol: ForwardProtocol,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForward {
+    pub id: String,
+    pub spec: PortForwardSpec,
+    pub local_port: u16,
+    /// The pod connections go to, and the port on it.
+    pub pod: String,
+    pub pod_port: u16,
+    /// Connections open now.
+    pub connections: u32,
+    /// Why the last connection failed, until one succeeds.
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

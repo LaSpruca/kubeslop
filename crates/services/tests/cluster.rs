@@ -441,3 +441,65 @@ async fn catches_up_after_the_connection_was_lost() {
         .unwrap();
     pods.until(|rows| rows.len() == 2).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a throwaway cluster"]
+async fn forwards_a_service_port_to_this_computer() {
+    use tokio::io::AsyncReadExt as _;
+
+    let services = services().await;
+    let mut pods = Table::open(&services, kind("", "pods"), Some("app=echo"));
+    pods.until(|rows| rows.iter().any(|row| row.status.tone == Tone::Good))
+        .await;
+
+    let spec = services_api::PortForwardSpec {
+        target: object("", "services", "Service", "echo"),
+        port: 80,
+        local_port: None,
+        protocol: services_api::ForwardProtocol::Tcp,
+    };
+    let Ok(Response::PortForward(forward)) =
+        services.request(Request::StartPortForward(spec)).await
+    else {
+        panic!("not started");
+    };
+    // The Service's port 80 is the containers' port called http.
+    assert_eq!(forward.pod_port, 8080);
+    assert!(forward.pod.starts_with("echo-"), "{}", forward.pod);
+
+    let mut list = services.subscribe(Topic::PortForwards);
+    let listed = wait(&mut list, |event| match event {
+        Event::PortForwards(list) if !list.is_empty() => Some(list),
+        _ => None,
+    })
+    .await;
+    assert_eq!(listed[0].id, forward.id);
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", forward.local_port))
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    timeout(PATIENCE, stream.read_to_string(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.trim(), "hello");
+
+    services
+        .request(Request::StopPortForward {
+            id: forward.id.clone(),
+        })
+        .await
+        .unwrap();
+    wait(&mut list, |event| match event {
+        Event::PortForwards(list) if list.is_empty() => Some(()),
+        _ => None,
+    })
+    .await;
+    // Nothing listens there any more.
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", forward.local_port))
+            .await
+            .is_err()
+    );
+}

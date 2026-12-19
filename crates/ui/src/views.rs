@@ -7,6 +7,7 @@ mod labels_input;
 pub mod logs_view;
 pub mod notifications;
 pub mod object_view;
+pub mod port_forward;
 pub mod resource_table;
 mod review;
 pub mod sidebar;
