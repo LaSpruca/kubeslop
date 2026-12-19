@@ -681,9 +681,7 @@ impl Render for TerminalView {
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                         if event.pressed_button == Some(MouseButton::Left) {
                             let at = this.cell_at(event.position);
-                            if let Some((_, end)) = &mut this.selection
-                                && *end != at
-                            {
+                            if let Some((_, end)) = &mut this.selection {
                                 *end = at;
                                 cx.notify();
                             }

@@ -909,11 +909,9 @@ impl EditorElement {
                         }
                         return;
                     }
-                    let in_gutter =
-                        gutter > px(0.) && hovered && event.position.x < bounds.left() + gutter;
-                    if in_gutter != editor.hovering_gutter {
-                        // Fold arrows brighten while the pointer is in the gutter.
-                        editor.hovering_gutter = in_gutter;
+                    let in_gutter = hovered && event.position.x < bounds.left() + gutter;
+                    if gutter > px(0.) && in_gutter {
+                        // Fold arrows appear while the pointer is in the gutter.
                         cx.notify();
                     }
                     if editor.mode == Mode::Full {
