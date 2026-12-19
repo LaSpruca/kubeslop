@@ -21,6 +21,7 @@ serde_json.workspace = true
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 services-api.workspace = true
 similar = "2"
+unicode-width = "0.2"
 vt100 = "0.16"
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "675952476a348431c333f1c9013e18cfe5e0c640", optional = true, default-features = false, features = ["vendored"] }
 web-time = "1"

@@ -44,7 +44,7 @@ pub fn bind_keys(cx: &mut App) {
             "shift-home" => SelectToLineStart, "shift-end" => SelectToLineEnd,
             "pageup" => PageUp, "pagedown" => PageDown,
             "secondary-a" => SelectAll, "secondary-c" => Copy, "secondary-x" => Cut,
-            "secondary-v" => Paste, "secondary-z" => Undo, "secondary-shift-z" => Redo,
+            "secondary-z" => Undo, "secondary-shift-z" => Redo,
             "ctrl-space" => ShowCompletions,
         },
     );
@@ -61,6 +61,10 @@ pub fn bind_keys(cx: &mut App) {
             "secondary-shift-g" => FindPrevious,
         },
     );
+    // A browser hands over what is pasted only when the page leaves these keys to it.
+    if !cfg!(target_family = "wasm") {
+        bind(cx, Some("Editor"), keys! { "secondary-v" => Paste });
+    }
     if cx.platform_info().os == OperatingSystem::Mac {
         bind(
             cx,

@@ -4,7 +4,10 @@
 use std::ops::Range;
 
 use gpui::{Hsla, rgb};
+use unicode_width::UnicodeWidthChar as _;
 use vt100::Color;
+
+const TAB: usize = 8;
 
 /// How a stretch of text is drawn, beyond the defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -25,15 +28,17 @@ pub struct Span {
     pub emphasis: Emphasis,
 }
 
-/// Takes the escape codes out of `text`, returning how its parts are drawn. Text without any is
-/// left alone, which is nearly all of it.
+/// Takes the escape codes out of `text`, returning how its parts are drawn. Tabs become spaces, so
+/// that a place in the text says where it is drawn. Text without either is left alone, which is
+/// nearly all of it.
 pub fn strip(text: &mut String) -> Vec<Span> {
-    if !text.contains(['\x1b', '\r']) {
+    if !text.contains(['\x1b', '\r', '\t']) {
         return Vec::new();
     }
     let mut plain = String::with_capacity(text.len());
     let mut spans: Vec<Span> = Vec::new();
     let mut emphasis = Emphasis::default();
+    let mut column = 0;
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         match character {
@@ -71,7 +76,15 @@ pub fn strip(text: &mut String) -> Vec<Span> {
             '\r' => {}
             character => {
                 let start = plain.len();
-                plain.push(character);
+                let width = if character == '\t' {
+                    let width = TAB - column % TAB;
+                    plain.extend(std::iter::repeat_n(' ', width));
+                    width
+                } else {
+                    plain.push(character);
+                    character.width().unwrap_or(0)
+                };
+                column += width;
                 if emphasis != Emphasis::default() {
                     match spans.last_mut() {
                         Some(span) if span.range.end == start && span.emphasis == emphasis => {

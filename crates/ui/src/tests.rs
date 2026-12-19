@@ -1283,6 +1283,80 @@ fn logs_copy_from_a_right_click(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn text_that_cannot_be_selected_copies_from_a_right_click(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    open(checkout(), "Overview", cx);
+    settle(cx);
+    let title = cx.debug_bounds("page title").expect("the page has a title");
+    right_click(title.center(), cx);
+    let copy = menu_item("Copy", cx).expect("the title offers Copy");
+    cx.simulate_click(copy.center(), Modifiers::default());
+    settle(cx);
+    assert_eq!(clipboard(cx), "checkout");
+    assert!(menu_item("Copy", cx).is_none());
+}
+
+#[gpui::test]
+fn long_log_lines_can_be_read_to_their_end(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let window = size(px(900.), px(700.));
+    cx.simulate_resize(window);
+    let view = open(checkout(), "Logs", cx);
+    let logs = view.read_with(cx, |view, _| view.logs().unwrap());
+    settle(cx);
+    let on_screen = |cx: &mut VisualTestContext| {
+        (0..200)
+            .rev()
+            .find_map(|index| {
+                let name: &'static str = Box::leak(format!("log text {index}").into_boxed_str());
+                let long = logs.read_with(cx, |logs, _| {
+                    logs.shown(index).is_some_and(|text| text.len() > 200)
+                });
+                cx.debug_bounds(name)
+                    .filter(|_| long)
+                    .map(|bounds| (index, bounds))
+            })
+            .expect("a long line is on screen")
+    };
+
+    let (index, first) = on_screen(cx);
+    let second: &'static str = Box::leak(format!("log text {index} row 1").into_boxed_str());
+    let second = cx.debug_bounds(second).expect("the line takes two rows");
+    assert_eq!(second.left(), first.left());
+    assert!(first.right() <= window.width && second.right() <= window.width);
+
+    // What was selected over several rows is still one line.
+    let last = logs.read_with(cx, |logs, _| logs.shown(index).unwrap().to_string());
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: second.center(),
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 3,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(second.center(), MouseButton::Left, Modifiers::default());
+    cx.simulate_keystrokes("secondary-c");
+    assert_eq!(clipboard(cx), last);
+
+    // Without wrapping, the line runs off the side until scrolled to.
+    click("toggle wrap", Modifiers::default(), cx);
+    settle(cx);
+    let (_, line) = on_screen(cx);
+    assert!(line.right() > window.width);
+    for touch_phase in [TouchPhase::Started, TouchPhase::Moved] {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(700.), px(500.)),
+            delta: ScrollDelta::Pixels(point(px(-5000.), px(0.))),
+            touch_phase,
+            ..Default::default()
+        });
+        settle(cx);
+    }
+    let (_, line) = on_screen(cx);
+    assert!(line.right() <= window.width, "{line:?}");
+}
+
+#[gpui::test]
 fn the_terminal_copies_and_pastes_from_a_right_click(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
     let pods = cx.update(|_, cx| {

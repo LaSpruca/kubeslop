@@ -1584,6 +1584,13 @@ impl DemoServices {
                 7 => "level=error msg=\"upstream timed out\" upstream=ledger attempt=1".into(),
                 // Many loggers colour their output, whether or not anyone is looking.
                 5 => "\x1b[32mINFO\x1b[0m cache warmed in \x1b[1m42ms\x1b[0m".into(),
+                0 => "ready".into(),
+                8 => "12:04:31\tINFO\tledger/client.go:88\tretrying\t{\"attempt\": 2}".into(),
+                9 => format!(
+                    "{{\"level\":\"info\",\"message\":\"order placed\",\"order\":\"{}\",\"customer\":{{\"id\":48213,\"country\":\"NZ\"}},\"items\":[{{\"sku\":\"TEE-BLK-M\",\"quantity\":2}},{{\"sku\":\"MUG-01\",\"quantity\":1}}],\"total\":\"84.50\",\"currency\":\"NZD\",\"trace\":\"{}\"}}",
+                    suffix(&index.to_string(), 8),
+                    suffix(&format!("trace {index}"), 8)
+                ),
                 _ => format!(
                     "level=info msg=\"request completed\" status=200 duration={}ms request_id={}",
                     4 + index * 7 % 60,

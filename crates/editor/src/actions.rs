@@ -144,7 +144,11 @@ impl Editor {
             Copy => |this, _, cx| this.copy(false, cx),
             Cut => |this, _, cx| this.copy(true, cx),
             Paste => |this, _, cx| {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let editor = cx.entity().downgrade();
+                let later = move |text: String, cx: &mut gpui::App| {
+                    editor.update(cx, |this, cx| this.edit(this.selection.range(), &text, false, cx)).ok();
+                };
+                if let Some(text) = crate::read_clipboard_text(cx, later) {
                     this.edit(this.selection.range(), &text, false, cx);
                 }
             },

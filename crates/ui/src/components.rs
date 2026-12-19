@@ -17,7 +17,7 @@ pub use button::{Button, IconButton};
 pub use menu::{Menu, MenuItem};
 pub use scrollbar::{ScrollbarState, scrollbar};
 
-use crate::{assets::IconName, stores::contexts::Selected, theme};
+use crate::{assets::IconName, copy_menu::CopyMenu as _, stores::contexts::Selected, theme};
 
 /// The layout of a view whose drawing is kept between frames: it fills its parent. A kept view
 /// is laid out without being drawn, so it can't size itself to what it holds.
@@ -199,6 +199,7 @@ pub fn tag(text: impl Into<SharedString>) -> Div {
 /// The top of a page about one object: its name, then whatever is added after it. Actions go at
 /// the right, after a spacer.
 pub fn page_header(title: impl Into<SharedString>) -> Div {
+    let title = title.into();
     div()
         .flex_none()
         .px_4()
@@ -213,7 +214,9 @@ pub fn page_header(title: impl Into<SharedString>) -> Div {
                 .text_size(px(18.))
                 .line_height(px(26.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(title.into()),
+                .debug_selector(|| "page title".into())
+                .copy_menu(title.clone())
+                .child(title),
         )
 }
 
@@ -277,7 +280,9 @@ pub fn empty(text: impl Into<SharedString>) -> Div {
 
 pub fn banner(tone: Tone, text: impl Into<SharedString>) -> Div {
     let color = theme::tone(tone);
+    let text = text.into();
     div()
+        .copy_menu(text.clone())
         .flex()
         .items_center()
         .gap_2()
@@ -288,7 +293,7 @@ pub fn banner(tone: Tone, text: impl Into<SharedString>) -> Div {
         .border_b_1()
         .border_color(color.opacity(0.3))
         .child(Icon::new(IconName::Warning).size(14.).color(color))
-        .child(div().flex_1().min_w_0().child(text.into()))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// The panel that menus, suggestions and tooltips sit on.

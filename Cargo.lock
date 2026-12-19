@@ -7232,6 +7232,7 @@ dependencies = [
  "serde_yaml_ng",
  "services-api",
  "similar",
+ "unicode-width",
  "vt100",
  "web-time",
 ]

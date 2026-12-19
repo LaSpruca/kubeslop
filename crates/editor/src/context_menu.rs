@@ -51,10 +51,7 @@ impl Editor {
         };
         let selected = !self.selection.is_empty();
         let writable = !self.read_only;
-        let clipboard = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .is_some_and(|text| !text.is_empty());
+        let clipboard = crate::may_paste(cx);
         let mut entries = Vec::new();
         if writable {
             entries.extend([

@@ -4,9 +4,10 @@ use futures::StreamExt as _;
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent,
-    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, ParentElement, Pixels, Point,
-    Render, ScrollEvent, StrikethroughStyle, Styled, StyledText, Task, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, canvas, div, point, prelude::*, px, size,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, NoAction, OperatingSystem,
+    ParentElement, Pixels, Point, Render, ScrollEvent, StrikethroughStyle, Styled, StyledText,
+    Task, TextRun, UTF16Selection, UnderlineStyle, Window, actions, canvas, div, point, prelude::*,
+    px, size,
 };
 use services_api::{Event, ObjectRef, Request, Topic};
 
@@ -79,16 +80,19 @@ pub struct TerminalView {
 }
 
 pub fn bind_keys(cx: &mut App) {
-    let mut bindings: Vec<(&str, Box<dyn gpui::Action>)> = if cfg!(target_os = "macos") {
-        vec![("cmd-c", Box::new(Copy)), ("cmd-v", Box::new(Paste))]
-    } else {
-        vec![
-            ("ctrl-shift-c", Box::new(Copy)),
-            ("ctrl-shift-v", Box::new(Paste)),
-        ]
+    // Asked at run time rather than built in, because the browser can be on any system.
+    let mac = cx.platform_info().os == OperatingSystem::Mac;
+    let (copy, paste) = match mac {
+        true => ("cmd-c", "cmd-v"),
+        false => ("ctrl-shift-c", "ctrl-shift-v"),
     };
+    let mut bindings: Vec<(&str, Box<dyn gpui::Action>)> = vec![(copy, Box::new(Copy))];
+    // A browser hands over what is pasted only when the page leaves these keys to it.
+    if !cfg!(target_family = "wasm") {
+        bindings.push((paste, Box::new(Paste)));
+    }
     // Shells have their own uses for these.
-    if !cfg!(target_os = "macos") {
+    if !mac {
         for key in ["ctrl-k", "ctrl-w", "ctrl-q", "ctrl-s"] {
             bindings.push((key, Box::new(NoAction)));
         }
@@ -284,6 +288,11 @@ impl TerminalView {
         if !self.composing.is_empty() {
             return;
         }
+        // Left to the browser, which pastes through the input handler. Sent on, it would be Ctrl V.
+        let Keystroke { key, modifiers, .. } = &event.keystroke;
+        if cfg!(target_family = "wasm") && modifiers.control && modifiers.shift && key == "v" {
+            return;
+        }
         let data = key_bytes(&event.keystroke, self.terminal.application_cursor());
         if let Some(data) = data {
             cx.stop_propagation();
@@ -320,10 +329,7 @@ impl TerminalView {
         cx.stop_propagation();
         window.focus(&self.focus_handle, cx);
         let selected = self.selection.is_some_and(|(start, end)| start != end);
-        let clipboard = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .is_some_and(|text| !text.is_empty());
+        let clipboard = editor::may_paste(cx);
         let focus = &self.focus_handle;
         let items = vec![
             overlays::command("Copy", Box::new(Copy), selected, focus, window, cx),
@@ -332,10 +338,17 @@ impl TerminalView {
         overlays::show_menu(items, event.position, window, cx);
     }
 
-    fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let later = move |text: String, cx: &mut App| {
+            this.update(cx, |this, cx| this.paste(&text, cx)).ok();
         };
+        if let Some(text) = editor::read_clipboard_text(cx, later) {
+            self.paste(&text, cx);
+        }
+    }
+
+    fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         let data = if self.terminal.bracketed_paste() {
             // An escape in the text could otherwise end the paste early and run the rest.
@@ -532,8 +545,10 @@ impl EntityInputHandler for TerminalView {
         cx.notify();
     }
 
-    fn paste(&mut self, _: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
-        self.paste(cx);
+    fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = item.text() {
+            self.paste(&text, cx);
+        }
     }
 
     fn replace_text_in_range(
@@ -685,7 +700,7 @@ impl Render for TerminalView {
                     .text_size(FONT_SIZE)
                     .line_height(LINE_HEIGHT)
                     .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
-                    .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
+                    .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste_clipboard(cx)))
                     .on_key_down(cx.listener(Self::key_down))
                     .on_mouse_down(
                         MouseButton::Left,

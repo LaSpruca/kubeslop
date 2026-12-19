@@ -24,6 +24,7 @@ use crate::{
         Button, Icon, ScrollbarState, banner, empty, page_header, page_tab, page_tabs, pods_bar,
         scrollbar, section_title, spinner, status_label, tag, tooltip,
     },
+    copy_menu::CopyMenu as _,
     overlays, shell,
     stores::{
         AppState,
@@ -728,7 +729,12 @@ impl ObjectView {
                 )
                 .child(div().flex_1().min_w_0().child(value))
         };
-        let text = |value: String| div().child(value).into_any_element();
+        let text = |value: String| {
+            div()
+                .copy_menu(value.clone())
+                .child(value)
+                .into_any_element()
+        };
         let label = AppState::get(cx)
             .contexts
             .read(cx)
@@ -788,7 +794,7 @@ impl ObjectView {
             div().flex().flex_wrap().gap_1().children(
                 values
                     .into_iter()
-                    .map(|value| tag(value).max_w_full().truncate()),
+                    .map(|value| tag(value.clone()).max_w_full().truncate().copy_menu(value)),
             )
         };
         if !detail.labels.is_empty() {
@@ -807,6 +813,7 @@ impl ObjectView {
                     let line = format!("{key}={value}");
                     div()
                         .id(index)
+                        .copy_menu(line.clone())
                         .truncate()
                         .font_family(theme::MONO)
                         .text_size(px(11.))
@@ -884,7 +891,7 @@ impl ObjectView {
                     .h_auto()
                     .min_h(px(28.))
                     .py_1()
-                    .child(cell(1.2).child(name))
+                    .child(cell(1.2).copy_menu(container.name.clone()).child(name))
                     .child(match &container.status {
                         Some(status) => status_label(cell(1.), status),
                         None => cell(1.),
@@ -892,6 +899,7 @@ impl ObjectView {
                     .child(
                         cell(2.6)
                             .font_family(theme::MONO)
+                            .copy_menu(container.image.clone())
                             .child(container.image.clone()),
                     )
                     .child(
@@ -943,7 +951,11 @@ impl ObjectView {
                             .text_color(theme::tone(condition.tone))
                             .child(if condition.holds { "True" } else { "False" }),
                     )
-                    .child(cell(1.2).child(condition.reason.clone()))
+                    .child(
+                        cell(1.2)
+                            .copy_menu(condition.reason.clone())
+                            .child(condition.reason.clone()),
+                    )
                     .child(
                         div()
                             .id(SharedString::from(condition.name.clone()))
@@ -951,6 +963,7 @@ impl ObjectView {
                             .flex_grow(3.)
                             .min_w_0()
                             .truncate()
+                            .copy_menu(condition.message.clone())
                             .child(condition.message.clone())
                             .tooltip(tooltip(condition.message.clone())),
                     )
@@ -1065,6 +1078,7 @@ impl ObjectView {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .copy_menu(entry.cell("Message").to_string())
                         .child(entry.cell("Message").to_string()),
                 )
                 .child(
@@ -1145,8 +1159,10 @@ fn object_link(
     object: ObjectRef,
     text: impl Into<SharedString>,
 ) -> impl IntoElement {
+    let name = SharedString::from(object.name.clone());
     div()
         .id(id)
+        .copy_menu(name)
         .truncate()
         .text_color(theme::accent())
         .cursor_pointer()
@@ -1188,7 +1204,8 @@ fn rows_table(id: &'static str, entries: &[Entry], columns: &[Column], show_stat
                             this.child(status_label(cell(1.), &entry.row.status))
                         })
                         .children(columns.iter().map(|column| {
-                            cell(width(column)).child(entry.cell(&column.name).to_string())
+                            let text = entry.cell(&column.name).to_string();
+                            cell(width(column)).copy_menu(text.clone()).child(text)
                         }))
                         .child(cell(0.5).child(age(entry.row.created)))
                 }),

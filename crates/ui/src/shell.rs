@@ -81,7 +81,23 @@ pub fn init(services: ServicesHandle, host: Rc<dyn Host>, cx: &mut App) {
             ("secondary-q", Box::new(Quit)),
         ],
     );
+    editor::set_clipboard_refused_handler(cx, paste_refused);
     AppState::init(services, host, cx);
+}
+
+/// Browsers let a page read the clipboard only in their own time, and may ask first.
+fn paste_refused(error: gpui::ClipboardReadError, cx: &mut App) {
+    let body = match error {
+        gpui::ClipboardReadError::UnsupportedContent => "There is no text to paste.",
+        gpui::ClipboardReadError::Unavailable | gpui::ClipboardReadError::Denied(_) => {
+            "The browser did not let kubeslop read the clipboard. Pasting with the keyboard still \
+             works."
+        }
+    };
+    let notifications = AppState::get(cx).notifications.clone();
+    notifications.update(cx, |notifications, cx| {
+        notifications.push(services_api::Tone::Warning, "Could not paste", body, cx)
+    });
 }
 
 /// Linux desktops find the icon of a window by looking for a desktop file of this name, so it has

@@ -5,6 +5,7 @@ use gpui::{
 use crate::{
     assets::IconName,
     components::{IconButton, dot, empty},
+    copy_menu::CopyMenu as _,
     stores::AppState,
     theme, time,
 };
@@ -82,6 +83,7 @@ impl Render for NotificationDrawer {
                     .restrict_scroll_to_axis()
                     .children(items.iter().map(|item| {
                         div()
+                            .copy_menu(format!("{}\n{}", item.title, item.body))
                             .flex()
                             .gap_2p5()
                             .px_3()
