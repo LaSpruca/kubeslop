@@ -566,6 +566,95 @@ impl State {
         }
     }
 
+    /// Adds an object as the API server would: checked, named by its manifest, and with
+    /// `stringData` moved into `data`. A dry run leaves nothing behind.
+    fn create(
+        &mut self,
+        context: ContextId,
+        kind: &KindId,
+        manifest: &str,
+        dry_run: bool,
+    ) -> Result<Response, ServiceError> {
+        let invalid = |message: String| ServiceError::new(ErrorKind::Invalid, message);
+        let mut value: Value =
+            serde_yaml::from_str(manifest).map_err(|error| invalid(error.to_string()))?;
+        let demo = KINDS
+            .iter()
+            .find(|demo| demo.group == &*kind.group && demo.plural == &*kind.plural)
+            .ok_or_else(|| invalid(format!("{kind} isn't served here")))?;
+        if let Some(written) = value["kind"].as_str()
+            && written != demo.name
+        {
+            let message = format!(
+                "This creates a {}, but the manifest is for a {written}",
+                demo.name
+            );
+            return Err(invalid(message));
+        }
+        let text = |pointer: &str| {
+            value
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        let name =
+            text("/metadata/name").ok_or_else(|| invalid("The manifest needs a name".into()))?;
+        let namespace = match demo.namespaced {
+            true => text("/metadata/namespace")
+                .ok_or_else(|| invalid(format!("Say which namespace the {} goes in", demo.name)))?,
+            false => String::new(),
+        };
+        let object = ObjectRef {
+            context: context.clone(),
+            kind: demo.id(),
+            kind_name: demo.name.into(),
+            namespace: namespace.as_str().into(),
+            name: name.as_str().into(),
+        };
+        if self.rows.contains_key(key(&object).as_str()) {
+            let message = format!("{} \"{name}\" already exists", demo.name);
+            return Err(ServiceError::new(ErrorKind::Conflict, message));
+        }
+        if let Some(Value::Object(plain)) =
+            value.as_object_mut().and_then(|v| v.remove("stringData"))
+        {
+            use base64::Engine as _;
+            let data = value["data"].as_object().cloned().unwrap_or_default();
+            let mut data = data;
+            for (field, text) in plain {
+                let encoded = base64::engine::general_purpose::STANDARD
+                    .encode(text.as_str().unwrap_or_default());
+                data.insert(field, encoded.into());
+            }
+            value["data"] = Value::Object(data);
+        }
+        let keys = || {
+            let data = value["data"].as_object().into_iter().flatten();
+            data.map(|(field, _)| field.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let cells = match demo.plural {
+            "configmaps" => vec![keys()],
+            "secrets" => vec![
+                value["type"].as_str().unwrap_or("Opaque").to_string(),
+                keys(),
+            ],
+            _ => vec![String::new(); demo.columns.len()],
+        };
+        let status = Status::new(Tone::Neutral, "");
+        let uid = self.add(&context, demo.plural, &namespace, &name, status, cells);
+        let manifest = serde_yaml::to_string(&value).map_err(|error| invalid(error.to_string()))?;
+        self.touch(&uid, |object| object.manifest = Some(manifest));
+        let detail = self.detail(&object);
+        if dry_run {
+            self.rows.remove(&uid);
+            self.revision += 1;
+        }
+        Ok(Response::Applied(Box::new(detail?)))
+    }
+
     fn touch(&mut self, uid: &str, change: impl FnOnce(&mut Object)) {
         self.revision += 1;
         if let Some(object) = self.rows.get_mut(uid) {
@@ -894,7 +983,8 @@ fn schema() -> Value {
         }},
         "spec": {"type": "object", "properties": spec},
         "type": {"type": "string"},
-        "data": {"type": "object", "additionalProperties": {"type": "string"}}
+        "data": {"type": "object", "additionalProperties": {"type": "string"}},
+        "stringData": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Values as plain text, which the cluster encodes into data when it stores them."}
     }})
 }
 
@@ -1247,6 +1337,12 @@ fn answer(state: &mut State, request: Request) -> Result<Response, ServiceError>
             }
             Ok(Response::Applied(Box::new(detail)))
         }
+        Request::Create {
+            context,
+            kind,
+            manifest,
+            dry_run,
+        } => state.create(context, &kind, &manifest, dry_run),
         Request::Delete { object } => {
             state.detail(&object)?;
             let pods = state.pods_of(&object);

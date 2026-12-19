@@ -1,4 +1,5 @@
 pub mod clusters;
+pub mod create_view;
 pub mod data_view;
 pub mod filter_bar;
 pub mod logs_view;

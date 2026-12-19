@@ -50,6 +50,14 @@ pub enum Request {
         resource_version: String,
         dry_run: bool,
     },
+    /// Makes a new object of `kind` from a manifest, which names it and, for namespaced kinds,
+    /// says where. With `dry_run` the cluster only checks it.
+    Create {
+        context: ContextId,
+        kind: KindId,
+        manifest: String,
+        dry_run: bool,
+    },
     Delete {
         object: ObjectRef,
     },

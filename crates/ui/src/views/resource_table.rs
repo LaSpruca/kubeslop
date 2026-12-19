@@ -18,7 +18,10 @@ use services_api::{Column, ErrorKind, Request, Tone};
 
 use marks::Marks;
 
-use super::filter_bar::{FilterBar, Filters, FiltersChanged, Labels, labels, property};
+use super::{
+    create_view,
+    filter_bar::{FilterBar, Filters, FiltersChanged, Labels, labels, property},
+};
 use crate::{
     assets::IconName,
     components::{
@@ -101,6 +104,75 @@ pub struct ResourceTable {
     scroll: UniformListScrollHandle,
     horizontal: ScrollHandle,
     scrollbars: (ScrollbarState, ScrollbarState),
+}
+
+impl ResourceTable {
+    /// A button for making a new object of the kind listed, where changes are allowed. On a list
+    /// of several kinds it asks which.
+    fn render_create(&self, cx: &mut Context<Self>) -> Option<Button> {
+        if !AppState::get(cx).capabilities.read(cx).edit {
+            return None;
+        }
+        let kinds = match &self.key {
+            ListKey::Workloads => create_view::kinds_to_create(true, cx),
+            ListKey::Kind { group, plural } => create_view::kinds_to_create(false, cx)
+                .into_iter()
+                .filter(|kind| kind.id.group == *group && kind.id.plural == *plural)
+                .collect(),
+        };
+        let namespaces = &self.filter_bar.read(cx).filters().namespaces;
+        // A new object goes where the list is looking, when it looks in one place.
+        let namespace = (namespaces.len() == 1)
+            .then(|| {
+                namespaces
+                    .iter()
+                    .next()
+                    .map(|namespace| namespace.to_string())
+            })
+            .flatten();
+        let tooltip = match kinds.as_slice() {
+            [] => "Nothing to create here yet".to_string(),
+            [kind] => format!("Write a new {}", kind.name),
+            _ => "Write a new workload".to_string(),
+        };
+        let disabled = kinds.is_empty();
+        Some(
+            Button::new("create", "Create")
+                .icon(IconName::Plus)
+                .tooltip(tooltip)
+                .disabled(disabled)
+                .on_click(cx.listener(move |_, event: &gpui::ClickEvent, window, cx| {
+                    let list = cx.entity_id();
+                    let open = {
+                        let namespace = namespace.clone();
+                        move |kind: services_api::Kind, window: &mut Window, cx: &mut App| {
+                            let contexts = create_view::contexts_serving(&kind, cx);
+                            create_view::open(
+                                kind,
+                                contexts,
+                                namespace.clone(),
+                                Some(list),
+                                window,
+                                cx,
+                            )
+                        }
+                    };
+                    if let [kind] = kinds.as_slice() {
+                        return open(kind.clone(), window, cx);
+                    }
+                    let items = kinds
+                        .iter()
+                        .map(|kind| {
+                            let (kind, open) = (kind.clone(), open.clone());
+                            MenuItem::plain(kind.name.to_string(), move |window, cx| {
+                                open(kind.clone(), window, cx)
+                            })
+                        })
+                        .collect();
+                    overlays::show_menu(items, event.position(), window, cx);
+                })),
+        )
+    }
 }
 
 pub fn key(list: &ListKey) -> String {
@@ -1078,14 +1150,20 @@ impl Render for ResourceTable {
                     .child(Icon::new(IconName::Chevron).size(10.).open(true))
                     .on_click(cx.listener(Self::pick_namespace)),
             )
-            .child(
-                div()
+            .child(match self.render_create(cx) {
+                Some(create) => div()
+                    .flex_none()
+                    .debug_selector(|| "create object".into())
+                    .child(create)
+                    .into_any_element(),
+                None => div()
                     .flex_none()
                     .min_w(px(64.))
                     .text_size(px(12.))
                     .text_color(theme::muted())
-                    .child(count),
-            );
+                    .child(count)
+                    .into_any_element(),
+            });
         // Below the rows, which would otherwise move from under the mouse between two clicks.
         let selection = (!self.marks.is_empty() || self.deleting).then(|| {
             let label = if self.deleting {

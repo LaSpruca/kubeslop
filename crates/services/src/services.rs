@@ -22,8 +22,8 @@ use kube::{
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use services_api::{
-    Capabilities, ContextId, ContextInfo, ErrorKind, Event, EventStream, ObjectDetail, ObjectRef,
-    Request, Response, ServiceError, Services, Topic,
+    Capabilities, ContextId, ContextInfo, ErrorKind, Event, EventStream, KindId, ObjectDetail,
+    ObjectRef, Request, Response, ServiceError, Services, Topic,
 };
 use tokio::{
     runtime::Handle,
@@ -292,6 +292,7 @@ impl KubeServices {
         let changes = matches!(
             request,
             Request::Apply { .. }
+                | Request::Create { .. }
                 | Request::Delete { .. }
                 | Request::Scale { .. }
                 | Request::Restart { .. }
@@ -334,6 +335,16 @@ impl KubeServices {
                 let applied =
                     apply(&cluster, &object, &manifest, &resource_version, dry_run).await?;
                 Ok(Response::Applied(Box::new(applied)))
+            }
+            Request::Create {
+                context,
+                kind,
+                manifest,
+                dry_run,
+            } => {
+                let cluster = self.cluster(&context)?;
+                let created = create(&cluster, &kind, &manifest, dry_run).await?;
+                Ok(Response::Applied(Box::new(created)))
             }
             Request::Delete { object } => {
                 let cluster = self.cluster(&object.context)?;
@@ -529,6 +540,62 @@ async fn apply(
         .map_err(|cause| error(&cause))?;
     let saved = watch::to_value(saved, &projector.kind);
     Ok(projector.detail(&saved, &cluster.kinds().await?))
+}
+
+async fn create(
+    cluster: &Cluster,
+    kind: &KindId,
+    manifest: &str,
+    dry_run: bool,
+) -> Result<ObjectDetail, ServiceError> {
+    let invalid = |message: String| ServiceError::new(ErrorKind::Invalid, message);
+    let mut object: Value =
+        serde_yaml::from_str(manifest).map_err(|error| invalid(error.to_string()))?;
+    let projector = cluster.projector(kind).await?;
+    let fields = object
+        .as_object_mut()
+        .ok_or_else(|| invalid("The manifest must be a set of fields".into()))?;
+    let name = &projector.kind.name;
+    match fields.get("kind").and_then(Value::as_str) {
+        None => drop(fields.insert("kind".into(), name.to_string().into())),
+        Some(written) if written == &**name => {}
+        Some(written) => {
+            return Err(invalid(format!(
+                "This creates a {name}, but the manifest is for a {written}"
+            )));
+        }
+    }
+    fields
+        .entry("apiVersion")
+        .or_insert_with(|| kind.api_version().into());
+    let namespace = object["metadata"]["namespace"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    if projector.kind.namespaced && namespace.is_empty() {
+        return Err(invalid(format!("Say which namespace the {name} goes in")));
+    }
+    let api = cluster.api(&projector.kind, &namespace).await?;
+    let mut url = format!(
+        "{}?fieldManager=kubeslop&fieldValidation=Strict",
+        api.resource_url()
+    );
+    if dry_run {
+        url += "&dryRun=All";
+    }
+    let body = serde_json::to_vec(&object).map_err(|error| invalid(error.to_string()))?;
+    let request = http::Request::post(url)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .map_err(|error| invalid(error.to_string()))?;
+    let created: DynamicObject = cluster
+        .client()
+        .await?
+        .request(request)
+        .await
+        .map_err(|cause| error(&cause))?;
+    let created = watch::to_value(created, &projector.kind);
+    Ok(projector.detail(&created, &cluster.kinds().await?))
 }
 
 impl Services for KubeServices {

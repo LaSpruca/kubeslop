@@ -23,6 +23,8 @@ use crate::{
     shell::{self, Shell},
     stores::{AppState, resources::ListKey, settings::Host},
     views::{
+        create_view::CreateView,
+        filter_bar::Filters,
         object_view::{ObjectView, show_tab},
         resource_table::ResourceTable,
     },
@@ -781,6 +783,103 @@ async fn removing_a_key_asks_first(cx: &mut TestAppContext) {
         manifest_of(config, &services).await.contains("nginx.conf"),
         "nothing changes in the cluster before it is applied"
     );
+}
+
+#[gpui::test]
+async fn objects_are_created_after_a_review(cx: &mut TestAppContext) {
+    let (_, services, cx) = start(cx);
+    cx.update(|window, cx| shell::open_list(ListKey::kind("", "configmaps"), None, window, cx));
+    settle(cx);
+    table(cx).update(cx, |table, cx| {
+        let filters = Filters {
+            namespaces: std::collections::BTreeSet::from(["shop".into()]),
+            ..Filters::default()
+        };
+        table.set_filters(filters, cx)
+    });
+    settle(cx);
+    click("create object", Modifiers::default(), cx);
+    let view = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view().downcast::<CreateView>().unwrap()
+    });
+    let editor = view.read_with(cx, |view, _| view.editor().clone());
+    let text = editor.read_with(cx, |editor, _| editor.text());
+    assert!(text.contains("kind: ConfigMap\n"), "{text}");
+    assert!(
+        text.contains("  namespace: shop\n"),
+        "the list's namespace: {text}"
+    );
+
+    // The placeholder name starts out selected, ready to be typed over.
+    cx.simulate_input("greetings");
+    select(&editor, "key: value", cx);
+    cx.simulate_input("hello: world");
+    cx.simulate_keystrokes("secondary-s");
+    settle(cx);
+    assert!(
+        view.read_with(cx, |view, _| view.is_reviewing()),
+        "{:?}",
+        view.read_with(cx, |view, _| view.error())
+    );
+    let greetings = ObjectRef {
+        kind: KindId::new("", "v1", "configmaps"),
+        kind_name: "ConfigMap".into(),
+        name: "greetings".into(),
+        ..checkout()
+    };
+    let missing = services
+        .request(Request::GetObject {
+            object: greetings.clone(),
+        })
+        .await;
+    assert!(missing.is_err(), "reviewing creates nothing");
+
+    view.update_in(cx, |view, window, cx| view.create(window, cx));
+    settle(cx);
+    assert!(
+        manifest_of(greetings.clone(), &services)
+            .await
+            .contains("hello: world")
+    );
+    let front = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view().downcast::<ObjectView>().ok()
+    });
+    assert!(front.is_some(), "the new object opens in the tab's place");
+
+    // Making it again is refused, and says why.
+    let again = services
+        .request(Request::Create {
+            context: ContextId::from("gke-staging"),
+            kind: KindId::new("", "v1", "configmaps"),
+            manifest: "metadata:\n  name: greetings\n  namespace: shop\n".into(),
+            dry_run: true,
+        })
+        .await;
+    let error = again.expect_err("the name is taken");
+    assert!(
+        error.message.contains("already exists"),
+        "{}",
+        error.message
+    );
+}
+
+#[gpui::test]
+fn the_workloads_list_asks_which_kind_to_create(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    click("create object", Modifiers::default(), cx);
+    let item = cx
+        .debug_bounds("menu Deployment")
+        .expect("the menu offers the workload kinds");
+    assert!(cx.debug_bounds("menu CronJob").is_some());
+    cx.simulate_click(item.center(), Modifiers::default());
+    settle(cx);
+    let title = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.title(cx)
+    });
+    assert_eq!(title, "New Deployment");
 }
 
 #[gpui::test]
