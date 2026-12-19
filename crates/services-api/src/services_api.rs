@@ -79,6 +79,7 @@ pub enum Request {
     /// Input for a shell opened with [`Topic::Shell`].
     ShellInput {
         session: String,
+        #[serde(with = "base64_bytes")]
         data: Vec<u8>,
     },
     ShellResize {
@@ -146,7 +147,7 @@ pub enum Event {
     Object(Box<ObjectDetail>),
     ObjectDeleted,
     Logs(Vec<LogLine>),
-    ShellOutput(Vec<u8>),
+    ShellOutput(#[serde(with = "base64_bytes")] Vec<u8>),
     ShellExited(Option<String>),
     Metrics(MetricsSnapshot),
     PortForwards(Vec<PortForward>),
@@ -196,3 +197,44 @@ impl fmt::Display for ServiceError {
 }
 
 impl std::error::Error for ServiceError {}
+
+/// Bytes as base64 text. As JSON's default list of numbers they would take up to four times as
+/// much, and terminals can print a lot.
+mod base64_bytes {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        STANDARD.decode(text).map_err(D::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_bytes_travel_as_base64() {
+        let output = Event::ShellOutput(b"\x1b[1mhi\xff".to_vec());
+        let json = serde_json::to_string(&output).unwrap();
+        assert_eq!(json, r#"{"ShellOutput":"G1sxbWhp/w=="}"#);
+        let back: Event = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, Event::ShellOutput(bytes) if bytes == b"\x1b[1mhi\xff"));
+
+        let input = Request::ShellInput {
+            session: "s".into(),
+            data: vec![3],
+        };
+        let json = serde_json::to_string(&input).unwrap();
+        assert!(json.contains(r#""data":"Aw==""#), "{json}");
+        assert!(matches!(
+            serde_json::from_slice::<Request>(json.as_bytes()).unwrap(),
+            Request::ShellInput { data, .. } if data == [3]
+        ));
+    }
+}

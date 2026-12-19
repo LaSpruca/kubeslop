@@ -52,8 +52,13 @@ pub struct Cluster {
     source: Source,
     client: OnceCell<Client>,
     kinds: Mutex<Option<Arc<[Kind]>>>,
+    /// Held while discovering, so views opening together share one discovery.
+    discovering: tokio::sync::Mutex<()>,
     printers: Mutex<Printers>,
     schemas: Mutex<HashMap<KindId, Arc<Value>>>,
+    /// The OpenAPI document fetched last, by path. The kinds of one API group share a document
+    /// of several megabytes, and are often opened one after another.
+    document: Mutex<Option<(String, Arc<str>)>>,
     /// Counts the times the cluster came back, because a connection that died while the
     /// computer slept can look open for minutes.
     recovered: watch::Sender<u64>,
@@ -161,8 +166,10 @@ impl Cluster {
             source,
             client: OnceCell::new(),
             kinds: Mutex::default(),
+            discovering: tokio::sync::Mutex::new(()),
             printers: Mutex::default(),
             schemas: Mutex::default(),
+            document: Mutex::default(),
             recovered: watch::Sender::new(0),
             lists: Lists::default(),
             recordings: Recordings::default(),
@@ -351,11 +358,21 @@ impl Cluster {
         if let Some(kinds) = self.kinds.lock().clone() {
             return Ok(kinds);
         }
-        self.discover().await
+        let _discovering = self.discovering.lock().await;
+        // Someone else may have discovered them while this waited.
+        if let Some(kinds) = self.kinds.lock().clone() {
+            return Ok(kinds);
+        }
+        self.discover_now().await
     }
 
     /// Asks the cluster again, so that newly installed kinds show up on reconnecting.
     pub async fn discover(&self) -> Result<Arc<[Kind]>, ServiceError> {
+        let _discovering = self.discovering.lock().await;
+        self.discover_now().await
+    }
+
+    async fn discover_now(&self) -> Result<Arc<[Kind]>, ServiceError> {
         let client = self.client().await?;
         // One request on current clusters; one for each API group on older ones.
         let discovery = match Discovery::new(client.clone()).run_aggregated().await {
@@ -425,20 +442,27 @@ impl Cluster {
             namespaced: false,
             custom: false,
         };
-        let found = async {
-            let api = self.api(&definition, "").await.ok()?;
-            let definition = api.get(&format!("{}.{}", id.plural, id.group)).await.ok()?;
-            let versions = definition.data["spec"]["versions"].as_array()?.clone();
-            versions
-                .into_iter()
-                .find(|version| version["name"] == *id.version)
-        };
-        // Without permission to read definitions the table just has fewer columns.
-        let Some(version) = found.await else {
+        let Ok(api) = self.api(&definition, "").await else {
             return Arc::default();
         };
-        let columns: Arc<[PrinterColumn]> = version["additionalPrinterColumns"]
+        let definition = match api.get(&format!("{}.{}", id.plural, id.group)).await {
+            Ok(definition) => definition,
+            // Without permission to read definitions the table just has fewer columns. That is
+            // remembered until the next discovery, rather than asked again for every table.
+            Err(kube::Error::Api(_)) => {
+                self.printers.lock().insert(key, Arc::default());
+                return Arc::default();
+            }
+            // The connection may come back, so the next table asks again.
+            Err(_) => return Arc::default(),
+        };
+        let version = definition.data["spec"]["versions"]
             .as_array()
+            .into_iter()
+            .flatten()
+            .find(|version| version["name"] == *id.version);
+        let columns: Arc<[PrinterColumn]> = version
+            .and_then(|version| version["additionalPrinterColumns"].as_array())
             .into_iter()
             .flatten()
             .filter(|column| column["priority"].as_i64().unwrap_or(0) == 0)
@@ -466,8 +490,13 @@ impl Cluster {
             "" => format!("/openapi/v3/api/{}", kind.id.version),
             group => format!("/openapi/v3/apis/{group}/{}", kind.id.version),
         };
-        let document = self.get_text(&path).await?;
-        let schema = extract_schema(&document, &kind).ok_or_else(|| {
+        let document = self.openapi_document(path).await?;
+        // Reading a document of several megabytes would hold up other requests on this thread.
+        let extracted = tokio::task::spawn_blocking({
+            let kind = kind.clone();
+            move || extract_schema(&document, &kind)
+        });
+        let schema = extracted.await.ok().flatten().ok_or_else(|| {
             let message = format!("The cluster has no schema for {}", kind.name);
             ServiceError::new(ErrorKind::NotFound, message)
         })?;
@@ -488,6 +517,18 @@ impl Cluster {
             .map_err(|cause| error(&cause))
     }
 
+    /// An OpenAPI document as text, kept for the next kind from the same API group.
+    async fn openapi_document(&self, path: String) -> Result<Arc<str>, ServiceError> {
+        if let Some((fetched, document)) = &*self.document.lock()
+            && *fetched == path
+        {
+            return Ok(document.clone());
+        }
+        let document: Arc<str> = self.get_text(&path).await?.into();
+        *self.document.lock() = Some((path, document.clone()));
+        Ok(document)
+    }
+
     /// The body as it came, for documents too large to turn into values whole.
     async fn get_text(&self, path: &str) -> Result<String, ServiceError> {
         let request = http::Request::get(path)
@@ -506,13 +547,21 @@ impl Cluster {
         &self,
         object: &services_api::ObjectRef,
     ) -> Result<Vec<DynamicObject>, ServiceError> {
+        Ok(self.pods_and_selector(object).await?.0)
+    }
+
+    /// The pods an object runs, and the label selector that found them, for asking other APIs
+    /// about the same pods. A pod has no selector: it is just itself.
+    pub async fn pods_and_selector(
+        &self,
+        object: &services_api::ObjectRef,
+    ) -> Result<(Vec<DynamicObject>, Option<String>), ServiceError> {
         let pods = KindId::new("", "v1", "pods");
         let pod_kind = project::kind(pods, "Pod", true);
         let api = self.api(&pod_kind, &object.namespace).await?;
         if object.kind.is("", "pods") {
-            return Ok(vec![
-                api.get(&object.name).await.map_err(|cause| error(&cause))?,
-            ]);
+            let pod = api.get(&object.name).await.map_err(|cause| error(&cause))?;
+            return Ok((vec![pod], None));
         }
         let owner = self
             .api(&self.kind(&object.kind).await?, &object.namespace)
@@ -524,8 +573,15 @@ impl Cluster {
         let selector = if object.kind.is("batch", "cronjobs") {
             let jobs = project::kind(KindId::new("batch", "v1", "jobs"), "Job", true);
             let jobs = self.api(&jobs, &object.namespace).await?;
+            // Its jobs carry the labels of its template, which narrows the list when it has
+            // some. Only their names and owners are needed, not the whole jobs.
+            let template = project::labels_selector(&owner.data["spec"]["jobTemplate"]);
+            let params = match &template {
+                Some(labels) => ListParams::default().labels(labels),
+                None => ListParams::default(),
+            };
             let jobs = jobs
-                .list(&ListParams::default())
+                .list_metadata(&params)
                 .await
                 .map_err(|cause| error(&cause))?;
             let uid = owner.metadata.uid.unwrap_or_default();
@@ -543,16 +599,13 @@ impl Cluster {
                 .collect();
             (!names.is_empty()).then(|| format!("job-name in ({})", names.join(",")))
         } else {
-            project::pod_selector(
-                &object.kind,
-                &serde_json::to_value(owner).unwrap_or_default(),
-            )
+            project::pod_selector(&object.kind, &owner.data)
         };
         let Some(selector) = selector else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
         let found = api.list(&ListParams::default().labels(&selector)).await;
-        Ok(found.map_err(|cause| error(&cause))?.items)
+        Ok((found.map_err(|cause| error(&cause))?.items, Some(selector)))
     }
 }
 

@@ -611,6 +611,16 @@ pub fn quantity(text: &str) -> Option<f64> {
     Some(number.parse::<f64>().ok()? * scale)
 }
 
+/// Selects what carries the labels in `object`'s metadata, as objects made from a template do.
+pub fn labels_selector(object: &Value) -> Option<String> {
+    let parts: Vec<_> = object["metadata"]["labels"]
+        .as_object()?
+        .iter()
+        .map(|(key, value)| format!("{key}={}", json_path::text(value)))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(","))
+}
+
 pub fn pod_selector(id: &KindId, object: &Value) -> Option<String> {
     let equals = |fields: &Map<String, Value>| -> Vec<String> {
         fields

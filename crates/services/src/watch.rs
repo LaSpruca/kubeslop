@@ -24,7 +24,7 @@ use serde::{
 use serde_json::{Map, Value};
 use services_api::{Column, ErrorKind, Event, Kind, ResourceQuery, Row, ServiceError};
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::{Notify, broadcast, mpsc},
     time::sleep,
 };
 
@@ -516,6 +516,8 @@ async fn keep_current(list: &SharedList, cluster: &Cluster, query: &ResourceQuer
     list.state.lock().columns = projector.columns();
 
     let pending: Mutex<HashMap<Arc<str>, Option<Arc<Row>>>> = Mutex::default();
+    // Wakes the flushing below, which otherwise sleeps: an idle list shouldn't keep waking up.
+    let arrived = Notify::new();
     let mut listing = HashMap::new();
     let following = follow(
         api,
@@ -540,6 +542,7 @@ async fn keep_current(list: &SharedList, cluster: &Cluster, query: &ResourceQuer
             Change::Applied(object) => {
                 let row = projector.row(&object);
                 pending.lock().insert(row.uid.clone(), Some(Arc::new(row)));
+                arrived.notify_one();
             }
             Change::Deleted(object) => {
                 let uid = object["metadata"]["uid"]
@@ -547,6 +550,7 @@ async fn keep_current(list: &SharedList, cluster: &Cluster, query: &ResourceQuer
                     .unwrap_or_default()
                     .into();
                 pending.lock().insert(uid, None);
+                arrived.notify_one();
             }
             Change::Failed(error) if error.kind == ErrorKind::Conflict => {}
             Change::Failed(error) => fail(error),
@@ -559,6 +563,9 @@ async fn keep_current(list: &SharedList, cluster: &Cluster, query: &ResourceQuer
     );
     let flushing = async {
         loop {
+            // A change that arrives while flushing leaves a permit, so none is missed.
+            arrived.notified().await;
+            // Then wait a little, so changes arriving together go out together.
             sleep(BATCH).await;
             let changes = std::mem::take(&mut *pending.lock());
             if changes.is_empty() {

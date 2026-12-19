@@ -467,6 +467,41 @@ fn tabs_move_between_panes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn typing_more_of_a_log_filter_narrows_it(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let view = open(checkout(), "Logs", cx);
+    let logs = view.read_with(cx, |view, _| view.logs().unwrap());
+    let shown = |cx: &mut VisualTestContext| {
+        logs.read_with(cx, |logs, _| {
+            (0..)
+                .map_while(|index| logs.shown(index).map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+    };
+    let filter = |text: &str, cx: &mut VisualTestContext| {
+        logs.update(cx, |logs, _| logs.filter_lines(text));
+        shown(cx)
+    };
+    let all = shown(cx);
+    let having = |text: &str| -> Vec<String> {
+        all.iter()
+            .filter(|line| line.to_lowercase().contains(text))
+            .cloned()
+            .collect()
+    };
+    assert!(!all.is_empty());
+
+    let wide = filter("Or", cx);
+    assert_eq!(wide, having("or"));
+    assert!(wide.len() < all.len(), "the filter hides something");
+    let narrow = filter("Ord", cx);
+    assert_eq!(narrow, having("ord"));
+    assert!(narrow.len() < wide.len(), "typing more hides more");
+    assert_eq!(filter("Or", cx), wide, "deleting brings lines back");
+    assert_eq!(filter("", cx), all);
+}
+
+#[gpui::test]
 fn log_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
     cx.simulate_resize(size(px(1600.), px(900.)));

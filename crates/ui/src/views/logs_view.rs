@@ -92,8 +92,8 @@ impl LogsView {
         let filter = editor::text_field("Filter lines…", window, cx);
         cx.subscribe(&filter, |this, filter, event, cx| {
             if *event == EditorEvent::Edited {
-                this.needle = filter.read(cx).text().to_lowercase();
-                this.refilter();
+                let needle = filter.read(cx).text().to_lowercase();
+                this.set_needle(needle);
                 cx.notify();
             }
         })
@@ -198,8 +198,33 @@ impl LogsView {
 
     fn matches(&self, line: &Line) -> bool {
         self.needle.is_empty()
-            || line.log.text.to_lowercase().contains(&self.needle)
+            || contains_ignoring_case(&line.log.text, &self.needle)
             || line.log.pod.contains(&self.needle)
+    }
+
+    /// Filters by `needle`, which is lowercase. Typing more only ever hides lines, so then only
+    /// the lines shown are checked again.
+    fn set_needle(&mut self, needle: String) {
+        let narrower = needle.contains(&self.needle);
+        self.needle = needle;
+        if narrower {
+            let matching = std::mem::take(&mut self.matching);
+            self.matching = matching
+                .into_iter()
+                .filter(|absolute| self.line(*absolute).is_some_and(|line| self.matches(line)))
+                .collect();
+            if self.follow {
+                self.scroll_to_end();
+            }
+        } else {
+            self.refilter();
+        }
+    }
+
+    /// Filters as typing `text` into the filter field does.
+    #[cfg(test)]
+    pub fn filter_lines(&mut self, text: &str) {
+        self.set_needle(text.to_lowercase());
     }
 
     /// The text of a line as shown, counting the lines the filter lets through.
@@ -782,6 +807,21 @@ impl Render for LogsView {
     }
 }
 
+/// Whether `haystack` contains `needle`, which is lowercase, ignoring case. Logs are filtered on
+/// every keystroke, so the usual ASCII needle is compared in place rather than lowercasing every
+/// line.
+fn contains_ignoring_case(haystack: &str, needle: &str) -> bool {
+    if !needle.is_ascii() {
+        return haystack.to_lowercase().contains(needle);
+    }
+    let needle = needle.as_bytes();
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,6 +846,15 @@ mod tests {
             assert_eq!(level_color(line), theme::text(), "{line}");
         }
         assert_eq!(level_color("WARN disk"), theme::warning());
+    }
+
+    #[test]
+    fn filters_ignoring_case() {
+        assert!(contains_ignoring_case("GET /Healthz 200", "healthz"));
+        assert!(contains_ignoring_case("anything", ""));
+        assert!(!contains_ignoring_case("short", "much longer"));
+        assert!(contains_ignoring_case("Straße gesperrt", "straße"));
+        assert!(!contains_ignoring_case("level=info", "error"));
     }
 
     #[test]

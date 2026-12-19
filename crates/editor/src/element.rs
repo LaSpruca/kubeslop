@@ -624,6 +624,12 @@ fn layout(
         paint_guides(editor, &rows, &positions, cell, &style, &mut backgrounds);
     }
 
+    // Matches and diagnostics can cover the whole document, so only those on screen are laid out.
+    let visible = rows.first().zip(rows.last()).map_or(0..0, |(first, last)| {
+        let start = editor.buffer.row_start(first.1.buffer_row) + first.1.columns.start;
+        start..editor.buffer.row_start(last.1.buffer_row) + last.1.columns.end
+    });
+    let on_screen = |range: &Range<usize>| range.end > visible.start && range.start <= visible.end;
     let mut highlight = |range: &Range<usize>, color: Hsla, newline: bool| {
         for area in range_bounds(editor, &rows, &positions, range, cell, newline) {
             let mut quad = fill(area, color);
@@ -632,7 +638,14 @@ fn layout(
         }
     };
     if let Some(find) = &editor.find {
-        for found in &find.matches {
+        // In order and never overlapping, so their ends are in order too.
+        let first = find
+            .matches
+            .partition_point(|found| found.end <= visible.start);
+        for found in find.matches[first..]
+            .iter()
+            .take_while(|found| found.start <= visible.end)
+        {
             highlight(found, style.find_match, false);
         }
     }
@@ -651,6 +664,9 @@ fn layout(
             .end
             .max(editor.buffer.next_grapheme(diagnostic.range.start));
         let range = diagnostic.range.start..end;
+        if !on_screen(&range) {
+            continue;
+        }
         for area in range_bounds(editor, &rows, &positions, &range, cell, false) {
             let origin = point(area.left(), area.bottom() - px(3.));
             squiggles.push((origin, area.size.width, color));

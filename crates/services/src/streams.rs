@@ -438,8 +438,9 @@ async fn record(recording: Arc<Recording>, cluster: &Cluster, object: ObjectRef)
             snapshot.unavailable = None;
         }
         snapshot.samples = samples.iter().copied().collect();
-        {
+        let changed = {
             let mut latest = recording.latest.lock();
+            let before = latest.clone();
             if snapshot.cpu_request.is_none()
                 && snapshot.cpu_limit.is_none()
                 && snapshot.memory_request.is_none()
@@ -455,9 +456,15 @@ async fn record(recording: Arc<Recording>, cluster: &Cluster, object: ObjectRef)
                     ..last
                 };
             }
+            let changed = before.as_ref() != Some(&snapshot);
             *latest = Some(snapshot);
+            changed
+        };
+        // Metrics servers measure less often than this asks, and every viewer is sent all six
+        // hours each time.
+        if changed {
+            recording.updates.send(()).ok();
         }
-        recording.updates.send(()).ok();
         sleep(SAMPLE_EVERY).await;
         if recording.updates.receiver_count() > 0 {
             unwatched = Duration::ZERO;
@@ -475,12 +482,24 @@ async fn record(recording: Arc<Recording>, cluster: &Cluster, object: ObjectRef)
     }
 }
 
+/// `text` as it can be written in a URL's query.
+fn query_value(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
 async fn sample(
     cluster: &Cluster,
     object: &ObjectRef,
 ) -> Result<(Option<Sample>, MetricsSnapshot), String> {
-    let pods = cluster
-        .pods_of(object)
+    let (pods, selector) = cluster
+        .pods_and_selector(object)
         .await
         .map_err(|error| error.message)?;
     let running: Vec<_> = pods
@@ -503,9 +522,14 @@ async fn sample(
             object.namespace,
             pod.metadata.name.as_deref().unwrap_or_default()
         ),
+        // Only the same pods, not every pod in the namespace.
         _ => format!(
-            "/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods",
-            object.namespace
+            "/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods{}",
+            object.namespace,
+            selector.map_or(String::new(), |selector| format!(
+                "?labelSelector={}",
+                query_value(&selector)
+            )),
         ),
     };
     let measured = match cluster.get(&path).await {
@@ -585,6 +609,15 @@ fn total(pods: &[&DynamicObject], which: &str, resource: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selectors_are_written_safely_into_urls() {
+        assert_eq!(query_value("app=web,tier!=db"), "app%3Dweb%2Ctier%21%3Ddb");
+        assert_eq!(
+            query_value("job-name in (a,b)"),
+            "job-name%20in%20%28a%2Cb%29"
+        );
+    }
 
     #[test]
     fn a_restarted_log_does_not_repeat_itself() {

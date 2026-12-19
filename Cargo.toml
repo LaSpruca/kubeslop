@@ -14,6 +14,7 @@ editor = { path = "crates/editor" }
 ui = { path = "crates/ui", default-features = false }
 
 anyhow = "1"
+base64 = "0.22"
 futures = "0.3"
 gpui = "=0.3.0"
 # Single-threaded in the browser: the threaded build needs a nightly toolchain and

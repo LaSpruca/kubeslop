@@ -426,16 +426,19 @@ impl Buffer {
             return Vec::new();
         }
         let sensitive = query.chars().any(char::is_uppercase);
+        // ASCII folding keeps byte offsets valid, which full lowercasing would not.
+        let query = if sensitive {
+            query.to_string()
+        } else {
+            query.to_ascii_lowercase()
+        };
         let mut matches = Vec::new();
         for row in 0..self.row_count() {
             let start = self.row_start(row);
-            let line = self.row_text(row);
-            // ASCII folding keeps byte offsets valid, which full lowercasing would not.
-            let (line, query) = if sensitive {
-                (line, query.to_string())
-            } else {
-                (line.to_ascii_lowercase(), query.to_ascii_lowercase())
-            };
+            let mut line = self.row_text(row);
+            if !sensitive {
+                line.make_ascii_lowercase();
+            }
             matches.extend(
                 line.match_indices(&query)
                     .map(|(index, found)| start + index..start + index + found.len()),
