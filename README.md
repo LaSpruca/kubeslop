@@ -23,6 +23,8 @@ A Kubernetes client for your desktop or your browser. It is written in Rust with
 - Scales, restarts and deletes, also several objects at a time. Drains nodes and runs CronJobs
   on demand.
 - Splits into panes and tabs, with a command palette on <kbd>⌘K</kbd> or <kbd>Ctrl K</kbd>.
+- Light and dark themes. It follows the system until you pick one from the command palette
+  ("Theme: light", "Theme: dark" or "Theme: match the system").
 
 | | |
 |---|---|

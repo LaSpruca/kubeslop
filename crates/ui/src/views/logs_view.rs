@@ -584,7 +584,7 @@ fn runs(text: &str, spans: &[Span], selected: Option<Range<usize>>, color: Hsla)
             if emphasis.italic {
                 font.style = FontStyle::Italic;
             }
-            let mut color = emphasis.color.unwrap_or(color);
+            let mut color = emphasis.color.and_then(ansi::resolve).unwrap_or(color);
             if emphasis.faint {
                 color = color.opacity(0.6);
             }
@@ -598,7 +598,7 @@ fn runs(text: &str, spans: &[Span], selected: Option<Range<usize>>, color: Hsla)
                 background_color: if selected {
                     Some(theme::accent().opacity(0.35))
                 } else {
-                    emphasis.background
+                    emphasis.background.and_then(ansi::resolve)
                 },
                 underline: emphasis.underline.then(|| UnderlineStyle {
                     thickness: px(1.),

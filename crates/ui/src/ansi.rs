@@ -9,8 +9,9 @@ use vt100::Color;
 /// How a stretch of text is drawn, beyond the defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Emphasis {
-    pub color: Option<Hsla>,
-    pub background: Option<Hsla>,
+    /// Kept as written, so a change of theme recolours what was already received.
+    pub color: Option<Color>,
+    pub background: Option<Color>,
     pub bold: bool,
     pub faint: bool,
     pub italic: bool,
@@ -109,10 +110,10 @@ fn apply(parameters: &str, emphasis: &mut Emphasis) {
             22 => (emphasis.bold, emphasis.faint) = (false, false),
             23 => emphasis.italic = false,
             24 => emphasis.underline = false,
-            30..=37 => emphasis.color = resolve(Color::Idx((number - 30) as u8)),
-            90..=97 => emphasis.color = resolve(Color::Idx((number - 90 + 8) as u8)),
-            40..=47 => emphasis.background = resolve(Color::Idx((number - 40) as u8)),
-            100..=107 => emphasis.background = resolve(Color::Idx((number - 100 + 8) as u8)),
+            30..=37 => emphasis.color = Some(Color::Idx((number - 30) as u8)),
+            90..=97 => emphasis.color = Some(Color::Idx((number - 90 + 8) as u8)),
+            40..=47 => emphasis.background = Some(Color::Idx((number - 40) as u8)),
+            100..=107 => emphasis.background = Some(Color::Idx((number - 100 + 8) as u8)),
             39 => emphasis.color = None,
             49 => emphasis.background = None,
             38 | 48 => {
@@ -126,7 +127,6 @@ fn apply(parameters: &str, emphasis: &mut Emphasis) {
                     },
                     _ => None,
                 };
-                let color = color.and_then(resolve);
                 if number == 38 {
                     emphasis.color = color;
                 } else {
@@ -150,14 +150,20 @@ pub fn resolve(color: Color) -> Option<Hsla> {
     Some(Hsla::from(rgb(value)))
 }
 
-/// One entry of the 256-colour palette, as `0xrrggbb`.
+/// One entry of the 256-colour palette, as `0xrrggbb`. The first sixteen follow the theme.
 pub fn palette(index: u8) -> u32 {
-    const BASE: [u32; 16] = [
+    const DARK: [u32; 16] = [
         0x30353f, 0xec6a6a, 0x56c288, 0xe5b45a, 0x5aa9f7, 0xc58af0, 0x56c5c9, 0xc3c8d1, 0x646c7a,
         0xff8f8f, 0x7fdca9, 0xf3cd85, 0x8cc4ff, 0xdaaef8, 0x86dde0, 0xf2f4f8,
     ];
+    // Programs write white expecting a dark terminal, so white is a grey that still reads.
+    const LIGHT: [u32; 16] = [
+        0x2b3039, 0xc8323a, 0x23864f, 0x956800, 0x1f6fd1, 0x8a4fc7, 0x13808a, 0x6f7783, 0x535b68,
+        0xdc434a, 0x2a9a5c, 0xb07c00, 0x3a85e4, 0xa064db, 0x1a96a1, 0x8c939f,
+    ];
     match index {
-        0..16 => BASE[usize::from(index)],
+        0..16 if crate::theme::is_light() => LIGHT[usize::from(index)],
+        0..16 => DARK[usize::from(index)],
         16..232 => {
             let index = u32::from(index) - 16;
             let level = |step: u32| if step == 0 { 0 } else { 55 + step * 40 };
@@ -179,7 +185,7 @@ mod tests {
 
     #[test]
     fn keeps_colour_and_drops_the_codes() {
-        let red = resolve(Color::Idx(1));
+        let red = Some(Color::Idx(1));
         let (text, spans) = read("\x1b[1;31mERROR\x1b[0m disk full \x1b[38;5;196mnow\x1b[m");
         assert_eq!(text, "ERROR disk full now");
         assert_eq!(
@@ -196,7 +202,7 @@ mod tests {
                 Span {
                     range: 16..19,
                     emphasis: Emphasis {
-                        color: resolve(Color::Rgb(255, 0, 0)),
+                        color: Some(Color::Idx(196)),
                         ..Emphasis::default()
                     },
                 },

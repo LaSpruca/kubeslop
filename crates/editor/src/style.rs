@@ -56,6 +56,12 @@ impl SyntaxColors {
 
 impl Default for EditorStyle {
     fn default() -> Self {
+        Self::dark()
+    }
+}
+
+impl EditorStyle {
+    pub fn dark() -> Self {
         let muted = rgb(0x7b8291).into();
         Self {
             font: font("Lilex"),
@@ -85,6 +91,37 @@ impl Default for EditorStyle {
                 variable: rgb(0xe8998a).into(),
                 punctuation: rgb(0x9aa1ad).into(),
             },
+        }
+    }
+
+    pub fn light() -> Self {
+        let muted = rgb(0x737b88).into();
+        Self {
+            text: rgb(0x1f2329).into(),
+            muted,
+            active_line: gpui::black().opacity(0.035),
+            selection: Hsla::from(rgb(0x3987e5)).opacity(0.22),
+            find_match: Hsla::from(rgb(0xe0a83e)).opacity(0.35),
+            caret: rgb(0x1f6fd1).into(),
+            guide: gpui::black().opacity(0.08),
+            error: rgb(0xcc3434).into(),
+            warning: rgb(0xa86f00).into(),
+            popover: rgb(0xffffff).into(),
+            popover_border: rgb(0xd7dbe2).into(),
+            popover_selected: rgb(0xdbe7f8).into(),
+            syntax: SyntaxColors {
+                key: rgb(0x1d5fb5).into(),
+                string: rgb(0x3b7628).into(),
+                number: rgb(0x9c5410).into(),
+                constant: rgb(0x9a3b92).into(),
+                comment: muted,
+                reference: rgb(0x147a74).into(),
+                keyword: rgb(0x6a45bf).into(),
+                function: rgb(0x7d6000).into(),
+                variable: rgb(0xb0412c).into(),
+                punctuation: rgb(0x687180).into(),
+            },
+            ..Self::dark()
         }
     }
 }

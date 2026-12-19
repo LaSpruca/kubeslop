@@ -95,18 +95,11 @@ impl Emulator {
 
     fn try_new(rows: u16, columns: u16, scrollback: usize) -> Result<Self> {
         let mut terminal = Terminal::new(columns, rows)?;
-        let mut palette: Palette = terminal.default_color_palette()?;
-        for index in 0..=255 {
-            palette.set(PaletteIndex(index), from_hex(ansi::palette(index)));
-        }
         terminal
             // `None` would mean the default limit, which is far below what the line limit asks for.
             .set_scrollback_max_bytes(Some(usize::MAX))?
-            .set_scrollback_max_lines(Some(scrollback))?
-            .set_default_color_palette(Some(palette))?
-            .set_default_fg_color(Some(from_hsla(theme::text())))?
-            .set_default_bg_color(Some(from_hsla(theme::background())))?
-            .set_default_cursor_color(Some(from_hsla(theme::text())))?;
+            .set_scrollback_max_lines(Some(scrollback))?;
+        color(&mut terminal)?;
         terminal
             .register_effects(Answers {
                 pending: Vec::new(),
@@ -123,6 +116,13 @@ impl Emulator {
             cells: CellIterator::new()?,
             text: String::new(),
         })
+    }
+
+    /// Takes the theme's colours, for what is on screen and what comes.
+    pub fn recolor(&mut self) {
+        if let Err(error) = color(&mut self.terminal) {
+            log::warn!("the terminal could not take the theme's colours: {error}");
+        }
     }
 
     /// Takes the program's output, and gives back what the terminal answers it.
@@ -296,6 +296,19 @@ fn from_hex(value: u32) -> Rgb {
         g: (value >> 8) as u8,
         b: value as u8,
     }
+}
+
+fn color(terminal: &mut Terminal<'_>) -> Result<()> {
+    let mut palette: Palette = terminal.default_color_palette()?;
+    for index in 0..=255 {
+        palette.set(PaletteIndex(index), from_hex(ansi::palette(index)));
+    }
+    terminal
+        .set_default_color_palette(Some(palette))?
+        .set_default_fg_color(Some(from_hsla(theme::text())))?
+        .set_default_bg_color(Some(from_hsla(theme::background())))?
+        .set_default_cursor_color(Some(from_hsla(theme::text())))?;
+    Ok(())
 }
 
 fn from_hsla(color: Hsla) -> Rgb {

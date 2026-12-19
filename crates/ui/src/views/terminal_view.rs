@@ -65,6 +65,8 @@ pub struct TerminalView {
     container: Option<String>,
     session: String,
     terminal: Emulator,
+    /// Whether the terminal has the light theme's colours.
+    light: bool,
     bounds: Bounds<Pixels>,
     cell_width: Pixels,
     scroll: f32,
@@ -113,6 +115,7 @@ impl TerminalView {
             containers,
             session: String::new(),
             terminal: Emulator::new(24, 80, SCROLLBACK),
+            light: theme::is_light(),
             bounds: Bounds::default(),
             cell_width,
             scroll: 0.,
@@ -144,6 +147,7 @@ impl TerminalView {
     fn start(&mut self, cx: &mut Context<Self>) {
         let (rows, columns) = self.terminal.size();
         self.terminal = Emulator::new(rows, columns, SCROLLBACK);
+        self.light = theme::is_light();
         self.ended = None;
         self.selection = None;
         self.session = format!("{}-{}", cx.entity_id(), now_ms());
@@ -587,6 +591,10 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.light != theme::is_light() {
+            self.light = theme::is_light();
+            self.terminal.recolor();
+        }
         let focused = self.focus_handle.is_focused(window);
         let lines = self.render_lines(focused);
         let this = cx.entity();

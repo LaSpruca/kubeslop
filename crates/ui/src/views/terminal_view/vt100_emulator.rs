@@ -19,6 +19,9 @@ impl Emulator {
         }
     }
 
+    /// Colours are looked up as the screen is drawn, so there is nothing to change.
+    pub fn recolor(&mut self) {}
+
     /// Takes the program's output, and gives back what the terminal answers it.
     pub fn process(&mut self, data: &[u8]) -> Vec<u8> {
         self.parser.process(data);

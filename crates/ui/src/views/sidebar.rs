@@ -876,7 +876,11 @@ impl Sidebar {
                         let (clicked, aux) = (destination.clone(), destination.clone());
                         row(index, *depth)
                             .pl(px(INDENT * *depth as f32 + 24.))
-                            .text_color(if on { gpui::white() } else { theme::muted() })
+                            .text_color(if on {
+                                theme::on_selected()
+                            } else {
+                                theme::muted()
+                            })
                             .when(on, |this| this.bg(theme::selected()))
                             .child(
                                 div()

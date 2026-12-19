@@ -1613,6 +1613,43 @@ fn the_palette_opens_what_it_finds(cx: &mut TestAppContext) {
     assert_eq!(title.as_deref(), Some("ConfigMaps"));
 }
 
+#[gpui::test]
+fn the_theme_follows_the_system_until_one_is_chosen(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    assert!(crate::theme::is_light(), "test windows are light");
+    let background = |cx: &mut VisualTestContext| cx.update(|_, _| crate::theme::background());
+    let light_background = background(cx);
+
+    cx.simulate_keystrokes("secondary-k");
+    cx.run_until_parked();
+    cx.simulate_input("theme: dark");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    let chosen = cx.update(|_, cx| AppState::get(cx).settings.read(cx).get().theme);
+    assert_eq!(chosen, crate::theme::Appearance::Dark);
+    assert!(!crate::theme::is_light());
+    assert_ne!(background(cx), light_background);
+
+    // An open shell is drawn again, with the colours of the theme it changed to.
+    let view = open(checkout(), "Shell", cx);
+    settle(cx);
+    cx.update(|_, cx| {
+        AppState::get(cx)
+            .settings
+            .clone()
+            .update(cx, |settings, cx| {
+                settings.update(cx, |settings| {
+                    settings.theme = crate::theme::Appearance::System
+                })
+            })
+    });
+    settle(cx);
+    assert!(crate::theme::is_light(), "back to the system's");
+    assert_eq!(background(cx), light_background);
+    drop(view);
+}
+
 /// Reading a view while it is being updated panics, and only real input finds where that happens.
 #[gpui::test]
 #[ignore = "takes a minute"]

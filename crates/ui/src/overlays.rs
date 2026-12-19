@@ -193,7 +193,7 @@ impl Render for Overlays {
                         .w(viewport.width)
                         .h(viewport.height)
                         .occlude()
-                        .bg(gpui::black().opacity(0.4))
+                        .bg(theme::scrim())
                         .flex()
                         .flex_col()
                         .items_center()

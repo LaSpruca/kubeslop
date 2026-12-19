@@ -5,8 +5,9 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, Context, DragMoveEvent, Entity, EntityId, FocusHandle, Focusable, Global,
-    IntoElement, ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds,
-    WindowControlArea, WindowHandle, WindowOptions, actions, div, point, prelude::*, px, size,
+    IntoElement, ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowAppearance,
+    WindowBounds, WindowControlArea, WindowHandle, WindowOptions, actions, div, point, prelude::*,
+    px, size,
 };
 use services_api::{Kind, ObjectRef, ServicesHandle};
 
@@ -17,7 +18,7 @@ use crate::{
     overlays::{self, Overlays},
     picker::{Picker, PickerItem},
     stores::{AppState, resources::ListKey, settings::Host},
-    theme,
+    theme::{self, Appearance},
     views::{
         clusters::{self, Clusters},
         create_view, data_view,
@@ -273,7 +274,14 @@ impl Shell {
             .detach();
         cx.observe(&state.resources, |_, _, cx| cx.notify())
             .detach();
-        cx.observe(&state.settings, |_, _, cx| cx.notify()).detach();
+        cx.observe_in(&state.settings, window, |_, _, window, cx| {
+            apply_theme(window, cx);
+            cx.notify()
+        })
+        .detach();
+        cx.observe_window_appearance(window, |_, window, cx| apply_theme(window, cx))
+            .detach();
+        apply_theme(window, cx);
         cx.observe(&state.forwards, |_, _, cx| cx.notify()).detach();
         cx.observe(&state.capabilities, |_, _, cx| cx.notify())
             .detach();
@@ -546,6 +554,59 @@ impl Shell {
     }
 }
 
+/// Takes the colours the settings ask for, or the ones the system has, and redraws with them.
+fn apply_theme(window: &Window, cx: &mut App) {
+    let light = match AppState::get(cx).settings.read(cx).get().theme {
+        Appearance::System => matches!(
+            window.appearance(),
+            WindowAppearance::Light | WindowAppearance::VibrantLight
+        ),
+        Appearance::Light => true,
+        Appearance::Dark => false,
+    };
+    if theme::set_light(light) {
+        let style = if light {
+            editor::EditorStyle::light()
+        } else {
+            editor::EditorStyle::dark()
+        };
+        style.set(cx);
+        // Views drawn once and kept are drawn again too.
+        cx.refresh_windows();
+    }
+}
+
+fn theme_items(cx: &App) -> impl Iterator<Item = PickerItem> {
+    let state = AppState::get(cx);
+    [
+        (
+            Appearance::System,
+            "Theme: match the system",
+            IconName::Laptop,
+        ),
+        (Appearance::Light, "Theme: light", IconName::Sun),
+        (Appearance::Dark, "Theme: dark", IconName::Moon),
+    ]
+    .into_iter()
+    .map(move |(appearance, label, icon)| {
+        let settings = state.settings.clone();
+        PickerItem {
+            label: label.into(),
+            detail: "Action".into(),
+            icon: Some(icon),
+            handler: Rc::new(move |_, cx| {
+                settings.update(cx, |settings, cx| {
+                    settings.update(cx, |settings| settings.theme = appearance)
+                })
+            }),
+            ticked: Some(Rc::new({
+                let settings = state.settings.clone();
+                move |cx: &App| settings.read(cx).get().theme == appearance
+            })),
+        }
+    })
+}
+
 fn palette_items(cx: &App) -> Vec<PickerItem> {
     let state = AppState::get(cx);
     let contexts = state.contexts.read(cx);
@@ -596,6 +657,7 @@ fn palette_items(cx: &App) -> Vec<PickerItem> {
         handler: Rc::new(move |_, cx| store.update(cx, |store, cx| store.reload(cx))),
         ticked: None,
     });
+    items.extend(theme_items(cx));
     let mut seen = std::collections::HashSet::new();
     for list in state.resources.read(cx).open_lists() {
         for entry in list.read(cx).entries() {

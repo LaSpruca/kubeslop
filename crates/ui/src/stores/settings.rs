@@ -84,6 +84,7 @@ pub struct Settings {
     pub kubeconfigs: Vec<PathBuf>,
     /// For the pod a shell on a node is opened from, where the default can't be pulled.
     pub node_shell_image: Option<String>,
+    pub theme: crate::theme::Appearance,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
