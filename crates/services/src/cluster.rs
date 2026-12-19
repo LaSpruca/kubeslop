@@ -51,6 +51,9 @@ pub struct Cluster {
     pub context: ContextId,
     source: Source,
     client: OnceCell<Client>,
+    /// For calls that retry in their own way. The usual client tries a refused request again
+    /// for minutes, which would hide the reason for giving up behind a long wait.
+    client_without_retries: OnceCell<Client>,
     kinds: Mutex<Option<Arc<[Kind]>>>,
     /// Held while discovering, so views opening together share one discovery.
     discovering: tokio::sync::Mutex<()>,
@@ -165,6 +168,7 @@ impl Cluster {
             context,
             source,
             client: OnceCell::new(),
+            client_without_retries: OnceCell::new(),
             kinds: Mutex::default(),
             discovering: tokio::sync::Mutex::new(()),
             printers: Mutex::default(),
@@ -243,24 +247,37 @@ impl Cluster {
     }
 
     pub async fn client(&self) -> Result<Client, ServiceError> {
-        let client = self.client.get_or_try_init(|| async {
-            let failed = |message: String| ServiceError::new(ErrorKind::Disconnected, message);
-            let config = self.config().await.map_err(failed)?;
-            // Building a client can run a sign-in helper, which blocks until it is done.
-            let built = tokio::task::spawn_blocking({
-                let runtime = tokio::runtime::Handle::current();
-                move || {
-                    let _entered = runtime.enter();
-                    Client::try_from(config)
-                }
-            });
-            match tokio::time::timeout(SIGN_IN_TIMEOUT, built).await {
-                Ok(Ok(client)) => client.map_err(|error| failed(root_cause(&error))),
-                Ok(Err(panic)) => Err(failed(panic.to_string())),
-                Err(_) => Err(failed("Signing in took too long".into())),
+        self.client
+            .get_or_try_init(|| self.build(true))
+            .await
+            .cloned()
+    }
+
+    /// A client that answers with the first refusal, for callers that try again themselves.
+    pub async fn client_without_retries(&self) -> Result<Client, ServiceError> {
+        let client = self
+            .client_without_retries
+            .get_or_try_init(|| self.build(false));
+        client.await.cloned()
+    }
+
+    async fn build(&self, retries: bool) -> Result<Client, ServiceError> {
+        let failed = |message: String| ServiceError::new(ErrorKind::Disconnected, message);
+        let mut config = self.config().await.map_err(failed)?;
+        config.default_retry = retries;
+        // Building a client can run a sign-in helper, which blocks until it is done.
+        let built = tokio::task::spawn_blocking({
+            let runtime = tokio::runtime::Handle::current();
+            move || {
+                let _entered = runtime.enter();
+                Client::try_from(config)
             }
         });
-        client.await.cloned()
+        match tokio::time::timeout(SIGN_IN_TIMEOUT, built).await {
+            Ok(Ok(client)) => client.map_err(|error| failed(root_cause(&error))),
+            Ok(Err(panic)) => Err(failed(panic.to_string())),
+            Err(_) => Err(failed("Signing in took too long".into())),
+        }
     }
 
     pub async fn api(

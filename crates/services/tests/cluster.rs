@@ -363,6 +363,28 @@ async fn works_against_a_real_cluster() {
     services.request(suspend(false)).await.unwrap();
     wait(&mut watched, suspended(false)).await;
 
+    // Running it now makes a Job of its own, which the CronJob owns and which runs to the end.
+    let triggered = Request::Trigger {
+        object: nightly.clone(),
+    };
+    let Ok(Response::Applied(job)) = services.request(triggered).await else {
+        panic!("no Job");
+    };
+    let job = job.row.object.clone();
+    assert!(job.name.starts_with("nightly-manual-"), "{job:?}");
+    let mut watched_job = services.subscribe(Topic::Object {
+        object: job.clone(),
+    });
+    let done = wait(&mut watched_job, |event| match event {
+        Event::Object(detail) if &*detail.row.status.text == "Complete" => Some(detail),
+        _ => None,
+    });
+    assert_eq!(done.await.owners, std::slice::from_ref(&nightly));
+    services
+        .request(Request::Delete { object: job })
+        .await
+        .unwrap();
+
     let restarted = Request::Restart {
         object: web.clone(),
     };

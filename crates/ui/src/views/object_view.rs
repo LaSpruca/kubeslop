@@ -6,8 +6,8 @@ use gpui::{
     Render, ScrollHandle, SharedString, Styled, Task, Window, div, prelude::*, px, relative,
 };
 use services_api::{
-    Column, Event, KindId, ObjectDetail, ObjectRef, Request, ResourceQuery, ServiceError, Tone,
-    Topic,
+    Column, Event, KindId, ObjectDetail, ObjectRef, Request, ResourceQuery, Response, ServiceError,
+    Tone, Topic,
 };
 
 use super::{
@@ -405,22 +405,38 @@ impl ObjectView {
     /// Runs a change, reporting failure both here and in the notifications, since the tab may
     /// be gone by the time it fails.
     fn perform(&mut self, name: &'static str, request: Request, cx: &mut Context<Self>) {
+        self.perform_then(name, request, cx, |_, _, _| {});
+    }
+
+    /// Like `perform`, with `done` given the answer once the change has been made. It runs
+    /// even when the tab has been closed in the meantime.
+    fn perform_then(
+        &mut self,
+        name: &'static str,
+        request: Request,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(Response, &AppState, &mut gpui::AsyncApp) + 'static,
+    ) {
         let state = AppState::get(cx).clone();
         let result = state.services.request(request);
         let title = format!("{name} failed for {}", self.object.name);
         self.action_error = None;
         let task = cx.spawn(async move |this, cx| {
-            let error = result.await.err().map(|error| error.message);
+            let result = result.await;
+            let error = result.as_ref().err().map(|error| error.message.clone());
             this.update(cx, |this, cx| {
                 this.action = None;
                 this.action_error = error.clone();
                 cx.notify();
             })
             .ok();
-            if let Some(error) = error {
-                state.notifications.update(cx, |notifications, cx| {
-                    notifications.push(Tone::Error, title, error, cx)
-                });
+            match result {
+                Ok(response) => done(response, &state, cx),
+                Err(error) => {
+                    state.notifications.update(cx, |notifications, cx| {
+                        notifications.push(Tone::Error, title, error.message, cx)
+                    });
+                }
             }
         });
         self.action = Some((name, task));
@@ -515,6 +531,22 @@ impl ObjectView {
                 })),
             );
         }
+        if kind.triggerable() {
+            let (name, place) = (name.clone(), place.clone());
+            buttons.push(button("Run now", IconName::Play).on_click(cx.listener(
+                move |_, _, window, cx| {
+                    let this = cx.entity();
+                    overlays::confirm(
+                        format!("Run {name} now?"),
+                        format!("This starts a Job in {place} from the CronJob's template, as its schedule would, and opens it."),
+                        "Run now",
+                        window,
+                        cx,
+                        move |window, cx| this.update(cx, |this, cx| this.trigger(window, cx)),
+                    );
+                },
+            )));
+        }
         if let Some(cordoned) = detail.unschedulable {
             let (name, icon) = match cordoned {
                 true => ("Uncordon", IconName::Power),
@@ -533,6 +565,22 @@ impl ObjectView {
                     )
                 })),
             );
+            let node = self.object.name.clone();
+            buttons.push(button("Drain", IconName::Drain).on_click(cx.listener(
+                move |_, _, window, cx| {
+                    let this = cx.entity();
+                    overlays::confirm(
+                        format!("Drain {node}?"),
+                        "The node is cordoned and its pods are evicted, except those of DaemonSets. \
+                         Disruption budgets are respected, and a pod they hold back is tried again \
+                         for a minute. Pods that nothing manages are not recreated elsewhere.",
+                        "Drain",
+                        window,
+                        cx,
+                        move |_, cx| this.update(cx, |this, cx| this.drain(cx)),
+                    );
+                },
+            )));
         }
         let kind_name = self.object.kind_name.clone();
         buttons.push(
@@ -556,6 +604,46 @@ impl ObjectView {
                 })),
         );
         buttons
+    }
+
+    pub fn object(&self) -> &ObjectRef {
+        &self.object
+    }
+
+    /// Starts a Job from this CronJob and opens it, where its pods and logs are.
+    pub fn trigger(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let window = window.window_handle();
+        let object = self.object.clone();
+        let request = Request::Trigger { object };
+        self.perform_then("Run now", request, cx, move |response, state, cx| {
+            let Response::Applied(job) = response else {
+                return;
+            };
+            let job = job.row.object.clone();
+            state.notifications.update(cx, |notifications, cx| {
+                notifications.push(Tone::Good, format!("Started {}", job.name), "Job", cx)
+            });
+            window
+                .update(cx, |_, window, cx| shell::show_object(job, window, cx))
+                .ok();
+        });
+    }
+
+    /// Cordons this node and evicts its pods.
+    pub fn drain(&mut self, cx: &mut Context<Self>) {
+        let object = self.object.clone();
+        let name = object.name.clone();
+        self.perform_then(
+            "Drain",
+            Request::Drain { object },
+            cx,
+            move |_, state, cx| {
+                let body = "Its pods have been evicted";
+                state.notifications.update(cx, |notifications, cx| {
+                    notifications.push(Tone::Good, format!("Drained {name}"), body, cx)
+                });
+            },
+        );
     }
 
     fn forwardable(&self, cx: &App) -> bool {

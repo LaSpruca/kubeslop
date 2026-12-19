@@ -76,6 +76,17 @@ pub enum Request {
         object: ObjectRef,
         cordoned: bool,
     },
+    /// Starts a Job from a CronJob's template now, as `kubectl create job --from` does, and
+    /// answers with it.
+    Trigger {
+        object: ObjectRef,
+    },
+    /// Cordons a node and evicts its pods, as `kubectl drain --ignore-daemonsets --force
+    /// --delete-emptydir-data` does: DaemonSet pods and the node's static pods stay. Evicting
+    /// respects disruption budgets, so it keeps trying for a while before giving up on a pod.
+    Drain {
+        object: ObjectRef,
+    },
     /// Input for a shell opened with [`Topic::Shell`].
     ShellInput {
         session: String,

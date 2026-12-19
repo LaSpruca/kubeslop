@@ -1,5 +1,6 @@
 //! The backend: everything that talks to Kubernetes. Credentials never leave it.
 
+mod actions;
 mod cluster;
 mod forwards;
 mod json_path;
@@ -303,6 +304,8 @@ impl KubeServices {
                 | Request::Restart { .. }
                 | Request::SetSuspended { .. }
                 | Request::SetCordoned { .. }
+                | Request::Trigger { .. }
+                | Request::Drain { .. }
         );
         if changes && !self.capabilities.edit {
             return Err(ServiceError::new(
@@ -405,6 +408,16 @@ impl KubeServices {
             Request::SetCordoned { object, cordoned } => {
                 self.patch(&object, json!({ "spec": { "unschedulable": cordoned } }))
                     .await
+            }
+            Request::Trigger { object } => {
+                let cluster = self.cluster(&object.context)?;
+                let job = actions::trigger(&cluster, &object).await?;
+                Ok(Response::Applied(Box::new(job)))
+            }
+            Request::Drain { object } => {
+                let cluster = self.cluster(&object.context)?;
+                actions::drain(&cluster, &object.name).await?;
+                Ok(Response::Done)
             }
             Request::ShellInput { session, data } => {
                 self.shell_input(&session, ShellInput::Data(data)).await

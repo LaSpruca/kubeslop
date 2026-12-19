@@ -1638,3 +1638,101 @@ fn nothing_panics_wherever_one_clicks(cx: &mut TestAppContext) {
         sweep(tab, cx, &show);
     }
 }
+
+fn active_object(cx: &mut VisualTestContext) -> ObjectRef {
+    cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        let view = item.view().downcast::<ObjectView>().unwrap();
+        view.read(cx).object().clone()
+    })
+}
+
+#[gpui::test]
+async fn a_cronjob_runs_now_in_a_job_of_its_own(cx: &mut TestAppContext) {
+    let (_, services, cx) = start(cx);
+    let cronjob = ObjectRef {
+        context: ContextId::from("gke-prod-us-east1"),
+        kind: KindId::new("batch", "v1", "cronjobs"),
+        kind_name: "CronJob".into(),
+        namespace: "data".into(),
+        name: "nightly-report".into(),
+    };
+    let view = open(cronjob, "Overview", cx);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.trigger(window, cx)));
+    settle(cx);
+
+    let job = active_object(cx);
+    assert_eq!(
+        job.kind,
+        KindId::new("batch", "v1", "jobs"),
+        "the Job is opened"
+    );
+    assert!(job.name.starts_with("nightly-report-manual-"), "{job:?}");
+    assert_eq!(&*job.namespace, "data");
+    let answer = services.request(Request::GetObject { object: job }).await;
+    assert!(matches!(answer, Ok(Response::Object(_))), "{answer:?}");
+}
+
+#[gpui::test]
+async fn draining_a_node_moves_its_pods_but_not_its_daemons(cx: &mut TestAppContext) {
+    let (_, services, cx) = start(cx);
+    let pods = cx.update(|_, cx| {
+        AppState::get(cx)
+            .resources
+            .clone()
+            .update(cx, |resources, cx| {
+                resources.list(&ListKey::kind("", "pods"), cx)
+            })
+    });
+    settle(cx);
+    let rows = |cx: &mut VisualTestContext| {
+        pods.read_with(cx, |pods, _| {
+            let entries = pods.entries();
+            entries
+                .iter()
+                .map(|entry| entry.row.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = rows(cx);
+    let daemon = |name: &str| name.starts_with("node-exporter") || name.starts_with("kube-proxy");
+    let busy = before
+        .iter()
+        .find(|row| !daemon(&row.object.name))
+        .expect("a pod that has to move");
+    let (context, node_name) = (busy.object.context.clone(), busy.cells[1].clone());
+    let on_node = |rows: &[Arc<services_api::Row>]| {
+        rows.iter()
+            .filter(|row| row.object.context == context && row.cells[1] == node_name)
+            .map(|row| row.object.name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let staying: Vec<_> = on_node(&before)
+        .into_iter()
+        .filter(|name| daemon(name))
+        .collect();
+    assert!(!staying.is_empty(), "the node runs a DaemonSet's pod");
+    let node = ObjectRef {
+        context: context.clone(),
+        kind: KindId::new("", "v1", "nodes"),
+        kind_name: "Node".into(),
+        namespace: "".into(),
+        name: node_name.as_str().into(),
+    };
+
+    let view = open(node.clone(), "Overview", cx);
+    view.update(cx, |view, cx| view.drain(cx));
+    settle(cx);
+
+    let after = rows(cx);
+    assert_eq!(
+        on_node(&after),
+        staying,
+        "only the DaemonSets' pods are left"
+    );
+    assert_eq!(after.len(), before.len(), "the rest run elsewhere");
+    match services.request(Request::GetObject { object: node }).await {
+        Ok(Response::Object(detail)) => assert_eq!(detail.unschedulable, Some(true)),
+        other => panic!("unexpected answer: {other:?}"),
+    }
+}

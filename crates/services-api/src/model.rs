@@ -135,6 +135,11 @@ impl KindId {
         )
     }
 
+    /// Whether a run can be started by hand.
+    pub fn triggerable(&self) -> bool {
+        self.is("batch", "cronjobs")
+    }
+
     pub fn is(&self, group: &str, plural: &str) -> bool {
         &*self.group == group && &*self.plural == plural
     }

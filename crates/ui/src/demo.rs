@@ -712,6 +712,94 @@ impl State {
         Ok(Response::PortForward(forward))
     }
 
+    /// Starts a Job as the real backend would, named the way the API server would name it, with
+    /// a pod that is already running.
+    fn trigger(&mut self, cronjob: &ObjectRef) -> Result<Response, ServiceError> {
+        self.detail(cronjob)?;
+        let seed = format!("{}{}", key(cronjob), self.revision);
+        let name = format!("{}-manual-{}", cronjob.name, suffix(&seed, 5));
+        let (context, namespace) = (&cronjob.context, &*cronjob.namespace);
+        let app = app_of(cronjob);
+        let image = format!("registry.example.com/{app}:1.{}.2", hash(&app) % 40);
+        let running = Status::new(Tone::Good, "Running");
+        let job = self.add(context, "jobs", namespace, &name, running, vec![image]);
+        self.touch(&job, |job| {
+            job.row.created = now();
+            job.row.pods = Some((1, 1));
+        });
+        let pod = self.add_pod(context, namespace, &format!("{name}-{}", suffix(&name, 5)));
+        self.touch(&pod, |pod| pod.row.created = now());
+        let message = format!("Created job {name}");
+        self.event(cronjob, "Normal", "SuccessfulCreate", &message);
+        let job = self.rows[&job].row.object.clone();
+        Ok(Response::Applied(Box::new(self.detail(&job)?)))
+    }
+
+    /// Cordons the node and moves its pods to the others, except DaemonSets' pods, which stay.
+    /// With nowhere to go, the replacements wait.
+    fn drain(&mut self, node: &ObjectRef) -> Result<Response, ServiceError> {
+        self.detail(node)?;
+        self.touch(&key(node), |object| object.suspended = true);
+        let context = &node.context;
+        let in_context = |object: &&Object| object.row.object.context == *context;
+        let mut others: Vec<_> = self
+            .rows
+            .values()
+            .filter(in_context)
+            .filter(|object| object.row.object.kind.is("", "nodes") && !object.suspended)
+            .map(|object| object.row.object.name.to_string())
+            .collect();
+        others.sort_unstable();
+        let daemons: Vec<_> = self
+            .rows
+            .values()
+            .filter(in_context)
+            .filter(|object| object.row.object.kind.is("apps", "daemonsets"))
+            .map(|object| object.row.object.clone())
+            .collect();
+        let mut leaving: Vec<_> = self
+            .rows
+            .values()
+            .filter(in_context)
+            .map(|object| &object.row)
+            .filter(|row| {
+                row.object.kind.is("", "pods")
+                    && row.cells.get(1).is_some_and(|cell| *cell == *node.name)
+                    && !daemons.iter().any(|daemon| runs(daemon, row))
+            })
+            .map(|row| row.object.clone())
+            .collect();
+        leaving.sort_by(|a, b| a.name.cmp(&b.name));
+        for (index, pod) in leaving.iter().enumerate() {
+            self.rows.remove(key(pod).as_str());
+            // A StatefulSet's pod comes back under its own name; the rest get a new one.
+            let name = match pod.name.rsplit_once('-') {
+                Some((owner, last)) if last.len() == 5 => {
+                    format!(
+                        "{owner}-{}",
+                        suffix(&format!("{}{}", pod.name, self.revision), 5)
+                    )
+                }
+                _ => pod.name.to_string(),
+            };
+            let replacement = self.add_pod(context, &pod.namespace, &name);
+            let target = others.get(index % others.len().max(1)).cloned();
+            self.touch(&replacement, |pod| {
+                pod.row.created = now();
+                match target {
+                    Some(node) => pod.row.cells[1] = node,
+                    None => {
+                        pod.row.cells[1] = String::new();
+                        pod.row.status = Status::new(Tone::Warning, "Pending");
+                    }
+                }
+            });
+        }
+        let message = format!("Node {} status is now: NodeNotSchedulable", node.name);
+        self.event(node, "Normal", "NodeNotSchedulable", &message);
+        Ok(Response::Done)
+    }
+
     fn touch(&mut self, uid: &str, change: impl FnOnce(&mut Object)) {
         self.revision += 1;
         if let Some(object) = self.rows.get_mut(uid) {
@@ -1464,6 +1552,8 @@ fn answer(state: &mut State, request: Request) -> Result<Response, ServiceError>
             state.touch(&key(&object), |object| object.suspended = suspended);
             Ok(Response::Done)
         }
+        Request::Trigger { object } => state.trigger(&object),
+        Request::Drain { object } => state.drain(&object),
         Request::ShellInput { session, data } => {
             if let Some(shell) = state.shells.get(&session) {
                 shell.unbounded_send(data).ok();
