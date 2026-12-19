@@ -1000,6 +1000,48 @@ fn the_namespace_field_suggests_the_clusters_namespaces(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn the_yaml_suggests_and_checks_the_namespace(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.update(|window, cx| shell::open_list(ListKey::kind("", "configmaps"), None, window, cx));
+    settle(cx);
+    click("create object", Modifiers::default(), cx);
+    let view = cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view().downcast::<CreateView>().unwrap()
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.switch_mode(Mode::Yaml, window, cx)
+    });
+    let editor = view.read_with(cx, |view, _| view.editor().clone());
+
+    select(&editor, "namespace: default", cx);
+    cx.simulate_input("namespace: sho");
+    settle(cx);
+    let suggestions = editor.read_with(cx, |editor, _| editor.suggestions());
+    assert_eq!(
+        suggestions.first().map(|label| &**label),
+        Some("shop"),
+        "{suggestions:?}"
+    );
+    cx.simulate_keystrokes("enter");
+    let text = editor.read_with(cx, |editor, _| editor.text());
+    assert!(text.contains("  namespace: shop\n"), "{text}");
+
+    select(&editor, "namespace: shop", cx);
+    cx.simulate_input("namespace: nowhere");
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    let problems = editor.read_with(cx, |editor, _| editor.diagnostics().to_vec());
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.message.contains("has no namespace nowhere")),
+        "{problems:?}"
+    );
+}
+
+#[gpui::test]
 fn the_form_has_two_columns_where_they_fit(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
     cx.simulate_resize(size(px(1600.), px(900.)));

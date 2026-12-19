@@ -1,6 +1,6 @@
 use std::{rc::Rc, time::Duration};
 
-use editor::{Assist, Completion, Editor, EditorEvent, Hover, Severity};
+use editor::{Assist, Completion, Diagnostic, Editor, EditorEvent, Hover, Severity};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement, Render, SharedString,
     Styled, Task, UniformListScrollHandle, Window, div, point, prelude::*, px,
@@ -22,8 +22,7 @@ use crate::{
     },
     config_data::{ConfigForm, DataEntry, DataValue, SECRET_TYPES},
     overlays,
-    picker::score,
-    schema::{Schema, SchemaAssist, structural_problems},
+    schema::{KnownValues, Schema, SchemaAssist, Step as PathStep, structural_problems, value_at},
     shell,
     stores::{
         AppState,
@@ -61,6 +60,8 @@ pub struct CreateView {
     _schema: Option<Task<()>>,
     /// ConfigMaps and Secrets can also be written in a form.
     form: Option<Form>,
+    /// Every namespace in the clusters in view, for suggesting and checking the one written.
+    namespaces: Entity<ResourceList>,
     mode: Mode,
 }
 
@@ -101,6 +102,20 @@ struct NamespaceAssist {
     context: ContextId,
 }
 
+/// Says so when `context` has no namespace `name`, once its namespaces are known.
+fn missing_namespace(
+    list: &Entity<ResourceList>,
+    context: &ContextId,
+    cluster: &str,
+    name: &str,
+    cx: &App,
+) -> Option<String> {
+    let known = namespaces_in(list, context, cx);
+    let loading = list.read(cx).is_loading();
+    (!loading && !known.is_empty() && !known.iter().any(|known| known == name))
+        .then(|| format!("{cluster} has no namespace {name}. Pick one it has, or create it first."))
+}
+
 /// The namespaces `context` has, as far as is known yet.
 fn namespaces_in(list: &Entity<ResourceList>, context: &ContextId, cx: &App) -> Vec<String> {
     let mut names: Vec<String> = list
@@ -125,42 +140,12 @@ impl Assist for NamespaceAssist {
         explicit: bool,
         cx: &mut App,
     ) -> Task<Vec<Completion>> {
-        let typed = text.to_string();
-        let typed = typed.trim();
-        let names = namespaces_in(&self.namespaces, &self.context, cx);
-        let exact = names.iter().any(|name| name == typed);
-        if exact && !explicit {
-            return Task::ready(Vec::new());
-        }
-        let needle = if exact {
-            String::new()
-        } else {
-            typed.to_lowercase()
+        let known = KnownValues {
+            values: namespaces_in(&self.namespaces, &self.context, cx),
+            detail: "namespace",
         };
-        let mut found: Vec<(i32, String)> = names
-            .into_iter()
-            .filter_map(|name| score(&name.to_lowercase(), &needle).map(|rank| (rank, name)))
-            .collect();
-        // The one already chosen comes first, so Enter keeps it.
-        found.sort_by(|a, b| {
-            (b.1 == typed)
-                .cmp(&(a.1 == typed))
-                .then(b.0.cmp(&a.0))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-        let replace = 0..text.len_bytes();
-        Task::ready(
-            found
-                .into_iter()
-                .map(|(_, name)| Completion {
-                    label: name.clone().into(),
-                    detail: "namespace".into(),
-                    documentation: "".into(),
-                    replace: replace.clone(),
-                    insert: name,
-                })
-                .collect(),
-        )
+        let typed = text.to_string();
+        Task::ready(known.complete(typed.trim(), 0..text.len_bytes(), "", explicit))
     }
 
     fn hover(&self, _: &ropey::Rope, _: usize, _: &mut App) -> Option<Hover> {
@@ -174,6 +159,7 @@ impl Form {
         secret: bool,
         read: ConfigForm,
         context: &ContextId,
+        namespaces: Entity<ResourceList>,
         window: &mut Window,
         cx: &mut Context<CreateView>,
     ) -> Self {
@@ -194,14 +180,6 @@ impl Form {
         // The name is the first thing to change.
         name.update(cx, |name, cx| name.go_to(0..read.name.len(), cx));
         let namespace = field("Namespace", &read.namespace, window, cx);
-        let namespaces = AppState::get(cx)
-            .resources
-            .clone()
-            .update(cx, |resources, cx| {
-                resources.list(&ListKey::kind("", "namespaces"), cx)
-            });
-        // Once they arrive, the namespace typed can be checked.
-        cx.observe(&namespaces, |_, _, cx| cx.notify()).detach();
         let labels = cx.new(|cx| LabelsInput::new(split_labels(&read.labels), window, cx));
         cx.observe(&labels, |this, _, cx| {
             this.step = Step::Editing;
@@ -259,11 +237,7 @@ impl Form {
         if typed.is_empty() {
             return Some("Say which namespace it goes in".into());
         }
-        let known = namespaces_in(&self.namespaces, context, cx);
-        let loading = self.namespaces.read(cx).is_loading();
-        (!loading && !known.is_empty() && !known.iter().any(|name| name == typed)).then(|| {
-            format!("{cluster} has no namespace {typed}. Pick one it has, or create it first.")
-        })
+        missing_namespace(&self.namespaces, context, cluster, typed, cx)
     }
 
     fn read(&self, cx: &App) -> ConfigForm {
@@ -322,6 +296,18 @@ impl CreateView {
         let editor = cx.new(|cx| Editor::yaml(&template, window, cx));
         let secret = kind.id.group.is_empty() && &*kind.id.plural == "secrets";
         let config = secret || (kind.id.group.is_empty() && &*kind.id.plural == "configmaps");
+        let namespaces = AppState::get(cx)
+            .resources
+            .clone()
+            .update(cx, |resources, cx| {
+                resources.list(&ListKey::kind("", "namespaces"), cx)
+            });
+        // Once they arrive, the namespace written can be checked.
+        cx.observe(&namespaces, |this, _, cx| {
+            this.check_soon(cx);
+            cx.notify();
+        })
+        .detach();
         let form = config
             .then(|| ConfigForm::read(&template, secret).ok())
             .flatten()
@@ -330,7 +316,15 @@ impl CreateView {
                     .first()
                     .cloned()
                     .unwrap_or_else(|| ContextId::from(""));
-                Form::new(&kind.name, secret, read, &first, window, cx)
+                Form::new(
+                    &kind.name,
+                    secret,
+                    read,
+                    &first,
+                    namespaces.clone(),
+                    window,
+                    cx,
+                )
             });
         // The name is the first thing to change.
         if let Some(start) = template.find(PLACEHOLDER) {
@@ -364,6 +358,7 @@ impl CreateView {
             check: None,
             working: None,
             _schema: None,
+            namespaces,
             mode: if form.is_some() {
                 Mode::Form
             } else {
@@ -501,9 +496,9 @@ impl CreateView {
             kind: self.kind.id.clone(),
         });
         self.schema = None;
-        self.editor.update(cx, |editor, _| {
-            editor.set_assist(Rc::new(SchemaAssist(Rc::new(Schema::empty()))))
-        });
+        let assist = self.assist(Rc::new(Schema::empty()));
+        self.editor
+            .update(cx, |editor, _| editor.set_assist(Rc::new(assist)));
         self._schema = Some(cx.spawn(async move |this, cx| {
             let schema = match request.await {
                 Ok(Response::Schema(schema)) => Rc::new(Schema::new(schema)),
@@ -512,14 +507,29 @@ impl CreateView {
             };
             this.update(cx, |this, cx| {
                 this.schema = Some(schema.clone());
-                this.editor.update(cx, |editor, _| {
-                    editor.set_assist(Rc::new(SchemaAssist(schema)))
-                });
+                let assist = this.assist(schema);
+                this.editor
+                    .update(cx, |editor, _| editor.set_assist(Rc::new(assist)));
                 this.check_soon(cx);
             })
             .ok();
         }));
         self.check_soon(cx);
+    }
+
+    /// Completion from the schema, with the cluster's namespaces for `metadata.namespace`.
+    fn assist(&self, schema: Rc<Schema>) -> SchemaAssist {
+        let assist = SchemaAssist::new(schema);
+        if !self.kind.namespaced {
+            return assist;
+        }
+        let (list, context) = (self.namespaces.clone(), self.context.clone());
+        assist.with_values(move |path, cx| {
+            (path == namespace_path().as_slice()).then(|| KnownValues {
+                values: namespaces_in(&list, &context, cx),
+                detail: "namespace",
+            })
+        })
     }
 
     fn choose_context(&mut self, context: ContextId, cx: &mut Context<Self>) {
@@ -542,10 +552,27 @@ impl CreateView {
                 .await;
             this.update(cx, |this, cx| {
                 let text = this.editor.read(cx).text();
-                let problems = match &this.schema {
+                let mut problems = match &this.schema {
                     Some(schema) => schema.diagnostics(&text),
                     None => structural_problems(&text),
                 };
+                // The same warning as the form's, on the namespace written.
+                if this.kind.namespaced
+                    && let Some((range, name)) = value_at(&text, &namespace_path())
+                    && !name.is_empty()
+                {
+                    let cluster = AppState::get(cx).contexts.read(cx).label(&this.context, cx);
+                    let missing =
+                        missing_namespace(&this.namespaces, &this.context, &cluster, &name, cx);
+                    if let Some(message) = missing {
+                        problems.push(Diagnostic {
+                            range,
+                            severity: Severity::Warning,
+                            message: message.into(),
+                        });
+                        problems.sort_by_key(|problem| problem.range.start);
+                    }
+                }
                 this.editor
                     .update(cx, |editor, cx| editor.set_diagnostics(problems, cx));
                 cx.notify();
@@ -653,6 +680,14 @@ impl CreateView {
 }
 
 const PLACEHOLDER: &str = "new-name";
+
+/// Where a manifest says which namespace it goes in.
+fn namespace_path() -> [PathStep; 2] {
+    [
+        PathStep::Key("metadata".into()),
+        PathStep::Key("namespace".into()),
+    ]
+}
 
 /// A starting point: what every object needs, and the usual shape of common kinds.
 fn template(kind: &Kind, namespace: &str) -> String {

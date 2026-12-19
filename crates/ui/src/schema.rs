@@ -456,7 +456,20 @@ impl Schema {
         (kind, text.unwrap_or_default().into())
     }
 
+    #[cfg(test)]
     pub fn complete(&self, text: &str, offset: usize, explicit: bool) -> Vec<Completion> {
+        self.complete_with(text, offset, explicit, &|_| None)
+    }
+
+    /// Like [`Self::complete`], with values the schema can't know, such as the namespaces a
+    /// cluster has, taken from `values` for the paths it answers.
+    pub fn complete_with(
+        &self,
+        text: &str,
+        offset: usize,
+        explicit: bool,
+        values: &dyn Fn(&[Step]) -> Option<KnownValues>,
+    ) -> Vec<Completion> {
         let line_start = text[..offset].rfind('\n').map_or(0, |index| index + 1);
         let mut scanner = Scanner::default();
         let mut start = 0;
@@ -479,18 +492,21 @@ impl Schema {
         if let Some((name, _, value)) = split_key(typed) {
             scanner.enter_key(start, name);
             let typed = &typed[value];
+            let replace = offset - typed.len()..offset;
+            // `key:` needs its space before a value.
+            let lead = if before.ends_with(':') { " " } else { "" };
+            if let Some(known) = values(&scanner.path()) {
+                return known.complete(typed, replace, lead, explicit);
+            }
             let Found::Schema(schema) = self.at(&scanner.path()) else {
                 return Vec::new();
             };
             let resolved = self.resolve(schema);
-            let replace = offset - typed.len()..offset;
             let values: Vec<&str> = match (resolved["enum"].as_array(), resolved["type"].as_str()) {
                 (Some(values), _) => values.iter().filter_map(Value::as_str).collect(),
                 (None, Some("boolean")) => vec!["true", "false"],
                 _ => return Vec::new(),
             };
-            // `key:` needs its space before a value.
-            let lead = if before.ends_with(':') { " " } else { "" };
             for value in values {
                 if let Some(rank) = rank(value, typed).filter(|_| value != typed) {
                     options.push((
@@ -731,7 +747,87 @@ pub fn structural_problems(text: &str) -> Vec<Diagnostic> {
     Schema::empty().diagnostics(text)
 }
 
-pub struct SchemaAssist(pub Rc<Schema>);
+/// Values for one place in a manifest that come from the cluster rather than the schema.
+pub struct KnownValues {
+    pub values: Vec<String>,
+    /// What they are, shown beside each, as "namespace".
+    pub detail: &'static str,
+}
+
+impl KnownValues {
+    /// Suggestions for `typed`, to replace `replace`, each written after `lead`.
+    pub fn complete(
+        self,
+        typed: &str,
+        replace: Range<usize>,
+        lead: &str,
+        explicit: bool,
+    ) -> Vec<Completion> {
+        let typed = typed.trim_matches(['"', '\'']);
+        let exact = self.values.iter().any(|value| value == typed);
+        // A value typed out in full needs no list, unless the list is asked for to swap it.
+        if exact && !explicit {
+            return Vec::new();
+        }
+        let needle = if exact { "" } else { typed };
+        let mut options: Vec<(i32, String)> = self
+            .values
+            .into_iter()
+            .filter_map(|value| rank(&value, needle).map(|rank| (rank, value)))
+            .collect();
+        options.sort_by(|a, b| {
+            (b.1 == typed)
+                .cmp(&(a.1 == typed))
+                .then(b.0.cmp(&a.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        options
+            .into_iter()
+            .map(|(_, value)| Completion {
+                label: value.clone().into(),
+                detail: self.detail.into(),
+                documentation: "".into(),
+                replace: replace.clone(),
+                insert: format!("{lead}{value}"),
+            })
+            .collect()
+    }
+}
+
+/// Where the value at `path` is written, and what it says without quotes.
+pub fn value_at(text: &str, path: &[Step]) -> Option<(Range<usize>, String)> {
+    let scanner = Scanner::scan(text);
+    let node = scanner.nodes.iter().find(|node| node.path == path)?;
+    let value = text[node.value.clone()]
+        .trim_matches(['"', '\''])
+        .to_string();
+    Some((node.value.clone(), value))
+}
+
+type ValueSource = Rc<dyn Fn(&[Step], &App) -> Option<KnownValues>>;
+
+pub struct SchemaAssist {
+    schema: Rc<Schema>,
+    values: Option<ValueSource>,
+}
+
+impl SchemaAssist {
+    pub fn new(schema: Rc<Schema>) -> Self {
+        Self {
+            schema,
+            values: None,
+        }
+    }
+
+    /// Takes the values for some paths from `values` rather than the schema.
+    pub fn with_values(
+        mut self,
+        values: impl Fn(&[Step], &App) -> Option<KnownValues> + 'static,
+    ) -> Self {
+        self.values = Some(Rc::new(values));
+        self
+    }
+}
 
 impl Assist for SchemaAssist {
     fn completions(
@@ -739,13 +835,18 @@ impl Assist for SchemaAssist {
         text: &Rope,
         offset: usize,
         explicit: bool,
-        _: &mut App,
+        cx: &mut App,
     ) -> Task<Vec<Completion>> {
-        Task::ready(self.0.complete(&text.to_string(), offset, explicit))
+        let cx: &App = cx;
+        let known = |path: &[Step]| self.values.as_ref().and_then(|values| values(path, cx));
+        Task::ready(
+            self.schema
+                .complete_with(&text.to_string(), offset, explicit, &known),
+        )
     }
 
     fn hover(&self, text: &Rope, offset: usize, _: &mut App) -> Option<Hover> {
-        self.0.hover(&text.to_string(), offset)
+        self.schema.hover(&text.to_string(), offset)
     }
 }
 
@@ -900,6 +1001,50 @@ mod tests {
             labels("spec:\n  replicas:\n    re^\n"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn values_can_come_from_outside_the_schema() {
+        let namespaces = |path: &[Step]| {
+            (path == [Step::Key("metadata".into()), Step::Key("namespace".into())]).then(|| {
+                KnownValues {
+                    values: vec!["default".into(), "shop".into(), "kube-system".into()],
+                    detail: "namespace",
+                }
+            })
+        };
+        let labels = |text: &str, explicit| {
+            let offset = text.find('^').unwrap();
+            schema()
+                .complete_with(&text.replace('^', ""), offset, explicit, &namespaces)
+                .into_iter()
+                .map(|option| option.label.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels("metadata:\n  namespace: sh^\n", false), ["shop"]);
+        assert_eq!(
+            labels("metadata:\n  namespace: shop^\n", false),
+            Vec::<String>::new()
+        );
+        // Asked for, the whole list, the one written first.
+        assert_eq!(
+            labels("metadata:\n  namespace: shop^\n", true),
+            ["shop", "default", "kube-system"]
+        );
+        let options = schema().complete_with("metadata:\n  namespace:", 22, true, &namespaces);
+        assert_eq!(options[0].insert, " default", "a space after the colon");
+        // Elsewhere the schema still answers.
+        assert_eq!(
+            labels("spec:\n  containers:\n    - pullPolicy: ^\n", false),
+            ["Always", "Never"]
+        );
+
+        let (range, value) = value_at(
+            "metadata:\n  namespace: \"shop\"\n",
+            &[Step::Key("metadata".into()), Step::Key("namespace".into())],
+        )
+        .unwrap();
+        assert_eq!((range, value.as_str()), (23..29, "shop"));
     }
 
     #[test]

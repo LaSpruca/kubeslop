@@ -63,7 +63,7 @@ impl YamlView {
         editor.update(cx, |editor, cx| {
             editor.set_read_only(!can_edit, cx);
             // Until the schema arrives, or if it never does.
-            editor.set_assist(Rc::new(SchemaAssist(Rc::new(Schema::empty()))));
+            editor.set_assist(Rc::new(SchemaAssist::new(Rc::new(Schema::empty()))));
         });
         cx.subscribe(&editor, |this, _, event, cx| {
             if *event == EditorEvent::Edited {
@@ -86,7 +86,7 @@ impl YamlView {
             this.update(cx, |this, cx| {
                 this.schema = Some(schema.clone());
                 this.editor.update(cx, |editor, _| {
-                    editor.set_assist(Rc::new(SchemaAssist(schema)))
+                    editor.set_assist(Rc::new(SchemaAssist::new(schema)))
                 });
                 this.check_soon(cx);
             })
