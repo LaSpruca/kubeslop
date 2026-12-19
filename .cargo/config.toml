@@ -1,0 +1,6 @@
+[env]
+# Build scripts unpack third-party sources under target/ (e.g. libghostty-vt-sys
+# fetches Ghostty there). Without this, git commands they run walk up into this
+# repo and see our tags — Ghostty's build.zig panics when HEAD carries a tag that
+# isn't its own vX.Y.Z. Stop git's repo discovery at target/.
+GIT_CEILING_DIRECTORIES = { value = "target", relative = true }
