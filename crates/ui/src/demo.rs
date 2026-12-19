@@ -810,7 +810,7 @@ impl State {
                 .first()
                 .and_then(|cell| cell.parse().ok())
                 .unwrap_or(0),
-            ports: vec!["http 8080/TCP".into()],
+            ports: vec!["http 8080/TCP".into(), "metrics 9090/TCP".into()],
             cpu_request: Some(0.25),
             cpu_limit: Some(1.),
             memory_request: Some(268_435_456.),
@@ -966,7 +966,7 @@ fn manifest(row: &Row, app: &str) -> String {
     text += &format!("  labels:\n    app: {app}\n    app.kubernetes.io/managed-by: Helm\n");
     let template = |indent: usize| {
         let body = format!(
-            "containers:\n  - name: {app}\n    image: registry.example.com/{app}:1.{}.2\n    ports:\n      - name: http\n        containerPort: 8080\n        protocol: TCP\n    env:\n      - name: LOG_LEVEL\n        value: \"info\"\n    resources:\n      limits:\n        cpu: \"1\"\n        memory: 512Mi\n      requests:\n        cpu: 250m\n        memory: 256Mi\n    readinessProbe:\n      httpGet:\n        path: /healthz\n        port: http\n      periodSeconds: 10\nrestartPolicy: Always\nterminationGracePeriodSeconds: 30\n",
+            "containers:\n  - name: {app}\n    image: registry.example.com/{app}:1.{}.2\n    ports:\n      - name: http\n        containerPort: 8080\n        protocol: TCP\n      - name: metrics\n        containerPort: 9090\n        protocol: TCP\n    env:\n      - name: LOG_LEVEL\n        value: \"info\"\n    resources:\n      limits:\n        cpu: \"1\"\n        memory: 512Mi\n      requests:\n        cpu: 250m\n        memory: 256Mi\n    readinessProbe:\n      httpGet:\n        path: /healthz\n        port: http\n      periodSeconds: 10\nrestartPolicy: Always\nterminationGracePeriodSeconds: 30\n",
             hash(app) % 40
         );
         body.lines()

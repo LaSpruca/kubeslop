@@ -541,8 +541,9 @@ impl ObjectView {
         port_forward::allowed(cx) && port_forward::can_forward(&self.object.kind) && !self.deleted
     }
 
-    /// Ports as chips that start forwarding them.
-    fn port_chips(&self, group: &str, ports: Vec<String>) -> AnyElement {
+    /// Ports as chips that start forwarding them. `compact` ones, for narrow columns, show only
+    /// the number, and the protocol when it isn't TCP; the rest is in the tooltip.
+    fn port_chips(&self, group: &str, ports: Vec<String>, compact: bool) -> AnyElement {
         div()
             .flex()
             .flex_wrap()
@@ -551,20 +552,39 @@ impl ObjectView {
                 let object = self.object.clone();
                 let port = port_forward::port_in(&text);
                 let selector = text.clone();
+                let shown = match compact {
+                    true => {
+                        let last = text.split_whitespace().last().unwrap_or(&text);
+                        last.strip_suffix("/TCP").unwrap_or(last).to_string()
+                    }
+                    false => text.clone(),
+                };
+                let name = text.split_whitespace().rev().nth(1);
+                let hint = match name {
+                    Some(name) => format!(
+                        "{name} · {}. Forward this port",
+                        text.split_whitespace().last().unwrap_or_default()
+                    ),
+                    None => format!("{text}. Forward this port"),
+                };
                 div()
                     .id(SharedString::from(format!("{group} port {index}")))
                     .debug_selector(move || format!("forward port {selector}"))
+                    .flex_none()
+                    .h(px(20.))
                     .flex()
                     .items_center()
                     .gap_1()
                     .px_1p5()
                     .rounded_sm()
                     .bg(theme::raised())
+                    .font_family(theme::MONO)
+                    .text_size(px(11.))
                     .cursor_pointer()
                     .hover(|this| this.bg(theme::selected()))
-                    .child(text)
-                    .child(Icon::new(IconName::Network).size(11.).color(theme::faint()))
-                    .tooltip(tooltip("Forward this port"))
+                    .child(shown)
+                    .child(Icon::new(IconName::Network).size(10.).color(theme::faint()))
+                    .tooltip(tooltip(hint))
                     .on_click(move |_, window, cx| {
                         port_forward::open(Some(object.clone()), port, window, cx)
                     })
@@ -618,7 +638,7 @@ impl ObjectView {
                     .split(',')
                     .map(|port| port.trim().to_string())
                     .collect();
-                facts.push(fact(&column.name, self.port_chips("fact", ports)));
+                facts.push(fact(&column.name, self.port_chips("fact", ports, false)));
             } else if !cell.is_empty() && !(keys_below && column.name == "Keys") {
                 facts.push(fact(&column.name, text(cell.clone())));
             }
@@ -739,21 +759,36 @@ impl ObjectView {
                     true => format!("{} (init)", container.name),
                     false => container.name.clone(),
                 };
+                // Taller than one line when its ports need it, rather than cutting them off.
                 table_row()
+                    .h_auto()
+                    .min_h(px(28.))
+                    .py_1()
                     .child(cell(1.2).child(name))
                     .child(match &container.status {
                         Some(status) => status_label(cell(1.), status),
                         None => cell(1.),
                     })
                     .child(
-                        cell(3.)
+                        cell(2.6)
                             .font_family(theme::MONO)
                             .child(container.image.clone()),
                     )
-                    .child(cell(1.).child(match self.forwardable(cx) {
-                        true => self.port_chips(&container.name, container.ports.clone()),
-                        false => div().child(container.ports.join(", ")).into_any_element(),
-                    }))
+                    .child(
+                        div()
+                            .flex_basis(relative(0.))
+                            .flex_grow(1.4)
+                            .min_w_0()
+                            .child(match self.forwardable(cx) {
+                                true => {
+                                    self.port_chips(&container.name, container.ports.clone(), true)
+                                }
+                                false => div()
+                                    .truncate()
+                                    .child(container.ports.join(", "))
+                                    .into_any_element(),
+                            }),
+                    )
                     .child(cell(1.).child(pair(
                         container.cpu_request,
                         container.cpu_limit,
@@ -771,8 +806,8 @@ impl ObjectView {
             let header = table_header(&[
                 ("Name", 1.2),
                 ("Status", 1.),
-                ("Image", 3.),
-                ("Ports", 1.),
+                ("Image", 2.6),
+                ("Ports", 1.4),
                 ("CPU request / limit", 1.),
                 ("Memory request / limit", 1.2),
                 ("Restarts", 0.6),
