@@ -1,0 +1,23 @@
+[package]
+name = "kubeslop-gcp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Usage history for GKE clusters from Google Cloud Monitoring"
+
+[lib]
+path = "src/gcp.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+futures.workspace = true
+http = "1"
+kube = { version = "5.3", default-features = false, features = ["client", "config"] }
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+services.workspace = true
+services-api.workspace = true
+tokio.workspace = true

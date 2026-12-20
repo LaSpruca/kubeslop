@@ -1,0 +1,17 @@
+[package]
+name = "kubeslop-extension"
+description = "Writes kubeslop extensions: the views they draw and what they may ask of the cluster"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/kubeslop_extension.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+services-api.workspace = true
+
+[lints]
+workspace = true

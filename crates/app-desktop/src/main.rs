@@ -175,7 +175,14 @@ fn main() -> anyhow::Result<()> {
             } else {
                 let settings = settings_path();
                 let files = kubeconfigs(settings.as_deref());
-                let services = KubeServices::from_kubeconfig(files, handle);
+                let extensions = services::Extensions::default();
+                extensions.set(vec![services::Loaded::new(
+                    kubeslop_argocd::ArgoCd,
+                    serde_json::json!({ "url": std::env::var("KUBESLOP_ARGOCD_URL").ok() }),
+                )]);
+                let services = KubeServices::from_kubeconfig(files, handle)
+                    .with_metrics_source(kubeslop_gcp::CloudMonitoring)
+                    .with_extensions(extensions);
                 (
                     Arc::new(services.clone()),
                     Desktop {

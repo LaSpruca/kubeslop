@@ -1777,6 +1777,10 @@ fn answer(state: &mut State, request: Request) -> Result<Response, ServiceError>
             // Pretended on the desktop; a browser has no ports to offer.
             port_forward: !cfg!(target_family = "wasm"),
         })),
+        Request::Extension(call) => Err(ServiceError::new(
+            ErrorKind::NotFound,
+            format!("There is no extension called {} here", call.extension),
+        )),
         Request::HelmRelease { object } => release_detail(&object, state),
         Request::HelmRollback { object, revision } => {
             release_detail(&object, state)?;
@@ -1937,6 +1941,10 @@ impl Services for DemoServices {
                 self.shell(session, prompt, &NODE_SHELL)
             }
             Topic::PortForwards => self.port_forwards(),
+            Topic::Extensions => Box::pin(
+                futures::stream::iter([Event::Extensions(Vec::new())])
+                    .chain(futures::stream::pending()),
+            ),
         }
     }
 }

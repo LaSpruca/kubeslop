@@ -2,6 +2,7 @@
 //! shared data themselves.
 
 pub mod contexts;
+pub mod extensions;
 pub mod forwards;
 pub mod notifications;
 pub mod resources;
@@ -13,6 +14,7 @@ use gpui::{App, AppContext as _, Entity, Global};
 use services_api::{Capabilities, Request, Response, ServicesHandle};
 
 use contexts::{ContextEvent, ContextStore};
+use extensions::ExtensionStore;
 use forwards::ForwardStore;
 use notifications::NotificationStore;
 use resources::ResourceStore;
@@ -28,6 +30,7 @@ pub struct AppState {
     pub resources: Entity<ResourceStore>,
     pub notifications: Entity<NotificationStore>,
     pub forwards: Entity<ForwardStore>,
+    pub extensions: Entity<ExtensionStore>,
 }
 
 impl Global for AppState {}
@@ -40,6 +43,7 @@ impl AppState {
         let resources = cx.new(|_| ResourceStore::new(services.clone(), contexts.clone()));
         let notifications = cx.new(|_| NotificationStore::default());
         let forwards = cx.new(|cx| ForwardStore::new(services.clone(), cx));
+        let extensions = cx.new(|cx| ExtensionStore::new(services.clone(), cx));
 
         cx.subscribe(&contexts, {
             let notifications = notifications.clone();
@@ -80,6 +84,7 @@ impl AppState {
             resources,
             notifications,
             forwards,
+            extensions,
         };
         cx.set_global(state.clone());
         state

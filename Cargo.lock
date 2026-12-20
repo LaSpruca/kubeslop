@@ -280,6 +280,8 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "kubeslop-argocd",
+ "kubeslop-gcp",
  "log",
  "serde_json",
  "services",
@@ -3766,6 +3768,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubeslop-argocd"
+version = "0.1.0"
+dependencies = [
+ "kubeslop-extension",
+]
+
+[[package]]
+name = "kubeslop-extension"
+version = "0.2.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "services-api",
+]
+
+[[package]]
+name = "kubeslop-gcp"
+version = "0.2.2"
+dependencies = [
+ "futures",
+ "http",
+ "kube",
+ "log",
+ "serde",
+ "serde_json",
+ "services",
+ "services-api",
+ "tokio",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6100,6 +6133,7 @@ dependencies = [
  "jiff 0.2.46",
  "k8s-openapi",
  "kube",
+ "kubeslop-extension",
  "log",
  "parking_lot 0.12.5",
  "serde",
@@ -6132,6 +6166,8 @@ dependencies = [
  "clap",
  "env_logger",
  "futures",
+ "kubeslop-argocd",
+ "kubeslop-gcp",
  "log",
  "parking_lot 0.12.5",
  "serde_json",

@@ -12,6 +12,7 @@ use services_api::{
 
 use super::{
     data_view::DataView,
+    extension_view::{ExtensionView, Place},
     logs_view::LogsView,
     port_forward,
     terminal_view::TerminalView,
@@ -45,6 +46,8 @@ enum Tab {
     Events,
     Logs,
     Shell,
+    /// A tab an extension adds, by its place among them.
+    Extension(usize),
 }
 
 /// What the overview shows beneath an object's details, in place of a tab of its own.
@@ -72,7 +75,9 @@ pub struct ObjectView {
     data: Option<Entity<DataView>>,
     logs: Option<Entity<LogsView>>,
     terminal: Option<Entity<TerminalView>>,
-    action: Option<(&'static str, Task<()>)>,
+    /// The views of extensions' tabs, by extension and view.
+    extension_views: std::collections::HashMap<(String, String), Entity<ExtensionView>>,
+    action: Option<(SharedString, Task<()>)>,
     action_error: Option<String>,
     scroll: ScrollHandle,
     scrollbar: ScrollbarState,
@@ -116,6 +121,8 @@ impl ObjectView {
         cx.observe(&state.contexts, |_, _, cx| cx.notify()).detach();
         cx.observe(&state.capabilities, |_, _, cx| cx.notify())
             .detach();
+        cx.observe(&state.extensions, |_, _, cx| cx.notify())
+            .detach();
         Self {
             object,
             detail: None,
@@ -130,6 +137,7 @@ impl ObjectView {
             data: None,
             logs: None,
             terminal: None,
+            extension_views: Default::default(),
             action: None,
             action_error: None,
             scroll: ScrollHandle::new(),
@@ -318,6 +326,9 @@ impl ObjectView {
             Tab::Data => self.data.as_ref().map(|view| view.focus_handle(cx)),
             Tab::Logs => self.logs.as_ref().map(|view| view.focus_handle(cx)),
             Tab::Shell => self.terminal.as_ref().map(|view| view.focus_handle(cx)),
+            Tab::Extension(_) => self
+                .extension_view(tab, cx)
+                .map(|_| self.focus_handle.clone()),
             Tab::Overview | Tab::Events => None,
         };
         window.focus(&focus.unwrap_or_else(|| self.focus_handle.clone()), cx);
@@ -409,9 +420,119 @@ impl ObjectView {
         }
     }
 
+    /// The view of an extension's tab, made the first time it is shown.
+    fn extension_view(
+        &mut self,
+        tab: Tab,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ExtensionView>> {
+        let Tab::Extension(index) = tab else {
+            return None;
+        };
+        let (extension, tab) = AppState::get(cx)
+            .extensions
+            .read(cx)
+            .object_tabs(&self.object.kind)
+            .into_iter()
+            .nth(index)?;
+        let key = (extension.clone(), tab.view.clone());
+        let object = self.object.clone();
+        let view = self.extension_views.entry(key).or_insert_with(|| {
+            let place = Place {
+                extension,
+                context: object.context.clone(),
+                object: Some(object),
+                view: tab.view,
+            };
+            let view = cx.new(|cx| ExtensionView::new(place, cx));
+            cx.observe(&view, |_, _, cx| cx.notify()).detach();
+            view
+        });
+        Some(view.clone())
+    }
+
+    #[doc(hidden)]
+    pub fn extension_views(&self) -> Vec<Entity<ExtensionView>> {
+        self.extension_views.values().cloned().collect()
+    }
+
+    /// The buttons for the actions extensions add to this kind.
+    fn extension_actions(&self, cx: &mut Context<Self>) -> Vec<Button> {
+        let state = AppState::get(cx).clone();
+        let edit = state.capabilities.read(cx).edit;
+        let busy = self.action.as_ref().map(|(name, _)| name.clone());
+        state
+            .extensions
+            .read(cx)
+            .object_actions(&self.object.kind)
+            .into_iter()
+            .filter(|(_, action)| edit || !action.mutates)
+            .map(|(extension, action)| {
+                let title = SharedString::from(action.title.clone());
+                Button::new(
+                    SharedString::from(format!("extension {extension} {}", action.action)),
+                    title.clone(),
+                )
+                .busy(busy.as_ref() == Some(&title))
+                .disabled(busy.is_some())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let call = services_api::ExtensionCall {
+                        extension: extension.clone(),
+                        context: this.object.context.clone(),
+                        object: Some(this.object.clone()),
+                        kind: services_api::CallKind::Invoke {
+                            action: action.action.clone(),
+                            input: serde_json::Value::Null,
+                        },
+                    };
+                    let title = title.clone();
+                    let run = move |this: &mut Self, cx: &mut Context<Self>| {
+                        let name = title.clone();
+                        this.perform_then(
+                            title.clone(),
+                            Request::Extension(call.clone()),
+                            cx,
+                            move |response, state, cx| {
+                                let Response::Extension(answer) = response else {
+                                    return;
+                                };
+                                if let services_api::CallAnswer::Done(
+                                    services_api::ActionResult {
+                                        message: Some(message),
+                                        tone,
+                                        ..
+                                    },
+                                ) = *answer
+                                {
+                                    state.notifications.update(cx, |notifications, cx| {
+                                        notifications.push(tone, name, message, cx)
+                                    });
+                                }
+                            },
+                        );
+                    };
+                    match action.confirm.clone() {
+                        None => run(this, cx),
+                        Some(question) => {
+                            let entity = cx.entity();
+                            overlays::confirm(
+                                format!("{}?", action.title),
+                                question,
+                                action.title.clone(),
+                                window,
+                                cx,
+                                move |_, cx| entity.update(cx, |this, cx| run(this, cx)),
+                            );
+                        }
+                    }
+                }))
+            })
+            .collect()
+    }
+
     /// Runs a change, reporting failure both here and in the notifications, since the tab may
     /// be gone by the time it fails.
-    fn perform(&mut self, name: &'static str, request: Request, cx: &mut Context<Self>) {
+    fn perform(&mut self, name: impl Into<SharedString>, request: Request, cx: &mut Context<Self>) {
         self.perform_then(name, request, cx, |_, _, _| {});
     }
 
@@ -419,11 +540,12 @@ impl ObjectView {
     /// even when the tab has been closed in the meantime.
     fn perform_then(
         &mut self,
-        name: &'static str,
+        name: impl Into<SharedString>,
         request: Request,
         cx: &mut Context<Self>,
         done: impl FnOnce(Response, &AppState, &mut gpui::AsyncApp) + 'static,
     ) {
+        let name = name.into();
         let state = AppState::get(cx).clone();
         let result = state.services.request(request);
         let title = format!("{name} failed for {}", self.object.name);
@@ -460,11 +582,11 @@ impl ObjectView {
             "" => label,
             namespace => format!("{namespace} on {label}"),
         };
-        let busy = self.action.as_ref().map(|(name, _)| *name);
+        let busy = self.action.as_ref().map(|(name, _)| name.clone());
         let button = |name: &'static str, icon: IconName| {
             Button::new(name, name)
                 .icon(icon)
-                .busy(busy == Some(name))
+                .busy(busy.as_deref() == Some(name))
                 .disabled(busy.is_some())
         };
         let mut buttons = Vec::new();
@@ -1154,7 +1276,7 @@ fn cell(width: f32) -> Div {
         .truncate()
 }
 
-fn object_link(
+pub(crate) fn object_link(
     id: impl Into<gpui::ElementId>,
     object: ObjectRef,
     text: impl Into<SharedString>,
@@ -1277,25 +1399,41 @@ impl Render for ObjectView {
         let capabilities = *AppState::get(cx).capabilities.read(cx);
         let kind = &self.object.kind;
         let below = self.below();
-        let mut tabs = vec![(Tab::Overview, "Overview")];
+        let mut tabs: Vec<(Tab, SharedString)> = vec![(Tab::Overview, "Overview".into())];
         if below != Some(Below::Yaml) {
-            tabs.push((Tab::Yaml, "YAML"));
+            tabs.push((Tab::Yaml, "YAML".into()));
         }
-        tabs.push((Tab::Events, "Events"));
+        tabs.push((Tab::Events, "Events".into()));
         if kind.runs_pods() {
-            tabs.push((Tab::Logs, "Logs"));
+            tabs.push((Tab::Logs, "Logs".into()));
         }
+        let extension_tabs = AppState::get(cx).extensions.read(cx).object_tabs(kind);
+        if let Tab::Extension(index) = self.tab
+            && index >= extension_tabs.len()
+        {
+            // Its extension was taken away.
+            self.tab = Tab::Overview;
+        }
+        tabs.extend(
+            extension_tabs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (_, tab))| (Tab::Extension(index), tab.title.into())),
+        );
         let node = kind.is("", "nodes");
         // A node's shell is opened from a pod made for it, which is a change.
         let shell = capabilities.shell && (kind.runs_pods() || node && capabilities.edit);
         if shell {
-            tabs.push((Tab::Shell, "Shell"));
+            tabs.push((Tab::Shell, "Shell".into()));
         }
         let (yaml_unsaved, data_unsaved) = (self.yaml_unsaved(cx), self.data_unsaved(cx));
         let mut actions = match capabilities.edit && !self.deleted {
             true => self.render_actions(&detail, cx),
             false => Vec::new(),
         };
+        if !self.deleted {
+            actions.extend(self.extension_actions(cx));
+        }
         if port_forward::allowed(cx) && port_forward::can_forward(kind) && !self.deleted {
             let object = self.object.clone();
             actions.insert(
@@ -1327,7 +1465,7 @@ impl Render for ObjectView {
             .child(div().flex_1())
             .child(div().flex_none().flex().gap_2().children(actions));
         let bar = page_tabs().children(tabs.into_iter().map(|(tab, label)| {
-            page_tab(label, label, self.tab == tab)
+            page_tab(label.clone(), label, self.tab == tab)
                 .when(
                     match self.shown_in(tab) {
                         Tab::Overview if tab == Tab::Overview => match below {
@@ -1359,6 +1497,11 @@ impl Render for ObjectView {
                 .flex_1()
                 .min_h_0()
                 .children(self.logs.clone())
+                .into_any_element(),
+            Tab::Extension(_) => div()
+                .flex_1()
+                .min_h_0()
+                .children(self.extension_view(self.tab, cx))
                 .into_any_element(),
             Tab::Shell => match (&self.terminal, &self.pods) {
                 (Some(terminal), _) => div()
@@ -1413,7 +1556,13 @@ pub fn show_tab(view: &Entity<ObjectView>, name: &str, window: &mut Window, cx: 
         "Events" => Tab::Events,
         "Logs" => Tab::Logs,
         "Shell" => Tab::Shell,
-        _ => Tab::Overview,
+        name => AppState::get(cx)
+            .extensions
+            .read(cx)
+            .object_tabs(&view.read(cx).object.kind)
+            .iter()
+            .position(|(_, tab)| tab.title == name)
+            .map_or(Tab::Overview, Tab::Extension),
     };
     view.update(cx, |view, cx| view.select(tab, window, cx));
 }

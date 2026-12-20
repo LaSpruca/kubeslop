@@ -23,6 +23,7 @@ parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 services-api.workspace = true
+kubeslop-extension.workspace = true
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 base64 = "0.22"
 flate2 = "1"

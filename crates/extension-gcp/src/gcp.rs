@@ -1,15 +1,20 @@
 //! Usage history from Google Cloud Monitoring, for GKE clusters. GKE records every container's
 //! CPU and memory there, and Cloud Monitoring answers PromQL like a Prometheus does, so the same
 //! queries serve once the names are its own.
+//!
+//! Add [`CloudMonitoring`] to a backend with `KubeServices::with_metrics_source`.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
+use futures::{FutureExt as _, future::BoxFuture};
 use kube::{Client, Config};
 use serde::Deserialize;
 use serde_json::Value;
+use services::{Cluster, MetricsSource, UsageSource, connect, prometheus::allotted};
 use services_api::{ErrorKind, ServiceError};
-
-use crate::cluster::{Cluster, connect};
 
 const MONITORING: &str = "https://monitoring.googleapis.com";
 const METADATA: &str = "http://metadata.google.internal";
@@ -60,6 +65,75 @@ impl Gke {
     }
 }
 
+/// Looks for usage in Cloud Monitoring when a cluster is in GKE.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CloudMonitoring;
+
+impl MetricsSource for CloudMonitoring {
+    fn find<'a>(&'a self, cluster: &'a Cluster) -> BoxFuture<'a, Option<Arc<dyn UsageSource>>> {
+        async move {
+            find(cluster)
+                .await
+                .map(|gke| Arc::new(gke) as Arc<dyn UsageSource>)
+        }
+        .boxed()
+    }
+}
+
+impl UsageSource for Gke {
+    fn name(&self) -> String {
+        "Google Cloud Monitoring".into()
+    }
+
+    /// GKE measures every minute.
+    fn finest_step(&self) -> i64 {
+        60
+    }
+
+    fn queries(&self, namespace: &str, pods: &str, step: i64) -> (String, String) {
+        let window = step.max(180);
+        let containers = self.selector(namespace, pods);
+        (
+            format!(
+                "sum(rate(kubernetes_io:container_cpu_core_usage_time{{{containers}}}[{window}s]))"
+            ),
+            // What can't be reclaimed, as the working set is.
+            format!(
+                r#"sum(kubernetes_io:container_memory_used_bytes{{{containers},memory_type="non-evictable"}})"#
+            ),
+        )
+    }
+
+    /// GKE measures running containers only.
+    fn allotted_queries(&self, namespace: &str, pods: &str) -> [String; 4] {
+        let containers = self.selector(namespace, pods);
+        let all = format!("kubernetes_io:container_uptime{{{containers}}}");
+        [
+            ("request", "cpu"),
+            ("limit", "cpu"),
+            ("request", "memory"),
+            ("limit", "memory"),
+        ]
+        .map(|(which, resource)| {
+            let unit = if resource == "cpu" { "cores" } else { "bytes" };
+            let set = format!("kubernetes_io:container_{resource}_{which}_{unit}{{{containers}}}");
+            allotted(&set, &all)
+        })
+    }
+
+    fn range<'a>(
+        &'a self,
+        cluster: &'a Cluster,
+        query_string: &'a str,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        query_range(cluster, self, query_string).boxed()
+    }
+
+    fn failed<'a>(&'a self, cluster: &'a Cluster, why: &'a str) -> BoxFuture<'a, ()> {
+        failed(cluster, why).boxed()
+    }
+}
+
 #[derive(Default)]
 pub struct Known {
     looked: bool,
@@ -72,7 +146,8 @@ pub type State = tokio::sync::Mutex<Known>;
 
 /// Where the cluster is in GKE, if it is a GKE cluster and Cloud Monitoring hasn't just failed.
 pub async fn find(cluster: &Cluster) -> Option<Gke> {
-    let mut known = cluster.gcp.lock().await;
+    let state = cluster.kept::<State>();
+    let mut known = state.lock().await;
     if known
         .failed_at
         .is_some_and(|failed| failed.elapsed() < AFTER_FAILING)
@@ -98,7 +173,8 @@ pub async fn failed(cluster: &Cluster, why: &str) {
         "Cloud Monitoring can't be used for {}: {why}",
         cluster.context
     );
-    let mut known = cluster.gcp.lock().await;
+    let state = cluster.kept::<State>();
+    let mut known = state.lock().await;
     known.failed_at = Some(Instant::now());
     known.client = None;
 }
@@ -119,7 +195,7 @@ pub async fn query_range(
         .body(Vec::new())
         .map_err(|error| ServiceError::new(ErrorKind::Other, error.to_string()))?;
     client.request(request).await.map_err(|cause| {
-        let mut error = crate::cluster::error(&cause);
+        let mut error = services::error(&cause);
         if error.kind == ErrorKind::Forbidden {
             error.message = "Cloud Monitoring refused: it may be turned off for the project, \
                              or reading it isn't allowed"
@@ -131,7 +207,8 @@ pub async fn query_range(
 
 /// A client for Cloud Monitoring, made once and again when its token runs out.
 async fn client(cluster: &Cluster) -> Result<Client, ServiceError> {
-    let mut known = cluster.gcp.lock().await;
+    let state = cluster.kept::<State>();
+    let mut known = state.lock().await;
     if let Some((client, expires)) = &known.client
         && expires.is_none_or(|expires| Instant::now() < expires)
     {
@@ -243,6 +320,30 @@ mod tests {
         ] {
             assert_eq!(Gke::from_name(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn limits_are_asked_of_running_containers() {
+        let gke = Gke {
+            project: "acme".into(),
+            location: "us-east1".into(),
+            cluster: "prod".into(),
+        };
+        let [cpu_request, cpu_limit, memory_request, memory_limit] =
+            gke.allotted_queries("shop", "web-.*");
+        let containers = r#"monitored_resource="k8s_container",project_id="acme",location="us-east1",cluster_name="prod",namespace_name="shop",pod_name=~"web-.*""#;
+        assert!(cpu_request.contains(&format!(
+            "kubernetes_io:container_cpu_request_cores{{{containers}}}"
+        )));
+        assert!(cpu_limit.contains(&format!(
+            "kubernetes_io:container_cpu_limit_cores{{{containers}}}"
+        )));
+        assert!(memory_request.contains(&format!(
+            "kubernetes_io:container_memory_request_bytes{{{containers}}}"
+        )));
+        assert!(memory_limit.contains(&format!(
+            "count(kubernetes_io:container_uptime{{{containers}}})"
+        )));
     }
 
     #[test]

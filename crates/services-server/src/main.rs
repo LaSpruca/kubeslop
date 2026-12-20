@@ -3,7 +3,8 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use anyhow::{Context as _, ensure};
 use axum::http::HeaderName;
 use clap::{Parser, ValueEnum};
-use services::KubeServices;
+use serde_json::json;
+use services::{Extensions, KubeServices, Loaded};
 use services_api::Capabilities;
 use services_server::{Options, SignIn, router};
 use tokio::{net::TcpListener, runtime::Handle, signal};
@@ -80,6 +81,10 @@ struct Arguments {
     /// Offer shells in containers. The cluster still has to permit them.
     #[arg(long, env = "KUBESLOP_ALLOW_SHELL")]
     allow_shell: bool,
+
+    /// Where Argo CD's own interface is, for links from Applications to it.
+    #[arg(long, env = "KUBESLOP_ARGOCD_URL")]
+    argocd_url: Option<String>,
 }
 
 #[tokio::main]
@@ -124,6 +129,13 @@ async fn main() -> anyhow::Result<()> {
     let mut hosts = arguments.hosts;
     hosts.extend(["localhost", "127.0.0.1", "::1"].map(String::from));
 
+    // Shared by everybody signed in, so a change to them reaches every session.
+    let extensions = Extensions::default();
+    extensions.set(vec![Loaded::new(
+        kubeslop_argocd::ArgoCd,
+        json!({ "url": arguments.argocd_url }),
+    )]);
+
     let runtime = Handle::current();
     let (kubeconfig, cluster_name) = (arguments.kubeconfig, arguments.cluster_name);
     let options = Options {
@@ -131,12 +143,17 @@ async fn main() -> anyhow::Result<()> {
         hosts,
         sign_in,
         connect: Box::new(move |identity| {
-            Arc::new(if kubeconfig.is_empty() {
+            let services = if kubeconfig.is_empty() {
                 KubeServices::in_cluster(&cluster_name, identity, capabilities, runtime.clone())
             } else {
                 KubeServices::from_kubeconfig(kubeconfig.clone(), runtime.clone())
                     .with_capabilities(capabilities)
-            })
+            };
+            Arc::new(
+                services
+                    .with_metrics_source(kubeslop_gcp::CloudMonitoring)
+                    .with_extensions(extensions.clone()),
+            )
         }),
     };
     let listener = TcpListener::bind(arguments.listen)

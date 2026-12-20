@@ -2,13 +2,13 @@
 
 mod actions;
 mod cluster;
+pub mod extensions;
 mod forwards;
-mod gcp;
 mod helm;
 mod json_path;
 mod node_shell;
 mod project;
-mod prometheus;
+pub mod prometheus;
 mod streams;
 mod watch;
 
@@ -38,9 +38,12 @@ use tokio::{
     time::sleep,
 };
 
-pub use cluster::HOST_PATH;
-use cluster::{Cluster, Source, error};
+use cluster::Source;
+pub use cluster::{Cluster, HOST_PATH, connect, error};
+pub use extensions::{Extensions, Loaded};
 use forwards::Forwards;
+pub use kubeslop_extension;
+pub use prometheus::{MetricsSource, UsageSource};
 use streams::{Heard, ShellInput, Shells};
 
 const CHECK_FILES_EVERY: Duration = Duration::from_secs(1);
@@ -62,6 +65,9 @@ pub struct KubeServices {
     contexts: Arc<RwLock<Vec<KnownContext>>>,
     shells: Shells,
     forwards: Forwards,
+    /// Where usage history is looked for, in order. Prometheus is always last.
+    metrics_sources: Arc<[Arc<dyn MetricsSource>]>,
+    extensions: Extensions,
 }
 
 #[derive(Clone)]
@@ -114,6 +120,8 @@ impl KubeServices {
             contexts: Arc::default(),
             shells: Arc::default(),
             forwards: Forwards::default(),
+            metrics_sources: Arc::new([Arc::new(prometheus::FindPrometheus) as _]),
+            extensions: Extensions::default(),
         }
     }
 
@@ -122,6 +130,26 @@ impl KubeServices {
             capabilities,
             ..self
         }
+    }
+
+    /// Looks for usage history in `source` too, before the sources added earlier and before
+    /// Prometheus.
+    pub fn with_metrics_source(self, source: impl MetricsSource) -> Self {
+        let mut sources: Vec<Arc<dyn MetricsSource>> = vec![Arc::new(source)];
+        sources.extend(self.metrics_sources.iter().cloned());
+        Self {
+            metrics_sources: sources.into(),
+            ..self
+        }
+    }
+
+    /// Calls on these extensions, which may change while it runs.
+    pub fn with_extensions(self, extensions: Extensions) -> Self {
+        Self { extensions, ..self }
+    }
+
+    pub fn extensions(&self) -> &Extensions {
+        &self.extensions
     }
 
     /// Adds files to read from, after checking that they can be.
@@ -321,6 +349,19 @@ impl KubeServices {
         }
         match request {
             Request::Capabilities => Ok(Response::Capabilities(self.capabilities)),
+            Request::Extension(call) => {
+                let loaded = self.extensions.find(&call.extension)?;
+                let cluster = self.cluster(&call.context)?;
+                let answer = extensions::call(
+                    loaded,
+                    cluster,
+                    call,
+                    self.runtime.clone(),
+                    self.capabilities.edit,
+                )
+                .await?;
+                Ok(Response::Extension(Box::new(answer)))
+            }
             Request::ListContexts => {
                 let services = self.clone();
                 join(self.runtime.spawn_blocking(move || services.reload())).await?;
@@ -521,6 +562,25 @@ impl KubeServices {
         })
     }
 
+    /// The extensions there are, and again whenever they change.
+    fn extension_list(&self) -> EventStream {
+        let mut changes = self.extensions.changes();
+        self.stream(|events| async move {
+            loop {
+                let infos = changes
+                    .borrow_and_update()
+                    .iter()
+                    .map(|loaded| loaded.info.clone())
+                    .collect();
+                if events.send(Event::Extensions(infos)).await.is_err()
+                    || changes.changed().await.is_err()
+                {
+                    return;
+                }
+            }
+        })
+    }
+
     fn stream<F: Future<Output = ()> + Send + 'static>(
         &self,
         task: impl FnOnce(mpsc::Sender<Event>) -> F,
@@ -705,6 +765,7 @@ impl Services for KubeServices {
         let context = match &topic {
             // Not one cluster's: they are forwarded from this computer, from any of them.
             Topic::PortForwards => return self.port_forwards(),
+            Topic::Extensions => return self.extension_list(),
             Topic::Connection { context }
             | Topic::Shell { context, .. }
             | Topic::NodeShell { context, .. } => context,
@@ -748,10 +809,22 @@ impl Services for KubeServices {
                 object,
                 range,
                 prometheus,
-            } => self.stream_latest(cluster, move |cluster, events| {
-                streams::metrics(cluster, object.clone(), range, prometheus.clone(), events)
-            }),
+            } => {
+                let known = self.metrics_sources.clone();
+                self.stream_latest(cluster, move |cluster, events| {
+                    let known = known.clone();
+                    streams::metrics(
+                        cluster,
+                        object.clone(),
+                        range,
+                        prometheus.clone(),
+                        known,
+                        events,
+                    )
+                })
+            }
             Topic::PortForwards => self.port_forwards(),
+            Topic::Extensions => self.extension_list(),
             Topic::Shell { .. } if !self.capabilities.shell => {
                 let error = ServiceError::new(ErrorKind::Forbidden, "Shells are turned off here");
                 Box::pin(futures::stream::iter([Event::Failed(error)]))

@@ -2207,3 +2207,118 @@ fn logs_are_saved_as_they_are_shown(cx: &mut TestAppContext) {
         (format!("Saved {lines} lines"), path.display().to_string())
     );
 }
+
+/// The demo backend, with an extension that adds a tab to Deployments.
+struct Extended {
+    demo: DemoServices,
+    sent: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+impl Services for Extended {
+    fn request(&self, request: Request) -> BoxFuture<'static, Result<Response, ServiceError>> {
+        use services_api::{ActionResult, CallAnswer, CallKind, Field, FieldKind, Tone, UiNode};
+        let Request::Extension(call) = request else {
+            return self.demo.request(request);
+        };
+        let answer = match call.kind {
+            CallKind::Render { view, .. } => {
+                assert_eq!(view, "greeting");
+                assert_eq!(
+                    call.object.map(|object| object.name.to_string()).as_deref(),
+                    Some("checkout")
+                );
+                CallAnswer::View(UiNode::Stack(vec![
+                    UiNode::text("Hello from an extension"),
+                    UiNode::Form {
+                        fields: vec![Field {
+                            id: "name".into(),
+                            label: "Name".into(),
+                            kind: FieldKind::Text {
+                                value: "world".into(),
+                                placeholder: String::new(),
+                            },
+                        }],
+                        buttons: vec![
+                            services_api::Button::new("Greet", "greet")
+                                .input(serde_json::json!({ "loud": true })),
+                        ],
+                    },
+                ]))
+            }
+            CallKind::Invoke { action, input } => {
+                assert_eq!(action, "greet");
+                self.sent.lock().unwrap().push(input);
+                CallAnswer::Done(ActionResult::said(Tone::Good, "Greeted"))
+            }
+        };
+        Box::pin(async move { Ok(Response::Extension(Box::new(answer))) })
+    }
+
+    fn subscribe(&self, topic: Topic) -> EventStream {
+        use services_api::{Contribution, Event, ExtensionInfo, KindMatch, ObjectTab};
+        let Topic::Extensions = topic else {
+            return self.demo.subscribe(topic);
+        };
+        let info = ExtensionInfo {
+            id: "nz.example.greeter".into(),
+            name: "Greeter".into(),
+            version: "1.0.0".into(),
+            contributions: vec![Contribution::ObjectTab(ObjectTab {
+                kind: KindMatch {
+                    group: "apps".into(),
+                    plural: "deployments".into(),
+                },
+                title: "Greeting".into(),
+                view: "greeting".into(),
+            })],
+        };
+        use futures::StreamExt as _;
+        Box::pin(
+            futures::stream::iter([Event::Extensions(vec![info])])
+                .chain(futures::stream::pending()),
+        )
+    }
+}
+
+#[gpui::test]
+fn extensions_add_tabs_whose_forms_send_what_was_typed(cx: &mut TestAppContext) {
+    let sent = Arc::<Mutex<Vec<serde_json::Value>>>::default();
+    let services = Arc::new(Extended {
+        demo: DemoServices::new(cx.executor(), false),
+        sent: sent.clone(),
+    });
+    cx.update(|cx| shell::init(services, Rc::new(TestHost), cx));
+    let (_, cx) = cx.add_window_view(Shell::new);
+    settle(cx);
+    let view = open(checkout(), "Greeting", cx);
+    assert!(cx.debug_bounds("page tab Greeting").is_some());
+    let extension = cx
+        .update(|_, cx| view.read(cx).extension_views())
+        .pop()
+        .expect("the tab is open");
+    cx.update(|_, cx| {
+        assert!(matches!(
+            extension.read(cx).tree(),
+            Some(services_api::UiNode::Stack(_))
+        ));
+    });
+    let name = cx
+        .update(|_, cx| extension.read(cx).field_editor("name"))
+        .expect("a text field");
+    name.update(cx, |name, cx| name.set_text("kubeslop", cx));
+    extension.update(cx, |extension, cx| extension.press("Greet", cx));
+    settle(cx);
+    assert_eq!(
+        *sent.lock().unwrap(),
+        [serde_json::json!({ "loud": true, "name": "kubeslop" })]
+    );
+    let said = cx.update(|_, cx| {
+        AppState::get(cx)
+            .notifications
+            .read(cx)
+            .items()
+            .iter()
+            .any(|item| &*item.body == "Greeted")
+    });
+    assert!(said, "the extension's answer is a notification");
+}
