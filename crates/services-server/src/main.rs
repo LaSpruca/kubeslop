@@ -82,6 +82,11 @@ struct Arguments {
     #[arg(long, env = "KUBESLOP_ALLOW_SHELL")]
     allow_shell: bool,
 
+    /// A directory of extensions built to WebAssembly, each `NAME.wasm` with its settings in
+    /// `NAME.json` beside it.
+    #[arg(long, env = "KUBESLOP_EXTENSIONS_DIR")]
+    extensions_dir: Option<PathBuf>,
+
     /// Where Argo CD's own interface is, for links from Applications to it.
     #[arg(long, env = "KUBESLOP_ARGOCD_URL")]
     argocd_url: Option<String>,
@@ -131,10 +136,21 @@ async fn main() -> anyhow::Result<()> {
 
     // Shared by everybody signed in, so a change to them reaches every session.
     let extensions = Extensions::default();
-    extensions.set(vec![Loaded::new(
+    let built_in = vec![Loaded::new(
         kubeslop_argocd::ArgoCd,
         json!({ "url": arguments.argocd_url }),
-    )]);
+    )];
+    let installed = match &arguments.extensions_dir {
+        Some(directory) => {
+            let directory = directory.clone();
+            tokio::task::spawn_blocking(move || {
+                services::wasm::load_directory(&directory, Default::default())
+            })
+            .await?
+        }
+        None => Vec::new(),
+    };
+    extensions.set(services::extensions::merge(built_in, installed));
 
     let runtime = Handle::current();
     let (kubeconfig, cluster_name) = (arguments.kubeconfig, arguments.cluster_name);

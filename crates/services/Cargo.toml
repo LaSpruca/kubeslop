@@ -30,7 +30,13 @@ flate2 = "1"
 tempfile = "3"
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { version = "0.7", features = ["io"] }
+wasmtime = { version = "51", default-features = false, features = ["component-model", "cranelift", "runtime", "std", "parallel-compilation"], optional = true }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p2"], optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 axum = { version = "0.8", features = ["ws"] }
+
+[features]
+# Extensions compiled to WebAssembly, loaded while running.
+wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]

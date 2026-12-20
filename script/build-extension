@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Builds an extension in extensions/ into a WebAssembly component.
+# Usage: script/build-extension NAME [cargo options]. Writes target/extensions/NAME.wasm.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+name=${1:?usage: script/build-extension NAME}
+shift
+target=wasm32-wasip2
+rustup target list --installed | grep -q "$target" || rustup target add "$target"
+
+manifest="extensions/$name/Cargo.toml"
+[[ -f "$manifest" ]] || { echo "no extension at extensions/$name" >&2; exit 1; }
+cargo build --manifest-path "$manifest" --target "$target" --release \
+  --target-dir target/extensions/build "$@"
+library=$(cargo metadata --manifest-path "$manifest" --format-version 1 --no-deps |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["name"].replace("-", "_"))')
+mkdir -p target/extensions
+cp "target/extensions/build/$target/release/$library.wasm" "target/extensions/$name.wasm"
+ls -l "target/extensions/$name.wasm"

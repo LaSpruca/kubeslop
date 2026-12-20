@@ -1,0 +1,23 @@
+[package]
+name = "kubeslop-argocd-wasm"
+description = "The Argo CD extension, as a WebAssembly component that kubeslop loads while running"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+kubeslop-argocd = { path = "../../crates/extension-argocd" }
+kubeslop-extension = { path = "../../crates/extension-sdk", features = ["guest"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+
+# Its own workspace: it builds for wasm32-wasip2, not with the rest.
+[workspace]

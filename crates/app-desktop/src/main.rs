@@ -80,6 +80,14 @@ impl Host for Desktop {
 }
 
 /// Where each system keeps the settings of its applications.
+/// Installed extensions sit beside the settings.
+fn extensions_path(settings: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(path) = env::var_os("KUBESLOP_EXTENSIONS_DIR") {
+        return Some(path.into());
+    }
+    Some(settings?.parent()?.join("extensions"))
+}
+
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = env::var_os("KUBESLOP_SETTINGS") {
         return Some(path.into());
@@ -176,10 +184,15 @@ fn main() -> anyhow::Result<()> {
                 let settings = settings_path();
                 let files = kubeconfigs(settings.as_deref());
                 let extensions = services::Extensions::default();
-                extensions.set(vec![services::Loaded::new(
+                let built_in = vec![services::Loaded::new(
                     kubeslop_argocd::ArgoCd,
                     serde_json::json!({ "url": std::env::var("KUBESLOP_ARGOCD_URL").ok() }),
-                )]);
+                )];
+                let installed = extensions_path(settings.as_deref())
+                    .filter(|directory| directory.is_dir())
+                    .map(|directory| services::wasm::load_directory(&directory, Default::default()))
+                    .unwrap_or_default();
+                extensions.set(services::extensions::merge(built_in, installed));
                 let services = KubeServices::from_kubeconfig(files, handle)
                     .with_metrics_source(kubeslop_gcp::CloudMonitoring)
                     .with_extensions(extensions);

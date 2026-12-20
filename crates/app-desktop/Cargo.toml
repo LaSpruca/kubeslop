@@ -15,7 +15,7 @@ futures.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 log.workspace = true
-services.workspace = true
+services = { workspace = true, features = ["wasm"] }
 kubeslop-argocd.workspace = true
 kubeslop-gcp.workspace = true
 serde_json.workspace = true

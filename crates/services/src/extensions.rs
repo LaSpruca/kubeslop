@@ -9,33 +9,99 @@ use std::sync::Arc;
 use kubeslop_extension::{Extension, Host, KubeRequest, Level, Method, Target};
 use serde_json::Value;
 use services_api::{
-    CallAnswer, CallKind, ContextId, ErrorKind, ExtensionCall, ExtensionInfo, ServiceError,
+    ActionResult, CallAnswer, CallKind, ContextId, ErrorKind, ExtensionCall, ExtensionInfo,
+    ServiceError, UiNode,
 };
 use tokio::{runtime::Handle, sync::watch};
 
 use crate::cluster::Cluster;
 
+/// Something that runs an extension's calls: one compiled in, or one loaded as WebAssembly.
+pub trait Runnable: Send + Sync + 'static {
+    fn info(&self) -> ExtensionInfo;
+
+    fn render(
+        &self,
+        host: Arc<dyn Host + Send + Sync>,
+        target: &Target,
+        view: &str,
+        input: &Value,
+    ) -> Result<UiNode, ServiceError>;
+
+    fn invoke(
+        &self,
+        host: Arc<dyn Host + Send + Sync>,
+        target: &Target,
+        action: &str,
+        input: &Value,
+    ) -> Result<ActionResult, ServiceError>;
+}
+
+/// An extension compiled into kubeslop.
+struct Native(Arc<dyn Extension>);
+
+impl Runnable for Native {
+    fn info(&self) -> ExtensionInfo {
+        self.0.info()
+    }
+
+    fn render(
+        &self,
+        host: Arc<dyn Host + Send + Sync>,
+        target: &Target,
+        view: &str,
+        input: &Value,
+    ) -> Result<UiNode, ServiceError> {
+        self.0.render(&*host, target, view, input)
+    }
+
+    fn invoke(
+        &self,
+        host: Arc<dyn Host + Send + Sync>,
+        target: &Target,
+        action: &str,
+        input: &Value,
+    ) -> Result<ActionResult, ServiceError> {
+        self.0.invoke(&*host, target, action, input)
+    }
+}
+
 /// An extension ready to be called, with the settings it was installed with.
 #[derive(Clone)]
 pub struct Loaded {
-    pub extension: Arc<dyn Extension>,
+    pub runnable: Arc<dyn Runnable>,
     pub info: ExtensionInfo,
     pub config: Value,
 }
 
 impl Loaded {
+    /// One compiled into kubeslop.
     pub fn new(extension: impl Extension, config: Value) -> Self {
-        Self::shared(Arc::new(extension), config)
+        Self::shared(Arc::new(Native(Arc::new(extension))), config)
     }
 
-    pub fn shared(extension: Arc<dyn Extension>, config: Value) -> Self {
-        let info = extension.info();
+    pub fn shared(runnable: Arc<dyn Runnable>, config: Value) -> Self {
+        let info = runnable.info();
         Self {
-            extension,
+            runnable,
             info,
             config,
         }
     }
+}
+
+/// The extensions compiled in, with those installed taking the place of any of the same id.
+pub fn merge(built_in: Vec<Loaded>, installed: Vec<Loaded>) -> Vec<Loaded> {
+    let mut merged: Vec<_> = built_in
+        .into_iter()
+        .filter(|loaded| {
+            installed
+                .iter()
+                .all(|other| other.info.id != loaded.info.id)
+        })
+        .collect();
+    merged.extend(installed);
+    merged
 }
 
 /// The extensions there are now. Shared by every backend made from it, so one change reaches
@@ -104,14 +170,14 @@ pub async fn call(
         context: call.context,
         object: call.object,
     };
-    let extension = loaded.extension;
+    let (runnable, host) = (loaded.runnable, Arc::new(host));
     runtime
         .spawn_blocking(move || match call.kind {
-            CallKind::Render { view, input } => extension
-                .render(&host, &target, &view, &input)
+            CallKind::Render { view, input } => runnable
+                .render(host, &target, &view, &input)
                 .map(CallAnswer::View),
-            CallKind::Invoke { action, input } => extension
-                .invoke(&host, &target, &action, &input)
+            CallKind::Invoke { action, input } => runnable
+                .invoke(host, &target, &action, &input)
                 .map(CallAnswer::Done),
         })
         .await

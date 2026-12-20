@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Extensions built to WebAssembly, each its own workspace: they build for wasm32-wasip2 only.
+exclude = ["extensions"]
 
 [workspace.package]
 version = "0.2.2"

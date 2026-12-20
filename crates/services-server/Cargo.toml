@@ -24,7 +24,7 @@ futures.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 serde_json.workspace = true
-services.workspace = true
+services = { workspace = true, features = ["wasm"] }
 kubeslop-argocd.workspace = true
 kubeslop-gcp.workspace = true
 services-api.workspace = true

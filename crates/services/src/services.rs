@@ -10,6 +10,8 @@ mod node_shell;
 mod project;
 pub mod prometheus;
 mod streams;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 mod watch;
 
 use std::{

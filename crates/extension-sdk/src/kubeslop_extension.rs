@@ -7,6 +7,9 @@
 //! The same code runs compiled into kubeslop or as a WebAssembly component loaded at runtime;
 //! the host differs, the extension doesn't.
 
+#[cfg(feature = "guest")]
+pub mod guest;
+
 use serde::{Deserialize, Serialize};
 pub use serde_json::{self, Value, json};
 pub use services_api::{
