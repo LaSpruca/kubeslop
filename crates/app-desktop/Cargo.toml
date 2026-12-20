@@ -18,6 +18,7 @@ log.workspace = true
 services = { workspace = true, features = ["wasm"] }
 kubeslop-argocd.workspace = true
 kubeslop-gcp.workspace = true
+kubeslop-store.workspace = true
 serde_json.workspace = true
 services-api.workspace = true
 tokio.workspace = true

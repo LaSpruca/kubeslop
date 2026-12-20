@@ -6,13 +6,18 @@
 
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
+
 use kubeslop_extension::{Extension, Host, KubeRequest, Level, Method, Target};
 use serde_json::Value;
 use services_api::{
     ActionResult, CallAnswer, CallKind, ContextId, ErrorKind, ExtensionCall, ExtensionInfo,
     ServiceError, UiNode,
 };
-use services_api::{Manifest, Permissions};
+use services_api::{
+    Manifest, Permissions,
+    store::{Installed, Listing},
+};
 use tokio::{runtime::Handle, sync::watch};
 
 use crate::cluster::Cluster;
@@ -100,6 +105,25 @@ impl Loaded {
             ..self
         }
     }
+}
+
+/// What installs extensions: from the interface on the desktop, from the Helm values on a
+/// server. Without one, there are no stores and nothing to install.
+pub trait Manager: Send + Sync + 'static {
+    /// Every extension the stores offer, with what is installed.
+    fn listings(&self) -> BoxFuture<'static, Result<Vec<Listing>, ServiceError>>;
+
+    fn install(
+        &self,
+        store: String,
+        id: String,
+        version: String,
+    ) -> BoxFuture<'static, Result<Installed, ServiceError>>;
+
+    fn uninstall(&self, id: String) -> BoxFuture<'static, Result<(), ServiceError>>;
+
+    /// Whether the interface installs extensions, rather than being told how to.
+    fn installs(&self) -> bool;
 }
 
 /// The extensions compiled in, with those installed taking the place of any of the same id.

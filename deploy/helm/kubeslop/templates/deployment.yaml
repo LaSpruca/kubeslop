@@ -11,6 +11,10 @@ metadata:
   labels: {{- include "kubeslop.labels" . | nindent 4 }}
 spec:
   replicas: 1
+  {{- if .Values.extensionStorage.persistent }}
+  # The volume of pulled extensions attaches to one node at a time.
+  strategy: { type: Recreate }
+  {{- end }}
   selector:
     matchLabels: {{- include "kubeslop.selector" . | nindent 6 }}
   template:
@@ -25,6 +29,8 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        # So that the volume of pulled extensions can be written to.
+        fsGroup: 65532
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: kubeslop
@@ -33,6 +39,11 @@ spec:
           securityContext: {{- include "kubeslop.lockedDown" . | nindent 12 }}
           env:
             - { name: KUBESLOP_CLUSTER_NAME, value: {{ .Values.clusterName | quote }} }
+            - { name: KUBESLOP_EXTENSIONS_CONFIGMAP, value: {{ printf "%s-extensions" (include "kubeslop.name" .) | quote }} }
+            - { name: KUBESLOP_EXTENSIONS_CACHE, value: /var/lib/kubeslop/extensions }
+            - { name: KUBESLOP_EXTENSION_STORES, value: {{ .Values.extensionStores | toJson | quote }} }
+            - name: KUBESLOP_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
             {{- if .Values.signIn.enabled }}
             - { name: KUBESLOP_LISTEN, value: "127.0.0.1:8080" }
             - { name: KUBESLOP_SIGN_IN, value: proxy }
@@ -60,6 +71,8 @@ spec:
             httpGet: { path: /healthz, port: http }
           {{- end }}
           resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - { name: extensions, mountPath: /var/lib/kubeslop/extensions }
         {{- if .Values.signIn.enabled }}
         - name: sign-in
           image: {{ .Values.signIn.proxy.image | quote }}
@@ -96,6 +109,13 @@ spec:
           readinessProbe:
             httpGet: { path: /ping, port: http }
         {{- end }}
+      volumes:
+        - name: extensions
+          {{- if .Values.extensionStorage.persistent }}
+          persistentVolumeClaim: { claimName: {{ include "kubeslop.name" . }}-extensions }
+          {{- else }}
+          emptyDir: { sizeLimit: {{ .Values.extensionStorage.size }} }
+          {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
       {{- end }}

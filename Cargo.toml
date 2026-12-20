@@ -14,6 +14,7 @@ services-api = { path = "crates/services-api" }
 kubeslop-extension = { path = "crates/extension-sdk" }
 kubeslop-argocd = { path = "crates/extension-argocd" }
 kubeslop-gcp = { path = "crates/extension-gcp" }
+kubeslop-store = { path = "crates/extension-store" }
 services = { path = "crates/services" }
 editor = { path = "crates/editor" }
 ui = { path = "crates/ui", default-features = false }

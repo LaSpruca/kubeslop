@@ -192,10 +192,38 @@ fn main() -> anyhow::Result<()> {
                     .filter(|directory| directory.is_dir())
                     .map(|directory| services::wasm::load_directory(&directory, Default::default()))
                     .unwrap_or_default();
-                extensions.set(services::extensions::merge(built_in, installed));
-                let services = KubeServices::from_kubeconfig(files, handle)
+                let built_in = services::extensions::merge(built_in, installed);
+                let mut services = KubeServices::from_kubeconfig(files, handle.clone())
                     .with_metrics_source(kubeslop_gcp::CloudMonitoring)
-                    .with_extensions(extensions);
+                    .with_extensions(extensions.clone());
+                let stores = kubeslop_store::Stores::new(vec![
+                    services_api::store::StoreSource::default_store(),
+                ]);
+                match (
+                    stores,
+                    settings.as_deref().and_then(std::path::Path::parent),
+                ) {
+                    (Ok(stores), Some(directory)) => {
+                        // Installed from the interface: recorded beside the settings.
+                        let installer = kubeslop_store::installer::Installer::new(
+                            Arc::new(stores),
+                            directory.join("extension-cache"),
+                            directory.join("extensions.json"),
+                            extensions,
+                            built_in,
+                        );
+                        handle.spawn({
+                            let installer = installer.clone();
+                            async move { installer.apply().await }
+                        });
+                        services = services.with_manager(installer);
+                    }
+                    (Err(error), _) => {
+                        log::warn!("extension stores can't be used: {}", error.message);
+                        extensions.set(built_in);
+                    }
+                    (_, None) => extensions.set(built_in),
+                }
                 (
                     Arc::new(services.clone()),
                     Desktop {

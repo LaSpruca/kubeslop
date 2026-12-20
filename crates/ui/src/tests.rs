@@ -2322,3 +2322,90 @@ fn extensions_add_tabs_whose_forms_send_what_was_typed(cx: &mut TestAppContext) 
     });
     assert!(said, "the extension's answer is a notification");
 }
+
+fn extensions_page(
+    cx: &mut VisualTestContext,
+) -> Entity<crate::views::extensions_page::ExtensionsPage> {
+    cx.update(|window, cx| shell::navigate(Destination::Extensions, true, window, cx));
+    settle(cx);
+    cx.update(|_, cx| {
+        let item = shell::workspace(cx).read(cx).active_item(cx).unwrap();
+        item.view().downcast().unwrap()
+    })
+}
+
+#[gpui::test]
+fn extensions_are_installed_from_the_store_page(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let page = extensions_page(cx);
+    assert!(
+        cx.debug_bounds("extension nz.laspruca.kubeslop.argocd")
+            .is_some()
+    );
+    let argocd = cx.update(|_, cx| {
+        let listings = page.read(cx).listings();
+        assert_eq!(listings.len(), 2);
+        listings
+            .iter()
+            .find(|listing| listing.entry.name == "Argo CD")
+            .cloned()
+            .unwrap()
+    });
+    assert_eq!(argocd.installed, None);
+    page.update_in(cx, |page, window, cx| page.install(&argocd, window, cx));
+    settle(cx);
+    let installed = cx.update(|_, cx| {
+        page.read(cx)
+            .listings()
+            .iter()
+            .find(|listing| listing.entry.name == "Argo CD")
+            .and_then(|listing| listing.installed.clone())
+    });
+    assert_eq!(installed.as_deref(), Some("0.1.0"));
+}
+
+/// The demo backend, as a server is: it installs only what its values list.
+struct Server {
+    demo: DemoServices,
+}
+
+impl Services for Server {
+    fn request(&self, request: Request) -> BoxFuture<'static, Result<Response, ServiceError>> {
+        match request {
+            Request::InstallExtension { store, id, version } => {
+                let snippet = services_api::store::values_snippet(&id, &version, &store);
+                Box::pin(async move {
+                    Ok(Response::Installed(
+                        services_api::store::Installed::AddToValues(snippet),
+                    ))
+                })
+            }
+            request => self.demo.request(request),
+        }
+    }
+
+    fn subscribe(&self, topic: Topic) -> EventStream {
+        self.demo.subscribe(topic)
+    }
+}
+
+#[gpui::test]
+fn a_server_says_what_to_add_to_its_values(cx: &mut TestAppContext) {
+    let services = Arc::new(Server {
+        demo: DemoServices::new(cx.executor(), false),
+    });
+    cx.update(|cx| shell::init(services, Rc::new(TestHost), cx));
+    let (_, cx) = cx.add_window_view(Shell::new);
+    settle(cx);
+    let page = extensions_page(cx);
+    let argocd = cx.update(|_, cx| page.read(cx).listings()[0].clone());
+    page.update_in(cx, |page, window, cx| page.install(&argocd, window, cx));
+    settle(cx);
+    let snippet = cx
+        .update(|_, cx| page.read(cx).snippet(cx))
+        .expect("a snippet");
+    assert!(
+        snippet.contains("- id: nz.laspruca.kubeslop.argocd\n    version: 0.1.0"),
+        "{snippet}"
+    );
+}

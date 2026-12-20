@@ -9,6 +9,7 @@ pub mod extension;
 pub mod manifest;
 pub mod model;
 pub mod remote;
+pub mod store;
 
 use std::{fmt, pin::Pin, sync::Arc};
 
@@ -123,6 +124,17 @@ pub enum Request {
     },
     /// Asks an extension to draw a view or to do something.
     Extension(ExtensionCall),
+    /// Every extension the stores offer.
+    ExtensionStore,
+    /// Installs a version of an extension from a store, or says how to.
+    InstallExtension {
+        store: String,
+        id: String,
+        version: String,
+    },
+    UninstallExtension {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,6 +149,8 @@ pub enum Response {
     PortForward(PortForward),
     HelmRelease(Box<HelmRelease>),
     Extension(Box<CallAnswer>),
+    Listings(Vec<store::Listing>),
+    Installed(store::Installed),
 }
 
 /// Something that keeps changing.

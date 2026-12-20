@@ -22,6 +22,7 @@ use crate::{
     views::{
         clusters::{self, Clusters},
         create_view, data_view,
+        extensions_page::{self, ExtensionsPage},
         filter_bar::{Filter, Filters},
         helm_release_view::{self, HelmReleaseView},
         logs_view,
@@ -245,6 +246,7 @@ pub fn navigate(to: Destination, new_tab: bool, window: &mut Window, cx: &mut Ap
     let workspace = self::workspace(cx);
     let key = match &to {
         Destination::Clusters => clusters::KEY.to_string(),
+        Destination::Extensions => extensions_page::KEY.to_string(),
         Destination::List(key) => resource_table::key(key),
     };
     if workspace.update(cx, |workspace, cx| workspace.go_to(&key, window, cx)) {
@@ -279,6 +281,13 @@ pub fn navigate(to: Destination, new_tab: bool, window: &mut Window, cx: &mut Ap
         (None, Destination::Clusters) => {
             workspace.open(&key, window, cx, |_, cx| cx.new(Clusters::new))
         }
+        (Some(old), Destination::Extensions) => {
+            let item = Rc::new(cx.new(|cx| ExtensionsPage::new(window, cx)));
+            workspace.replace(old.id(), item, window, cx);
+        }
+        (None, Destination::Extensions) => workspace.open(&key, window, cx, |window, cx| {
+            cx.new(|cx| ExtensionsPage::new(window, cx))
+        }),
         (None, Destination::List(list)) => workspace.open(&key, window, cx, |window, cx| {
             cx.new(|cx| ResourceTable::new(list, filters, window, cx))
         }),
@@ -348,6 +357,9 @@ impl Shell {
             let key = item.key(cx);
             if key == clusters::KEY {
                 return Some(Destination::Clusters);
+            }
+            if key == extensions_page::KEY {
+                return Some(Destination::Extensions);
             }
             let list = key.strip_prefix("list:")?;
             Some(Destination::List(match list.split_once('/') {

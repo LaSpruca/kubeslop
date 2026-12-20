@@ -34,6 +34,10 @@ pub struct Capabilities {
     /// Forwarding ports only makes sense where the backend runs on the user's own computer.
     #[serde(default)]
     pub port_forward: bool,
+    /// Whether extensions are installed from the interface. A server installs only what its
+    /// Helm values list.
+    #[serde(default)]
+    pub install_extensions: bool,
 }
 
 /// How what comes through a forwarded port is meant to be used. Either way it is passed on as it

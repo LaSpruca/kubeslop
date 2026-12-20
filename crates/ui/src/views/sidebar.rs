@@ -871,7 +871,7 @@ impl Sidebar {
                             Destination::List(key) => {
                                 resources.open_list(key).map(|list| list.read(cx).len())
                             }
-                            Destination::Clusters => None,
+                            Destination::Clusters | Destination::Extensions => None,
                         };
                         let (clicked, aux) = (destination.clone(), destination.clone());
                         row(index, *depth)

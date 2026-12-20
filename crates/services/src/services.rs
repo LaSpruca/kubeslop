@@ -70,6 +70,7 @@ pub struct KubeServices {
     /// Where usage history is looked for, in order. Prometheus is always last.
     metrics_sources: Arc<[Arc<dyn MetricsSource>]>,
     extensions: Extensions,
+    manager: Option<Arc<dyn extensions::Manager>>,
 }
 
 #[derive(Clone)]
@@ -86,6 +87,7 @@ impl KubeServices {
                 edit: true,
                 shell: true,
                 port_forward: true,
+                install_extensions: false,
             },
             runtime,
         );
@@ -124,6 +126,7 @@ impl KubeServices {
             forwards: Forwards::default(),
             metrics_sources: Arc::new([Arc::new(prometheus::FindPrometheus) as _]),
             extensions: Extensions::default(),
+            manager: None,
         }
     }
 
@@ -148,6 +151,14 @@ impl KubeServices {
     /// Calls on these extensions, which may change while it runs.
     pub fn with_extensions(self, extensions: Extensions) -> Self {
         Self { extensions, ..self }
+    }
+
+    /// Offers the stores' extensions, installed through `manager`.
+    pub fn with_manager(self, manager: Arc<dyn extensions::Manager>) -> Self {
+        Self {
+            manager: Some(manager),
+            ..self
+        }
     }
 
     pub fn extensions(&self) -> &Extensions {
@@ -350,7 +361,28 @@ impl KubeServices {
             ));
         }
         match request {
-            Request::Capabilities => Ok(Response::Capabilities(self.capabilities)),
+            Request::Capabilities => Ok(Response::Capabilities(Capabilities {
+                install_extensions: self
+                    .manager
+                    .as_ref()
+                    .is_some_and(|manager| manager.installs()),
+                ..self.capabilities
+            })),
+            Request::ExtensionStore => match &self.manager {
+                Some(manager) => Ok(Response::Listings(manager.listings().await?)),
+                None => Ok(Response::Listings(Vec::new())),
+            },
+            Request::InstallExtension { store, id, version } => {
+                let manager = self.manager.as_ref().ok_or_else(no_stores)?;
+                Ok(Response::Installed(
+                    manager.install(store, id, version).await?,
+                ))
+            }
+            Request::UninstallExtension { id } => {
+                let manager = self.manager.as_ref().ok_or_else(no_stores)?;
+                manager.uninstall(id).await?;
+                Ok(Response::Done)
+            }
             Request::Extension(call) => {
                 let loaded = self.extensions.find(&call.extension)?;
                 let cluster = self.cluster(&call.context)?;
@@ -888,4 +920,8 @@ impl<T> Stream for Subscription<T> {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         self.events.poll_recv(cx)
     }
+}
+
+fn no_stores() -> ServiceError {
+    ServiceError::new(ErrorKind::Unsupported, "Extensions aren't installed here")
 }
