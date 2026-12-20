@@ -1,0 +1,15 @@
+# What the Argo CD extension is, and all it may do. kubeslop holds it to this.
+id: nz.laspruca.kubeslop.argocd
+name: Argo CD
+version: 0.1.0
+owner: LaSpruca
+description: Sync, refresh and inspect Argo CD Applications.
+permissions:
+  kubernetes:
+    # Reads an Application, and syncs or refreshes it by patching it.
+    - apiGroups: [argoproj.io]
+      resources: [applications]
+      verbs: [get, patch]
+limits:
+  memory: 32Mi
+  timeout: 20s

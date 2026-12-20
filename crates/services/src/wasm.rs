@@ -14,7 +14,7 @@ use std::{
 use kubeslop_extension::{Host, Target};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use services_api::{ActionResult, ErrorKind, ExtensionInfo, ServiceError, UiNode};
+use services_api::{ActionResult, ErrorKind, ExtensionInfo, Manifest, ServiceError, UiNode};
 use wasmtime::{
     Config, Engine, Store, StoreLimits, StoreLimitsBuilder,
     component::{Component, HasSelf, Linker, ResourceTable},
@@ -228,9 +228,88 @@ impl Runnable for WasmExtension {
     }
 }
 
-/// Every `*.wasm` component in `directory`, each with the settings in the JSON file of the same
-/// name beside it, if there is one. Those that can't be loaded are left out, and said why.
-pub fn load_directory(directory: &std::path::Path, limits: Limits) -> Vec<crate::Loaded> {
+/// The file in a package that holds the component.
+pub const COMPONENT: &str = "extension.wasm";
+/// The file in a package that holds the manifest.
+pub const MANIFEST: &str = "kubeslop-extension.yaml";
+
+impl Limits {
+    /// What `manifest` asks for, but no more than these.
+    pub fn within(self, manifest: &Manifest) -> Self {
+        Self {
+            memory: manifest
+                .memory()
+                .map_or(self.memory, |memory| memory.min(self.memory)),
+            time: manifest.timeout_seconds().map_or(self.time, |seconds| {
+                Duration::from_secs(seconds).min(self.time)
+            }),
+        }
+    }
+}
+
+/// Reads a manifest, checking what can be checked without running anything.
+pub fn read_manifest(text: &str) -> Result<Manifest, ServiceError> {
+    let manifest: Manifest = serde_yaml::from_str(text).map_err(|error| {
+        ServiceError::new(
+            ErrorKind::Invalid,
+            format!("The manifest can't be read: {error}"),
+        )
+    })?;
+    if !Manifest::id_is_valid(&manifest.id) {
+        return Err(ServiceError::new(
+            ErrorKind::Invalid,
+            format!(
+                "{:?} isn't an extension id: write it as reverse DNS, such as nz.example.hello",
+                manifest.id
+            ),
+        ));
+    }
+    Ok(manifest)
+}
+
+/// Loads a component with its manifest, holding it to the manifest. The component has to say
+/// it is what the manifest says.
+pub fn load_package(
+    component: &[u8],
+    manifest: Manifest,
+    config: Value,
+    most: Limits,
+) -> Result<crate::Loaded, ServiceError> {
+    let extension = WasmExtension::load(component, most.within(&manifest))?;
+    let info = &extension.info;
+    if info.id != manifest.id || info.version != manifest.version {
+        return Err(ServiceError::new(
+            ErrorKind::Invalid,
+            format!(
+                "The manifest is for {} {}, but the component is {} {}",
+                manifest.id, manifest.version, info.id, info.version
+            ),
+        ));
+    }
+    Ok(crate::Loaded::shared(Arc::new(extension), config).with_manifest(manifest))
+}
+
+/// Loads the package in `directory`: its component, its manifest, and the settings in
+/// `config.json` beside them if there are any.
+pub fn load_package_directory(
+    directory: &std::path::Path,
+    most: Limits,
+) -> Result<crate::Loaded, ServiceError> {
+    let read = |name: &str| {
+        std::fs::read(directory.join(name))
+            .map_err(|error| ServiceError::new(ErrorKind::NotFound, format!("{name}: {error}")))
+    };
+    let manifest = read_manifest(&String::from_utf8_lossy(&read(MANIFEST)?))?;
+    let config = read("config.json")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    load_package(&read(COMPONENT)?, manifest, config, most)
+}
+
+/// Every package in `directory`, one to a folder. Those that can't be loaded are left out, and
+/// said why.
+pub fn load_directory(directory: &std::path::Path, most: Limits) -> Vec<crate::Loaded> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) => {
@@ -244,40 +323,29 @@ pub fn load_directory(directory: &std::path::Path, limits: Limits) -> Vec<crate:
     let mut paths: Vec<_> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "wasm")
-        })
+        .filter(|path| path.is_dir())
         .collect();
     paths.sort();
     paths
         .into_iter()
-        .filter_map(|path| {
-            let loaded = std::fs::read(&path)
-                .map_err(|error| ServiceError::new(ErrorKind::NotFound, error.to_string()))
-                .and_then(|bytes| WasmExtension::load(&bytes, limits));
-            let extension = match loaded {
-                Ok(extension) => extension,
-                Err(error) => {
-                    log::warn!(
-                        "can't load the extension {}: {}",
-                        path.display(),
-                        error.message
-                    );
-                    return None;
-                }
-            };
-            let config = std::fs::read(path.with_extension("json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or(Value::Null);
-            log::info!(
-                "loaded the extension {} {} from {}",
-                extension.info.id,
-                extension.info.version,
-                path.display()
-            );
-            Some(crate::Loaded::shared(Arc::new(extension), config))
+        .filter_map(|path| match load_package_directory(&path, most) {
+            Ok(loaded) => {
+                log::info!(
+                    "loaded the extension {} {} from {}",
+                    loaded.info.id,
+                    loaded.info.version,
+                    path.display()
+                );
+                Some(loaded)
+            }
+            Err(error) => {
+                log::warn!(
+                    "can't load the extension in {}: {}",
+                    path.display(),
+                    error.message
+                );
+                None
+            }
         })
         .collect()
 }

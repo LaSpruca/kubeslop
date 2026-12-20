@@ -6,6 +6,7 @@
 //! interchangeable.
 
 pub mod extension;
+pub mod manifest;
 pub mod model;
 pub mod remote;
 
@@ -15,6 +16,7 @@ use futures::{Stream, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 
 pub use extension::*;
+pub use manifest::{Manifest, ManifestLimits, Permissions, Rule};
 pub use model::*;
 
 /// Dropping the stream cancels the subscription.

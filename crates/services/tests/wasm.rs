@@ -15,6 +15,8 @@ use services::{
 };
 use services_api::{ErrorKind, KindId, ObjectRef, ServiceError, UiNode};
 
+const MANIFEST: &str = include_str!("../../../extensions/argocd/kubeslop-extension.yaml");
+
 fn component() -> Option<Vec<u8>> {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/extensions/argocd.wasm");
@@ -109,19 +111,32 @@ fn the_argo_cd_component_draws_and_acts_through_the_host() {
 
 #[test]
 #[ignore = "needs script/build-extension argocd"]
-fn a_directory_of_components_is_loaded_with_their_settings() {
+fn a_directory_of_packages_is_loaded_with_their_settings() {
     let bytes = component().expect("run script/build-extension argocd first");
     let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("argocd.wasm"), bytes).unwrap();
-    std::fs::write(
-        directory.path().join("argocd.json"),
-        r#"{"url":"https://cd"}"#,
-    )
-    .unwrap();
-    std::fs::write(directory.path().join("broken.wasm"), b"not a component").unwrap();
+    let package = |name: &str, component: &[u8], manifest: &str| {
+        let folder = directory.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("extension.wasm"), component).unwrap();
+        std::fs::write(folder.join("kubeslop-extension.yaml"), manifest).unwrap();
+        folder
+    };
+    let argocd = package("argocd", &bytes, MANIFEST);
+    std::fs::write(argocd.join("config.json"), r#"{"url":"https://cd"}"#).unwrap();
+    package("broken", b"not a component", MANIFEST);
+    package(
+        "impostor",
+        &bytes,
+        &MANIFEST.replace("nz.laspruca.kubeslop.argocd", "nz.example.other"),
+    );
     let loaded = load_directory(directory.path(), Limits::default());
-    assert_eq!(loaded.len(), 1, "the broken one is left out");
+    assert_eq!(
+        loaded.len(),
+        1,
+        "the broken one and the impostor are left out"
+    );
     assert_eq!(loaded[0].config, json!({ "url": "https://cd" }));
+    assert!(loaded[0].manifest.is_some());
 }
 
 #[test]

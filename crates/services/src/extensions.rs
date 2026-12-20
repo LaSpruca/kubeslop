@@ -12,6 +12,7 @@ use services_api::{
     ActionResult, CallAnswer, CallKind, ContextId, ErrorKind, ExtensionCall, ExtensionInfo,
     ServiceError, UiNode,
 };
+use services_api::{Manifest, Permissions};
 use tokio::{runtime::Handle, sync::watch};
 
 use crate::cluster::Cluster;
@@ -72,6 +73,8 @@ pub struct Loaded {
     pub runnable: Arc<dyn Runnable>,
     pub info: ExtensionInfo,
     pub config: Value,
+    /// What it says it may do. Compiled in extensions have none, and are trusted.
+    pub manifest: Option<Arc<Manifest>>,
 }
 
 impl Loaded {
@@ -86,6 +89,15 @@ impl Loaded {
             runnable,
             info,
             config,
+            manifest: None,
+        }
+    }
+
+    /// Holds it to what its manifest allows.
+    pub fn with_manifest(self, manifest: Manifest) -> Self {
+        Self {
+            manifest: Some(Arc::new(manifest)),
+            ..self
         }
     }
 }
@@ -165,6 +177,10 @@ pub async fn call(
         edit,
         config: loaded.config.clone(),
         extension: loaded.info.id.clone(),
+        permissions: loaded
+            .manifest
+            .as_ref()
+            .map(|manifest| Arc::new(manifest.permissions.clone())),
     };
     let target = Target {
         context: call.context,
@@ -191,6 +207,8 @@ pub struct ClusterHost {
     pub edit: bool,
     pub config: Value,
     pub extension: String,
+    /// What the extension may ask for, when it is held to a manifest.
+    pub permissions: Option<Arc<Permissions>>,
 }
 
 impl ClusterHost {
@@ -219,6 +237,9 @@ impl Host for ClusterHost {
                 "A path starts with /",
             ));
         }
+        if let Some(permissions) = &self.permissions {
+            permitted(permissions, request.method, &request.path)?;
+        }
         let method = match request.method {
             Method::Get => http::Method::GET,
             Method::Post => http::Method::POST,
@@ -243,5 +264,177 @@ impl Host for ClusterHost {
             Level::Debug => log::Level::Debug,
         };
         log::log!(level, "{}: {message}", self.extension);
+    }
+}
+
+/// What a request does, as RBAC names it.
+#[derive(Debug, PartialEq, Eq)]
+enum Attributes<'a> {
+    /// Discovery, the version and OpenAPI documents: what any client may read.
+    Public,
+    Resource {
+        group: &'a str,
+        /// With its subresource, such as `pods/log`.
+        resource: String,
+        verb: &'static str,
+    },
+}
+
+/// Names what a request to `path` does, or `None` for paths that are neither resources nor
+/// public.
+fn attributes(method: Method, path: &str) -> Option<Attributes<'_>> {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let rest = match segments.as_slice() {
+        ["api"] | ["apis"] | ["api", _] | ["apis", _] | ["apis", _, _] | ["version"] => {
+            return (method == Method::Get).then_some(Attributes::Public);
+        }
+        ["openapi", ..] => return (method == Method::Get).then_some(Attributes::Public),
+        ["api", _, rest @ ..] => ("", rest),
+        ["apis", group, _, rest @ ..] => (*group, rest),
+        _ => return None,
+    };
+    let (group, rest) = rest;
+    let rest = match rest {
+        ["namespaces", _, rest @ ..] if !rest.is_empty() => rest,
+        rest => rest,
+    };
+    let (resource, name, sub) = match rest {
+        [resource] => (*resource, None, None),
+        [resource, name] => (*resource, Some(*name), None),
+        [resource, name, sub] => (*resource, Some(*name), Some(*sub)),
+        _ => return None,
+    };
+    if resource.is_empty() || name.is_some_and(str::is_empty) {
+        return None;
+    }
+    let watching = query
+        .split('&')
+        .any(|pair| pair == "watch=true" || pair == "watch=1");
+    let verb = match (method, name) {
+        (Method::Get, Some(_)) => "get",
+        (Method::Get, None) if watching => "watch",
+        (Method::Get, None) => "list",
+        (Method::Post, _) => "create",
+        (Method::Put, _) => "update",
+        (Method::Patch, _) => "patch",
+        (Method::Delete, Some(_)) => "delete",
+        (Method::Delete, None) => "deletecollection",
+    };
+    let resource = match sub {
+        Some(sub) => format!("{resource}/{sub}"),
+        None => resource.to_string(),
+    };
+    Some(Attributes::Resource {
+        group,
+        resource,
+        verb,
+    })
+}
+
+/// Refuses requests beyond what the manifest allows.
+fn permitted(permissions: &Permissions, method: Method, path: &str) -> Result<(), ServiceError> {
+    let refused = |what: String| {
+        ServiceError::new(
+            ErrorKind::Forbidden,
+            format!("The extension's manifest doesn't let it {what}"),
+        )
+    };
+    match attributes(method, path) {
+        Some(Attributes::Public) => Ok(()),
+        Some(Attributes::Resource {
+            group,
+            resource,
+            verb,
+        }) => match permissions.allows(group, &resource, verb) {
+            true => Ok(()),
+            false if group.is_empty() => Err(refused(format!("{verb} {resource}"))),
+            false => Err(refused(format!("{verb} {resource} in {group}"))),
+        },
+        None => Err(refused(format!("reach {path}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use services_api::Rule;
+
+    use super::*;
+
+    fn resource(group: &str, resource: &str, verb: &'static str) -> Option<Attributes<'static>> {
+        Some(Attributes::Resource {
+            group: Box::leak(group.to_string().into_boxed_str()),
+            resource: resource.into(),
+            verb,
+        })
+    }
+
+    #[test]
+    fn requests_are_named_as_rbac_names_them() {
+        use Method::*;
+        assert_eq!(attributes(Get, "/apis"), Some(Attributes::Public));
+        assert_eq!(attributes(Get, "/apis/apps/v1"), Some(Attributes::Public));
+        assert_eq!(attributes(Post, "/apis/apps/v1"), None);
+        assert_eq!(
+            attributes(Get, "/api/v1/pods"),
+            resource("", "pods", "list")
+        );
+        assert_eq!(
+            attributes(
+                Get,
+                "/api/v1/namespaces/shop/pods?watch=true&labelSelector=a"
+            ),
+            resource("", "pods", "watch")
+        );
+        assert_eq!(
+            attributes(Get, "/api/v1/namespaces/shop/pods/web-0/log"),
+            resource("", "pods/log", "get")
+        );
+        assert_eq!(
+            attributes(Get, "/api/v1/namespaces"),
+            resource("", "namespaces", "list")
+        );
+        assert_eq!(
+            attributes(Delete, "/api/v1/namespaces/shop"),
+            resource("", "namespaces", "delete")
+        );
+        assert_eq!(
+            attributes(
+                Patch,
+                "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/shop"
+            ),
+            resource("argoproj.io", "applications", "patch")
+        );
+        assert_eq!(
+            attributes(Delete, "/apis/apps/v1/namespaces/shop/deployments"),
+            resource("apps", "deployments", "deletecollection")
+        );
+        assert_eq!(attributes(Get, "/healthz"), None);
+        assert_eq!(attributes(Get, "/api/v1/namespaces/shop/pods/a/b/c"), None);
+    }
+
+    #[test]
+    fn the_manifest_limits_what_an_extension_reaches() {
+        let permissions = Permissions {
+            kubernetes: vec![Rule {
+                api_groups: vec!["argoproj.io".into()],
+                resources: vec!["applications".into()],
+                verbs: vec!["get".into(), "patch".into()],
+            }],
+            secrets: false,
+        };
+        let path = "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/shop";
+        assert!(permitted(&permissions, Method::Get, path).is_ok());
+        assert!(permitted(&permissions, Method::Patch, path).is_ok());
+        assert!(permitted(&permissions, Method::Get, "/apis/argoproj.io/v1alpha1").is_ok());
+        let refused = permitted(&permissions, Method::Delete, path).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Forbidden);
+        assert!(
+            refused
+                .message
+                .contains("delete applications in argoproj.io")
+        );
+        assert!(permitted(&permissions, Method::Get, "/api/v1/namespaces/a/secrets/b").is_err());
+        assert!(permitted(&permissions, Method::Get, "/logs/").is_err());
     }
 }

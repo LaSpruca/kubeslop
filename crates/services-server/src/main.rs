@@ -82,8 +82,8 @@ struct Arguments {
     #[arg(long, env = "KUBESLOP_ALLOW_SHELL")]
     allow_shell: bool,
 
-    /// A directory of extensions built to WebAssembly, each `NAME.wasm` with its settings in
-    /// `NAME.json` beside it.
+    /// A directory of extension packages, one to a folder: `extension.wasm`, its manifest
+    /// `kubeslop-extension.yaml`, and its settings in `config.json` if it has any.
     #[arg(long, env = "KUBESLOP_EXTENSIONS_DIR")]
     extensions_dir: Option<PathBuf>,
 
