@@ -1,0 +1,63 @@
+{{- /*
+The extensions to install, one key each, named by id. The server watches this ConfigMap and
+loads what it lists without restarting, so a `helm upgrade` that changes `extensions` applies
+in seconds.
+*/}}
+{{- range .Values.extensions }}
+{{- if not (regexMatch "^[a-z0-9-]+(\\.[a-z0-9-]+)+$" (required "every extension needs an id" .id)) }}
+{{- fail (printf "%q isn't an extension id: write it as reverse DNS, such as nz.example.hello" .id) }}
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kubeslop.name" . }}-extensions
+  labels: {{- include "kubeslop.labels" . | nindent 4 }}
+data:
+  {{- range .Values.extensions }}
+  {{ .id }}: |
+    {{- dict "version" (required (printf "%s needs a version" .id) .version | toString) "store" (.store | default "kubeslop") "config" (.config | default dict) | toYaml | nindent 4 }}
+  {{- end }}
+---
+# Lets the server read that ConfigMap, and nothing else in the namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "kubeslop.name" . }}-extensions
+  labels: {{- include "kubeslop.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ include "kubeslop.name" . }}-extensions]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "kubeslop.name" . }}-extensions
+  labels: {{- include "kubeslop.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "kubeslop.name" . }}-extensions
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kubeslop.name" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if .Values.extensionStorage.persistent }}
+---
+# Packages pulled from the stores, kept so that a new pod needn't pull them again.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "kubeslop.name" . }}-extensions
+  labels: {{- include "kubeslop.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.extensionStorage.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.extensionStorage.size }}
+{{- end }}

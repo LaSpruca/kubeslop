@@ -5,14 +5,19 @@
 //! a socket. Keeping every operation a plain serialisable value is what makes the two
 //! interchangeable.
 
+pub mod extension;
+pub mod manifest;
 pub mod model;
 pub mod remote;
+pub mod store;
 
 use std::{fmt, pin::Pin, sync::Arc};
 
 use futures::{Stream, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 
+pub use extension::*;
+pub use manifest::{Manifest, ManifestLimits, Permissions, Rule};
 pub use model::*;
 
 /// Dropping the stream cancels the subscription.
@@ -117,6 +122,19 @@ pub enum Request {
     StopPortForward {
         id: String,
     },
+    /// Asks an extension to draw a view or to do something.
+    Extension(ExtensionCall),
+    /// Every extension the stores offer.
+    ExtensionStore,
+    /// Installs a version of an extension from a store, or says how to.
+    InstallExtension {
+        store: String,
+        id: String,
+        version: String,
+    },
+    UninstallExtension {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -130,6 +148,9 @@ pub enum Response {
     Applied(Box<ObjectDetail>),
     PortForward(PortForward),
     HelmRelease(Box<HelmRelease>),
+    Extension(Box<CallAnswer>),
+    Listings(Vec<store::Listing>),
+    Installed(store::Installed),
 }
 
 /// Something that keeps changing.
@@ -172,6 +193,8 @@ pub enum Topic {
     },
     /// Every port being forwarded, across all clusters.
     PortForwards,
+    /// The extensions loaded, again whenever they change.
+    Extensions,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -193,6 +216,7 @@ pub enum Event {
     ShellExited(Option<String>),
     Metrics(MetricsSnapshot),
     PortForwards(Vec<PortForward>),
+    Extensions(Vec<ExtensionInfo>),
     /// The topic is failing but still being retried.
     Failed(ServiceError),
 }

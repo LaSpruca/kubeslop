@@ -1,0 +1,81 @@
+# Publishes an extension in extensions/ as a package, when a tag like extension/argocd/v0.1.0 is
+# pushed: builds it, pushes it to ghcr.io, signs its digest, and writes the version's entry for
+# the store's listing into the run's summary, ready for a pull request to the store.
+name: Publish an extension
+
+on:
+  push:
+    tags: ["extension/*/v*.*.*"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - id: tag
+        name: Read the tag, and check it against the manifest
+        run: |
+          rest=${GITHUB_REF_NAME#extension/}
+          name=${rest%%/*}
+          version=${rest#*/v}
+          manifest="extensions/$name/kubeslop-extension.yaml"
+          [[ -f "$manifest" ]] || { echo "::error::there is no extension called $name"; exit 1; }
+          declared=$(sed -n 's/^version: *//p' "$manifest" | head -1)
+          if [[ "$version" != "$declared" ]]; then
+            echo "::error::the tag says $version, but $manifest says $declared"
+            exit 1
+          fi
+          id=$(sed -n 's/^id: *//p' "$manifest" | head -1)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "repository=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kubeslop-$name" >> "$GITHUB_OUTPUT"
+      - run: rustup target add wasm32-wasip2
+      - run: script/build-extension "${{ steps.tag.outputs.name }}"
+      - uses: oras-project/setup-oras@v1
+      - id: push
+        name: Push the package
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          cd "target/extensions/${{ steps.tag.outputs.name }}"
+          digest=$(oras push "${{ steps.tag.outputs.repository }}:${{ steps.tag.outputs.version }}" \
+            --artifact-type application/vnd.kubeslop.extension.v1 \
+            --annotation "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            extension.wasm:application/vnd.kubeslop.extension.component.v1+wasm \
+            kubeslop-extension.yaml:application/vnd.kubeslop.extension.manifest.v1+yaml \
+            --format go-template='{{.digest}}')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Sign the digest
+        env:
+          KEY: ${{ secrets.EXTENSION_SIGNING_KEY }}
+        run: |
+          if [[ -z "$KEY" ]]; then
+            echo "::warning::EXTENSION_SIGNING_KEY isn't set, so the package isn't signed; privileged extensions need signing"
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
+          printf '%s' "${{ steps.push.outputs.digest }}" > "$RUNNER_TEMP/digest"
+          ssh-keygen -q -Y sign -n kubeslop-extension -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/digest"
+          cp "$RUNNER_TEMP/digest.sig" digest.sig
+          rm "$RUNNER_TEMP/key"
+      - name: Write the store entry
+        run: |
+          {
+            echo "Add this version to \`extensions/${{ steps.tag.outputs.id }}/listing.yaml\` in the store, in a pull request:"
+            echo
+            echo '```yaml'
+            echo "  - version: ${{ steps.tag.outputs.version }}"
+            echo "    package: ${{ steps.tag.outputs.repository }}@${{ steps.push.outputs.digest }}"
+            if [[ -f digest.sig ]]; then
+              echo "    signature: |"
+              sed 's/^/      /' digest.sig
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

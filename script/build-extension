@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Builds an extension in extensions/ into a WebAssembly component.
+# Usage: script/build-extension NAME [cargo options]. Writes the package to target/extensions/NAME/,
+# which KUBESLOP_EXTENSIONS_DIR=target/extensions loads.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+name=${1:?usage: script/build-extension NAME}
+shift
+target=wasm32-wasip2
+rustup target list --installed | grep -q "$target" || rustup target add "$target"
+
+manifest="extensions/$name/Cargo.toml"
+[[ -f "$manifest" ]] || { echo "no extension at extensions/$name" >&2; exit 1; }
+cargo build --manifest-path "$manifest" --target "$target" --release \
+  --target-dir target/extensions/build "$@"
+library=$(cargo metadata --manifest-path "$manifest" --format-version 1 --no-deps |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["name"].replace("-", "_"))')
+# A package: the component and its manifest, as kubeslop loads them from a directory.
+package="target/extensions/$name"
+mkdir -p "$package"
+cp "target/extensions/build/$target/release/$library.wasm" "$package/extension.wasm"
+cp "extensions/$name/kubeslop-extension.yaml" "$package/"
+cp "$package/extension.wasm" "target/extensions/$name.wasm"
+ls -l "$package"

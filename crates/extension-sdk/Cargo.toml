@@ -1,0 +1,22 @@
+[package]
+name = "kubeslop-extension"
+description = "Writes kubeslop extensions: the views they draw and what they may ask of the cluster"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/kubeslop_extension.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+services-api.workspace = true
+wit-bindgen = { version = "0.64", optional = true }
+
+[features]
+# Compiles the extension into a WebAssembly component, for wasm32-wasip2. See `export_extension!`.
+guest = ["dep:wit-bindgen"]
+
+[lints]
+workspace = true

@@ -1,6 +1,8 @@
 pub mod clusters;
 pub mod create_view;
 pub mod data_view;
+pub mod extension_view;
+pub mod extensions_page;
 pub mod filter_bar;
 pub mod helm_release_view;
 pub mod keys_editor;

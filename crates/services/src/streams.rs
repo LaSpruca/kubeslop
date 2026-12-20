@@ -397,10 +397,11 @@ pub async fn metrics(
     object: ObjectRef,
     range: i64,
     prometheus: Option<String>,
+    known: Arc<[Arc<dyn prometheus::MetricsSource>]>,
     events: mpsc::Sender<Event>,
 ) {
-    for source in prometheus::sources(&cluster, prometheus.as_deref()).await {
-        if prometheus::follow(&cluster, &source, &object, range, &events).await {
+    for source in prometheus::sources(&cluster, prometheus.as_deref(), &known).await {
+        if prometheus::follow(&cluster, &*source, &object, range, &events).await {
             return;
         }
     }

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Extensions built to WebAssembly, each its own workspace: they build for wasm32-wasip2 only.
+exclude = ["extensions"]
 
 [workspace.package]
 version = "0.2.2"
@@ -9,6 +11,10 @@ publish = false
 
 [workspace.dependencies]
 services-api = { path = "crates/services-api" }
+kubeslop-extension = { path = "crates/extension-sdk" }
+kubeslop-argocd = { path = "crates/extension-argocd" }
+kubeslop-gcp = { path = "crates/extension-gcp" }
+kubeslop-store = { path = "crates/extension-store" }
 services = { path = "crates/services" }
 editor = { path = "crates/editor" }
 ui = { path = "crates/ui", default-features = false }

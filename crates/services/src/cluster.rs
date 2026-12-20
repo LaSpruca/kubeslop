@@ -70,8 +70,8 @@ pub struct Cluster {
     pub recordings: Recordings,
     /// Where Prometheus was found, if it was, so each chart needn't look again.
     pub prometheus: crate::prometheus::Found,
-    /// What is known of Google Cloud Monitoring for this cluster.
-    pub gcp: crate::gcp::State,
+    /// What extensions keep for this cluster, one value of each type.
+    kept: Mutex<HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>>,
     /// Set once kubeconfig says to reach this context in another way.
     successor: watch::Sender<Option<Arc<Cluster>>>,
 }
@@ -199,9 +199,20 @@ impl Cluster {
             lists: Lists::default(),
             recordings: Recordings::default(),
             prometheus: Default::default(),
-            gcp: Default::default(),
+            kept: Mutex::default(),
             successor: watch::Sender::new(None),
         }
+    }
+
+    /// The value of type `T` kept for this cluster, made the first time it is asked for. Lets
+    /// a metrics source or extension remember things per cluster without the cluster knowing it.
+    pub fn kept<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
+        let mut kept = self.kept.lock();
+        let value = kept
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(T::default()))
+            .clone();
+        value.downcast().expect("kept by its own type")
     }
 
     pub fn replace_with(&self, successor: Arc<Cluster>) {
@@ -624,6 +635,36 @@ impl Cluster {
             .header(http::header::ACCEPT, "application/json")
             .body(Vec::new())
             .map_err(|error| ServiceError::new(ErrorKind::Other, error.to_string()))?;
+        self.client()
+            .await?
+            .request(request)
+            .await
+            .map_err(|cause| error(&cause))
+    }
+
+    /// Sends any request, with a JSON body; a PATCH is a JSON merge patch.
+    pub async fn send(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, ServiceError> {
+        let content_type = match method {
+            http::Method::PATCH => "application/merge-patch+json",
+            _ => "application/json",
+        };
+        let body = match body {
+            Some(body) => serde_json::to_vec(&body)
+                .map_err(|error| ServiceError::new(ErrorKind::Invalid, error.to_string()))?,
+            None => Vec::new(),
+        };
+        let request = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(http::header::ACCEPT, "application/json")
+            .header(http::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .map_err(|error| ServiceError::new(ErrorKind::Invalid, error.to_string()))?;
         self.client()
             .await?
             .request(request)

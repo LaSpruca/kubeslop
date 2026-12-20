@@ -69,6 +69,33 @@ ingress:
   annotations: {}
   tlsSecret: ""
 
+# Extensions to install from the stores below. Each becomes a key of a ConfigMap that the
+# server watches, so adding, changing or removing one applies without a restart. Each acts as
+# whoever is looking, and only as far as its manifest allows.
+extensions: []
+# - id: nz.laspruca.kubeslop.argocd
+#   version: 0.1.0
+#   # Which store, by name.
+#   store: kubeslop
+#   # Handed to the extension as it is.
+#   config:
+#     url: https://argocd.example.com
+#
+# An extension built into the server takes `version: builtin`, to give it config.
+
+# Where extensions are found. A store's index has to be signed with its key.
+extensionStores:
+  - name: kubeslop
+    url: https://laspruca.github.io/kubeslop-extensions/
+    publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIENkrYdvw/B7mJJNY5Rtn/S7oqW+gbrJbz8SNNAT0Sz2 kubeslop-extensions store"
+
+# Packages pulled from the stores.
+extensionStorage:
+  # Kept on a volume, so a new pod needn't pull them again. Otherwise they are kept in the pod.
+  persistent: true
+  size: 256Mi
+  storageClassName: ""
+
 resources:
   requests: { cpu: 10m, memory: 48Mi }
   limits: { memory: 512Mi }

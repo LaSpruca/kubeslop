@@ -13,6 +13,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
     Clusters,
+    Extensions,
     List(ListKey),
 }
 
@@ -142,6 +143,12 @@ pub fn folders(kinds: &[Kind]) -> Vec<Folder> {
                 "Workloads" => Some(("All workloads", Destination::List(ListKey::Workloads))),
                 _ => None,
             };
+            if *label == "Cluster" {
+                entries.push(Entry {
+                    label: "Extensions".into(),
+                    destination: Destination::Extensions,
+                });
+            }
             if let Some((label, destination)) = first {
                 entries.insert(
                     0,

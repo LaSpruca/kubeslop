@@ -3,7 +3,8 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use anyhow::{Context as _, ensure};
 use axum::http::HeaderName;
 use clap::{Parser, ValueEnum};
-use services::KubeServices;
+use serde_json::json;
+use services::{Extensions, KubeServices, Loaded};
 use services_api::Capabilities;
 use services_server::{Options, SignIn, router};
 use tokio::{net::TcpListener, runtime::Handle, signal};
@@ -80,6 +81,33 @@ struct Arguments {
     /// Offer shells in containers. The cluster still has to permit them.
     #[arg(long, env = "KUBESLOP_ALLOW_SHELL")]
     allow_shell: bool,
+
+    /// A directory of extension packages, one to a folder: `extension.wasm`, its manifest
+    /// `kubeslop-extension.yaml`, and its settings in `config.json` if it has any.
+    #[arg(long, env = "KUBESLOP_EXTENSIONS_DIR")]
+    extensions_dir: Option<PathBuf>,
+
+    /// The ConfigMap that lists the extensions to install, one key each, in the namespace the
+    /// server runs in. It is watched, so changes apply without a restart.
+    #[arg(long, env = "KUBESLOP_EXTENSIONS_CONFIGMAP")]
+    extensions_configmap: Option<String>,
+
+    /// Where packages pulled from stores are kept.
+    #[arg(
+        long,
+        env = "KUBESLOP_EXTENSIONS_CACHE",
+        default_value = "/var/lib/kubeslop/extensions"
+    )]
+    extensions_cache: PathBuf,
+
+    /// The stores to install from, as a JSON list of `{name, url, publicKey}`. Without it, the
+    /// kubeslop store.
+    #[arg(long, env = "KUBESLOP_EXTENSION_STORES")]
+    extension_stores: Option<String>,
+
+    /// Where Argo CD's own interface is, for links from Applications to it.
+    #[arg(long, env = "KUBESLOP_ARGOCD_URL")]
+    argocd_url: Option<String>,
 }
 
 #[tokio::main]
@@ -96,6 +124,8 @@ async fn main() -> anyhow::Result<()> {
         shell: arguments.allow_shell,
         // A port would open on the server, not on the computer of whoever is using the page.
         port_forward: false,
+        // Set by the backend, from whether it installs extensions itself.
+        install_extensions: false,
     };
     let sign_in = match arguments.sign_in {
         SignInMode::None => SignIn::None,
@@ -124,6 +154,45 @@ async fn main() -> anyhow::Result<()> {
     let mut hosts = arguments.hosts;
     hosts.extend(["localhost", "127.0.0.1", "::1"].map(String::from));
 
+    // Shared by everybody signed in, so a change to them reaches every session.
+    let extensions = Extensions::default();
+    let built_in = vec![Loaded::new(
+        kubeslop_argocd::ArgoCd,
+        json!({ "url": arguments.argocd_url }),
+    )];
+    let installed = match &arguments.extensions_dir {
+        Some(directory) => {
+            let directory = directory.clone();
+            tokio::task::spawn_blocking(move || {
+                services::wasm::load_directory(&directory, Default::default())
+            })
+            .await?
+        }
+        None => Vec::new(),
+    };
+    let built_in = services::extensions::merge(built_in, installed);
+    let sources = match &arguments.extension_stores {
+        Some(text) => serde_json::from_str(text).context("reading KUBESLOP_EXTENSION_STORES")?,
+        None => vec![services_api::store::StoreSource::default_store()],
+    };
+    let stores = Arc::new(
+        kubeslop_store::Stores::new(sources).map_err(|error| anyhow::anyhow!(error.message))?,
+    );
+    let reloader = kubeslop_store::reloader::Reloader::new(
+        stores,
+        kubeslop_store::Cache::new(arguments.extensions_cache.clone()),
+        extensions.clone(),
+        built_in,
+    );
+    if let Some(name) = arguments.extensions_configmap.clone() {
+        let client = kube::Client::try_default()
+            .await
+            .context("connecting to the cluster to watch the extensions ConfigMap")?;
+        let namespace = namespace();
+        log::info!("installing the extensions listed in {namespace}/{name}");
+        tokio::spawn(reloader.clone().watch(client, namespace, name));
+    }
+
     let runtime = Handle::current();
     let (kubeconfig, cluster_name) = (arguments.kubeconfig, arguments.cluster_name);
     let options = Options {
@@ -131,12 +200,18 @@ async fn main() -> anyhow::Result<()> {
         hosts,
         sign_in,
         connect: Box::new(move |identity| {
-            Arc::new(if kubeconfig.is_empty() {
+            let services = if kubeconfig.is_empty() {
                 KubeServices::in_cluster(&cluster_name, identity, capabilities, runtime.clone())
             } else {
                 KubeServices::from_kubeconfig(kubeconfig.clone(), runtime.clone())
                     .with_capabilities(capabilities)
-            })
+            };
+            Arc::new(
+                services
+                    .with_metrics_source(kubeslop_gcp::CloudMonitoring)
+                    .with_extensions(extensions.clone())
+                    .with_manager(reloader.clone()),
+            )
         }),
     };
     let listener = TcpListener::bind(arguments.listen)
@@ -148,6 +223,17 @@ async fn main() -> anyhow::Result<()> {
         // Browsers reconnect by themselves, so there is nothing to wait for.
         () = stopped() => Ok(()),
     }
+}
+
+/// The namespace the server runs in.
+fn namespace() -> String {
+    std::env::var("KUBESLOP_NAMESPACE")
+        .ok()
+        .or_else(|| {
+            std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace").ok()
+        })
+        .map(|namespace| namespace.trim().to_string())
+        .unwrap_or_else(|| "default".into())
 }
 
 async fn stopped() {

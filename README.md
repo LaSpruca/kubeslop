@@ -156,6 +156,25 @@ hosts: [kubeslop.example.com]
 allowWithoutSignIn: true
 ```
 
+### Extensions
+
+Extensions add tabs and actions to objects, such as syncing an Argo CD Application. They come from
+[stores](https://github.com/LaSpruca/kubeslop-extensions). On the desktop, install them from the
+**Extensions** page. A server installs only what its values list:
+
+```yaml
+extensions:
+  - id: nz.laspruca.kubeslop.argocd
+    version: 0.1.0
+    config:
+      url: https://argocd.example.com
+```
+
+The chart turns the list into a ConfigMap that the server watches, so a `helm upgrade` applies in
+seconds without restarting it. Pulled packages are kept on a volume. Each extension acts as
+whoever is looking, and its manifest limits that further, so an extension can never do more than
+the person using it. To write one, see [`extensions/`](extensions/README.md).
+
 To build the image yourself:
 
 ```bash
@@ -182,6 +201,9 @@ building needs are listed in [`packaging/linux/Dockerfile`](packaging/linux/Dock
 | `services-server` | Serves the backend and the browser app |
 | `ui`, `editor` | The interface |
 | `app-desktop`, `app-browser` | The two ways to run it |
+| `extension-sdk` | Writes extensions |
+| `extension-store` | Reads stores and installs extensions from them |
+| `extension-argocd`, `extension-gcp` | Argo CD, and usage from Google Cloud Monitoring |
 
 ### Hosting the demo
 

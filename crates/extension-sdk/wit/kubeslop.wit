@@ -1,0 +1,41 @@
+/// What an extension and kubeslop say to each other. Values cross as JSON text, in the shapes
+/// the `kubeslop-extension` crate gives them, so the interface stays this small while what it
+/// carries grows. A change that breaks extensions changes the version.
+package kubeslop:extension@0.1.0;
+
+/// What kubeslop offers an extension.
+interface host {
+    enum level {
+        error,
+        warn,
+        info,
+        debug,
+    }
+
+    /// A request to the cluster, as JSON of a `KubeRequest`, made as the person looking. The
+    /// answer's body as JSON, or an error as JSON.
+    kubernetes: func(request: string) -> result<string, string>;
+
+    /// The extension's settings, as JSON.
+    config: func() -> string;
+
+    log: func(level: level, message: string);
+}
+
+/// What an extension offers kubeslop. Targets, inputs and answers are JSON; errors are JSON of
+/// an `Error`.
+interface guest {
+    /// Who it is and where it adds to the interface: JSON of an `ExtensionInfo`.
+    info: func() -> string;
+
+    /// Draws a view: JSON of a `UiNode`.
+    render: func(target: string, view: string, input: string) -> result<string, string>;
+
+    /// Runs an action: JSON of an `ActionResult`.
+    invoke: func(target: string, action: string, input: string) -> result<string, string>;
+}
+
+world extension {
+    import host;
+    export guest;
+}

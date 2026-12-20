@@ -80,6 +80,14 @@ impl Host for Desktop {
 }
 
 /// Where each system keeps the settings of its applications.
+/// Installed extensions sit beside the settings.
+fn extensions_path(settings: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(path) = env::var_os("KUBESLOP_EXTENSIONS_DIR") {
+        return Some(path.into());
+    }
+    Some(settings?.parent()?.join("extensions"))
+}
+
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = env::var_os("KUBESLOP_SETTINGS") {
         return Some(path.into());
@@ -175,7 +183,47 @@ fn main() -> anyhow::Result<()> {
             } else {
                 let settings = settings_path();
                 let files = kubeconfigs(settings.as_deref());
-                let services = KubeServices::from_kubeconfig(files, handle);
+                let extensions = services::Extensions::default();
+                let built_in = vec![services::Loaded::new(
+                    kubeslop_argocd::ArgoCd,
+                    serde_json::json!({ "url": std::env::var("KUBESLOP_ARGOCD_URL").ok() }),
+                )];
+                let installed = extensions_path(settings.as_deref())
+                    .filter(|directory| directory.is_dir())
+                    .map(|directory| services::wasm::load_directory(&directory, Default::default()))
+                    .unwrap_or_default();
+                let built_in = services::extensions::merge(built_in, installed);
+                let mut services = KubeServices::from_kubeconfig(files, handle.clone())
+                    .with_metrics_source(kubeslop_gcp::CloudMonitoring)
+                    .with_extensions(extensions.clone());
+                let stores = kubeslop_store::Stores::new(vec![
+                    services_api::store::StoreSource::default_store(),
+                ]);
+                match (
+                    stores,
+                    settings.as_deref().and_then(std::path::Path::parent),
+                ) {
+                    (Ok(stores), Some(directory)) => {
+                        // Installed from the interface: recorded beside the settings.
+                        let installer = kubeslop_store::installer::Installer::new(
+                            Arc::new(stores),
+                            directory.join("extension-cache"),
+                            directory.join("extensions.json"),
+                            extensions,
+                            built_in,
+                        );
+                        handle.spawn({
+                            let installer = installer.clone();
+                            async move { installer.apply().await }
+                        });
+                        services = services.with_manager(installer);
+                    }
+                    (Err(error), _) => {
+                        log::warn!("extension stores can't be used: {}", error.message);
+                        extensions.set(built_in);
+                    }
+                    (_, None) => extensions.set(built_in),
+                }
                 (
                     Arc::new(services.clone()),
                     Desktop {

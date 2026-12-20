@@ -41,6 +41,8 @@ struct State {
     /// What was done to the pretend Helm releases, by context, namespace and name.
     helm: HashMap<(ContextId, String, String), HelmChanges>,
     helm_revision: u64,
+    /// Pretended: installing changes only what the store page says.
+    installed: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -1776,7 +1778,32 @@ fn answer(state: &mut State, request: Request) -> Result<Response, ServiceError>
             shell: true,
             // Pretended on the desktop; a browser has no ports to offer.
             port_forward: !cfg!(target_family = "wasm"),
+            install_extensions: false,
         })),
+        Request::ExtensionStore => Ok(Response::Listings(
+            demo_listings()
+                .into_iter()
+                .map(|mut listing| {
+                    listing.installed = state.installed.get(&listing.entry.id).cloned();
+                    listing
+                })
+                .collect(),
+        )),
+        Request::InstallExtension { id, version, .. } => {
+            state.installed.insert(id, version);
+            Ok(Response::Installed(store::Installed::Loaded))
+        }
+        Request::UninstallExtension { id } => match state.installed.remove(&id) {
+            Some(_) => Ok(Response::Done),
+            None => Err(ServiceError::new(
+                ErrorKind::NotFound,
+                format!("{id} isn't installed"),
+            )),
+        },
+        Request::Extension(call) => Err(ServiceError::new(
+            ErrorKind::NotFound,
+            format!("There is no extension called {} here", call.extension),
+        )),
         Request::HelmRelease { object } => release_detail(&object, state),
         Request::HelmRollback { object, revision } => {
             release_detail(&object, state)?;
@@ -1937,6 +1964,85 @@ impl Services for DemoServices {
                 self.shell(session, prompt, &NODE_SHELL)
             }
             Topic::PortForwards => self.port_forwards(),
+            Topic::Extensions => Box::pin(
+                futures::stream::iter([Event::Extensions(Vec::new())])
+                    .chain(futures::stream::pending()),
+            ),
         }
     }
+}
+
+/// What the made-up store offers.
+fn demo_listings() -> Vec<store::Listing> {
+    let manifest = |id: &str, name: &str, rules: Vec<Rule>| Manifest {
+        id: id.into(),
+        name: name.into(),
+        version: "0.1.0".into(),
+        owner: "LaSpruca".into(),
+        permissions: Permissions {
+            kubernetes: rules,
+            secrets: false,
+        },
+        ..Manifest::default()
+    };
+    let rule = |group: &str, resources: &[&str], verbs: &[&str]| Rule {
+        api_groups: vec![group.into()],
+        resources: resources.iter().map(|item| item.to_string()).collect(),
+        verbs: verbs.iter().map(|item| item.to_string()).collect(),
+    };
+    let listing = |manifest: Manifest,
+                   description: &str,
+                   keywords: &[&str],
+                   detect: Vec<store::Detect>| store::Listing {
+        store: "kubeslop".into(),
+        installed: None,
+        entry: store::IndexEntry {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            owner: manifest.owner.clone(),
+            description: description.into(),
+            homepage: String::new(),
+            keywords: keywords.iter().map(|item| item.to_string()).collect(),
+            detect,
+            public_key: Some("ssh-ed25519 AAAA".into()),
+            versions: vec![store::IndexVersion {
+                version: manifest.version.clone(),
+                package: String::new(),
+                signature: None,
+                manifest,
+            }],
+        },
+    };
+    vec![
+        listing(
+            manifest(
+                "nz.laspruca.kubeslop.argocd",
+                "Argo CD",
+                vec![rule("argoproj.io", &["applications"], &["get", "patch"])],
+            ),
+            "Sync, refresh and inspect Argo CD Applications.",
+            &["gitops", "argo", "sync"],
+            vec![store::Detect::Kind(KindMatch::new(
+                "argoproj.io",
+                "applications",
+            ))],
+        ),
+        listing(
+            manifest(
+                "nz.laspruca.kubeslop.certificates",
+                "Certificates",
+                vec![rule(
+                    "cert-manager.io",
+                    &["certificates", "certificaterequests"],
+                    &["get", "list"],
+                )],
+            ),
+            "When cert-manager's certificates run out, and why they didn't renew.",
+            &["tls", "cert-manager"],
+            vec![store::Detect::Kind(KindMatch::new(
+                "cert-manager.io",
+                "certificates",
+            ))],
+        ),
+    ]
 }
