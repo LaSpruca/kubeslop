@@ -2338,9 +2338,29 @@ fn extensions_page(
 fn extensions_are_installed_from_the_store_page(cx: &mut TestAppContext) {
     let (_, _, cx) = start(cx);
     let page = extensions_page(cx);
+    // It opens on what's installed: Helm, built in, and not what the store offers.
+    assert_eq!(
+        cx.update(|_, cx| page.read(cx).tab()),
+        crate::views::extensions_page::Tab::Installed
+    );
+    assert!(
+        cx.debug_bounds("extension nz.laspruca.kubeslop.helm")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("extension nz.laspruca.kubeslop.argocd")
+            .is_none()
+    );
+    let tab = cx.debug_bounds("page tab Marketplace").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::default());
+    settle(cx);
     assert!(
         cx.debug_bounds("extension nz.laspruca.kubeslop.argocd")
             .is_some()
+    );
+    assert!(
+        cx.debug_bounds("extension nz.laspruca.kubeslop.helm")
+            .is_none()
     );
     let argocd = cx.update(|_, cx| {
         let listings = page.read(cx).listings();
@@ -2364,6 +2384,39 @@ fn extensions_are_installed_from_the_store_page(cx: &mut TestAppContext) {
             .and_then(|listing| listing.installed.clone())
     });
     assert_eq!(installed.as_deref(), Some("0.1.0"));
+    // Once installed it's under Installed, not in the Marketplace.
+    assert!(
+        cx.debug_bounds("extension nz.laspruca.kubeslop.argocd")
+            .is_none()
+    );
+    page.update(cx, |page, cx| {
+        page.set_tab(crate::views::extensions_page::Tab::Installed, cx)
+    });
+    settle(cx);
+    assert!(
+        cx.debug_bounds("extension nz.laspruca.kubeslop.argocd")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn extensions_are_searched_in_the_tab_shown(cx: &mut TestAppContext) {
+    let (_, _, cx) = start(cx);
+    let page = extensions_page(cx);
+    page.update(cx, |page, cx| {
+        page.set_tab(crate::views::extensions_page::Tab::Marketplace, cx)
+    });
+    let search = cx.update(|_, cx| page.read(cx).search_field());
+    search.update(cx, |search, cx| search.set_text("gitops", cx));
+    settle(cx);
+    assert!(
+        cx.debug_bounds("extension nz.laspruca.kubeslop.argocd")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("extension nz.laspruca.kubeslop.certificates")
+            .is_none()
+    );
 }
 
 /// The demo backend, as a server is: it installs only what its values list.
