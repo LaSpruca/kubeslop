@@ -1781,12 +1781,11 @@ fn answer(state: &mut State, request: Request) -> Result<Response, ServiceError>
             install_extensions: false,
         })),
         Request::ExtensionStore => Ok(Response::Listings(
-            demo_listings()
-                .into_iter()
-                .map(|mut listing| {
+            std::iter::once(store::Listing::built_in(&helm_extension(), true))
+                .chain(demo_listings().into_iter().map(|mut listing| {
                     listing.installed = state.installed.get(&listing.entry.id).cloned();
                     listing
-                })
+                }))
                 .collect(),
         )),
         Request::InstallExtension { id, version, .. } => {
@@ -1964,11 +1963,22 @@ impl Services for DemoServices {
                 self.shell(session, prompt, &NODE_SHELL)
             }
             Topic::PortForwards => self.port_forwards(),
+            // Helm comes with kubeslop, as an extension.
             Topic::Extensions => Box::pin(
-                futures::stream::iter([Event::Extensions(Vec::new())])
+                futures::stream::iter([Event::Extensions(vec![helm_extension()])])
                     .chain(futures::stream::pending()),
             ),
         }
+    }
+}
+
+/// The Helm extension, as a backend says it has it.
+pub fn helm_extension() -> services_api::ExtensionInfo {
+    services_api::ExtensionInfo {
+        id: services_api::HELM_EXTENSION.into(),
+        name: "Helm".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        contributions: Vec::new(),
     }
 }
 
@@ -1982,6 +1992,7 @@ fn demo_listings() -> Vec<store::Listing> {
         permissions: Permissions {
             kubernetes: rules,
             secrets: false,
+            ..Permissions::default()
         },
         ..Manifest::default()
     };

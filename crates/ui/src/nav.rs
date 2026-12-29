@@ -124,7 +124,9 @@ const SECTIONS: &[Section] = &[
 /// sections show in full while nothing is connected yet.
 pub fn folders(kinds: &[Kind]) -> Vec<Folder> {
     let served = |group: &str, plural: &str| {
-        kinds.is_empty() && group != "gateway.networking.k8s.io"
+        // Before discovery, every familiar section shows; but Helm's only once its extension
+        // has added its kind, and Gateway API's only where a cluster serves it.
+        kinds.is_empty() && group != "gateway.networking.k8s.io" && group != "helm.sh"
             || kinds.iter().any(|kind| kind.id.is(group, plural))
     };
     let mut folders: Vec<_> = SECTIONS
@@ -353,5 +355,13 @@ mod tests {
         );
         assert_eq!(folders[1].entries.len(), 2);
         assert_eq!(folders[2].folders[0].entries.len(), 1);
+
+        // Before discovery Helm's folder waits for its extension to add the kind.
+        let before: Vec<_> = super::folders(&[])
+            .into_iter()
+            .map(|folder| folder.label)
+            .collect();
+        assert!(before.iter().any(|label| &**label == "Workloads"));
+        assert!(!before.iter().any(|label| &**label == "Helm"));
     }
 }

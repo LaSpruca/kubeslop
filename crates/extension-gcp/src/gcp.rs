@@ -2,27 +2,24 @@
 //! CPU and memory there, and Cloud Monitoring answers PromQL like a Prometheus does, so the same
 //! queries serve once the names are its own.
 //!
-//! Add [`CloudMonitoring`] to a backend with `KubeServices::with_metrics_source`.
+//! An extension: installed from the store, it reaches only Cloud Monitoring and the metadata
+//! server, and asks kubeslop to sign its requests to Google as whoever is signed in for the
+//! cluster. It never sees their token.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
+use kubeslop_extension::{
+    ActionResult, Contribution, Error, ErrorKind, Extension, ExtensionInfo, GOOGLE, Host,
+    HttpRequest, MetricsAnswer, MetricsContribution, MetricsRequest, Target, UiNode,
+    UsageSource, Value, allotted, json, serde_json, unknown,
 };
+use serde::{Deserialize, Serialize};
 
-use futures::{FutureExt as _, future::BoxFuture};
-use kube::{Client, Config};
-use serde::Deserialize;
-use serde_json::Value;
-use services::{Cluster, MetricsSource, UsageSource, connect, prometheus::allotted};
-use services_api::{ErrorKind, ServiceError};
-
+pub const ID: &str = "nz.laspruca.kubeslop.gcp";
 const MONITORING: &str = "https://monitoring.googleapis.com";
-const METADATA: &str = "http://metadata.google.internal";
-/// After it fails, Cloud Monitoring isn't asked again for a while: it would fail the same way.
-const AFTER_FAILING: Duration = Duration::from_secs(600);
+const METADATA: &str = "http://metadata.google.internal/computeMetadata/v1";
+const NAME: &str = "Google Cloud Monitoring";
 
 /// Where a GKE cluster is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gke {
     pub project: String,
     pub location: String,
@@ -43,12 +40,6 @@ impl Gke {
         ) else {
             return None;
         };
-        let fine = |part: &str| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'))
-        };
         (fine(project) && fine(location) && fine(cluster)).then(|| Self {
             project: project.into(),
             location: location.into(),
@@ -63,34 +54,8 @@ impl Gke {
             self.project, self.location, self.cluster
         )
     }
-}
 
-/// Looks for usage in Cloud Monitoring when a cluster is in GKE.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CloudMonitoring;
-
-impl MetricsSource for CloudMonitoring {
-    fn find<'a>(&'a self, cluster: &'a Cluster) -> BoxFuture<'a, Option<Arc<dyn UsageSource>>> {
-        async move {
-            find(cluster)
-                .await
-                .map(|gke| Arc::new(gke) as Arc<dyn UsageSource>)
-        }
-        .boxed()
-    }
-}
-
-impl UsageSource for Gke {
-    fn name(&self) -> String {
-        "Google Cloud Monitoring".into()
-    }
-
-    /// GKE measures every minute.
-    fn finest_step(&self) -> i64 {
-        60
-    }
-
-    fn queries(&self, namespace: &str, pods: &str, step: i64) -> (String, String) {
+    pub fn queries(&self, namespace: &str, pods: &str, step: i64) -> (String, String) {
         let window = step.max(180);
         let containers = self.selector(namespace, pods);
         (
@@ -105,7 +70,7 @@ impl UsageSource for Gke {
     }
 
     /// GKE measures running containers only.
-    fn allotted_queries(&self, namespace: &str, pods: &str) -> [String; 4] {
+    pub fn allotted_queries(&self, namespace: &str, pods: &str) -> [String; 4] {
         let containers = self.selector(namespace, pods);
         let all = format!("kubernetes_io:container_uptime{{{containers}}}");
         [
@@ -120,182 +85,156 @@ impl UsageSource for Gke {
             allotted(&set, &all)
         })
     }
+}
 
-    fn range<'a>(
-        &'a self,
-        cluster: &'a Cluster,
-        query_string: &'a str,
-    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
-        query_range(cluster, self, query_string).boxed()
+/// A part of a GKE name: one that can't break out of a PromQL string or a URL path.
+fn fine(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'))
+}
+
+/// Finds usage history in Cloud Monitoring when a cluster is in GKE.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CloudMonitoring;
+
+impl Extension for CloudMonitoring {
+    fn info(&self) -> ExtensionInfo {
+        ExtensionInfo {
+            id: ID.into(),
+            name: "Google Cloud Monitoring".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            contributions: vec![Contribution::Metrics(MetricsContribution {
+                name: NAME.into(),
+            })],
+        }
     }
 
-    fn failed<'a>(&'a self, cluster: &'a Cluster, why: &'a str) -> BoxFuture<'a, ()> {
-        failed(cluster, why).boxed()
+    fn render(&self, _: &dyn Host, _: &Target, view: &str, _: &Value) -> Result<UiNode, Error> {
+        Err(unknown("view", view))
+    }
+
+    fn invoke(
+        &self,
+        _: &dyn Host,
+        _: &Target,
+        action: &str,
+        _: &Value,
+    ) -> Result<ActionResult, Error> {
+        Err(unknown("action", action))
+    }
+
+    fn metrics(
+        &self,
+        host: &dyn Host,
+        _: &Target,
+        request: &MetricsRequest,
+    ) -> Result<MetricsAnswer, Error> {
+        match request {
+            MetricsRequest::Find => Ok(MetricsAnswer::Found(find(host).map(|gke| UsageSource {
+                name: NAME.into(),
+                // GKE measures every minute.
+                finest_step: 60,
+                source: json!(gke),
+            }))),
+            MetricsRequest::Queries {
+                source,
+                namespace,
+                pods,
+                step,
+            } => {
+                let (cpu, memory) = gke(source)?.queries(namespace, pods, *step);
+                Ok(MetricsAnswer::Queries { cpu, memory })
+            }
+            MetricsRequest::Allotted {
+                source,
+                namespace,
+                pods,
+            } => Ok(MetricsAnswer::Allotted(
+                gke(source)?.allotted_queries(namespace, pods),
+            )),
+            MetricsRequest::Range { source, query } => {
+                query_range(host, &gke(source)?, query).map(MetricsAnswer::Range)
+            }
+        }
     }
 }
 
-#[derive(Default)]
-pub struct Known {
-    looked: bool,
-    gke: Option<Gke>,
-    client: Option<(Client, Option<Instant>)>,
-    failed_at: Option<Instant>,
-}
-
-pub type State = tokio::sync::Mutex<Known>;
-
-/// Where the cluster is in GKE, if it is a GKE cluster and Cloud Monitoring hasn't just failed.
-pub async fn find(cluster: &Cluster) -> Option<Gke> {
-    let state = cluster.kept::<State>();
-    let mut known = state.lock().await;
-    if known
-        .failed_at
-        .is_some_and(|failed| failed.elapsed() < AFTER_FAILING)
-    {
-        return None;
+/// What `find` answered, handed back. Checked again, as it goes into URLs and queries.
+fn gke(source: &Value) -> Result<Gke, Error> {
+    let gke: Gke = serde_json::from_value(source.clone())
+        .map_err(|error| Error::new(ErrorKind::Invalid, error.to_string()))?;
+    match fine(&gke.project) && fine(&gke.location) && fine(&gke.cluster) {
+        true => Ok(gke),
+        false => Err(Error::new(ErrorKind::Invalid, "That isn't a GKE cluster")),
     }
-    if !known.looked {
-        known.looked = true;
-        known.gke = match cluster.in_cluster() {
-            true => from_metadata().await,
-            false => cluster
-                .kubeconfig_names()
-                .iter()
-                .find_map(|name| Gke::from_name(name)),
-        };
+}
+
+/// Where the cluster is in GKE: from the metadata server in a cluster, or else from the names
+/// kubeconfig gives it.
+pub fn find(host: &dyn Host) -> Option<Gke> {
+    let cluster = host.cluster();
+    match cluster.in_cluster {
+        true => from_metadata(host),
+        false => cluster
+            .kubeconfig_names
+            .iter()
+            .find_map(|name| Gke::from_name(name)),
     }
-    known.gke.clone()
 }
 
-/// Notes that Cloud Monitoring couldn't help, so it is left alone for a while.
-pub async fn failed(cluster: &Cluster, why: &str) {
-    log::info!(
-        "Cloud Monitoring can't be used for {}: {why}",
-        cluster.context
-    );
-    let state = cluster.kept::<State>();
-    let mut known = state.lock().await;
-    known.failed_at = Some(Instant::now());
-    known.client = None;
+fn from_metadata(host: &dyn Host) -> Option<Gke> {
+    let ask = |path: &str| {
+        let request =
+            HttpRequest::get(format!("{METADATA}/{path}")).header("Metadata-Flavor", "Google");
+        let response = host.fetch(request).ok().filter(|response| response.ok())?;
+        Some(response.body.trim().to_string()).filter(|text| !text.is_empty())
+    };
+    let gke = Gke {
+        project: ask("project/project-id")?,
+        location: ask("instance/attributes/cluster-location")?,
+        cluster: ask("instance/attributes/cluster-name")?,
+    };
+    (fine(&gke.project) && fine(&gke.location) && fine(&gke.cluster)).then_some(gke)
 }
 
-/// Runs a PromQL range query against Cloud Monitoring, as the person or pod signs in.
-pub async fn query_range(
-    cluster: &Cluster,
-    gke: &Gke,
-    query_string: &str,
-) -> Result<Value, ServiceError> {
-    let client = client(cluster).await?;
-    let path = format!(
-        "/v1/projects/{}/location/global/prometheus/api/v1/query_range?{query_string}",
+/// Runs a PromQL range query against Cloud Monitoring, signed in as whoever is signed in for
+/// the cluster.
+pub fn query_range(host: &dyn Host, gke: &Gke, query_string: &str) -> Result<Value, Error> {
+    let url = format!(
+        "{MONITORING}/v1/projects/{}/location/global/prometheus/api/v1/query_range?{query_string}",
         gke.project
     );
-    let request = http::Request::get(path)
-        .header(http::header::ACCEPT, "application/json")
-        .body(Vec::new())
-        .map_err(|error| ServiceError::new(ErrorKind::Other, error.to_string()))?;
-    client.request(request).await.map_err(|cause| {
-        let mut error = services::error(&cause);
-        if error.kind == ErrorKind::Forbidden {
-            error.message = "Cloud Monitoring refused: it may be turned off for the project, \
-                             or reading it isn't allowed"
-                .into();
-        }
-        error
-    })
-}
-
-/// A client for Cloud Monitoring, made once and again when its token runs out.
-async fn client(cluster: &Cluster) -> Result<Client, ServiceError> {
-    let state = cluster.kept::<State>();
-    let mut known = state.lock().await;
-    if let Some((client, expires)) = &known.client
-        && expires.is_none_or(|expires| Instant::now() < expires)
-    {
-        return Ok(client.clone());
+    let request = HttpRequest::get(url)
+        .header("Accept", "application/json")
+        .signed_with(GOOGLE);
+    let response = host.fetch(request)?;
+    match response.status {
+        200..300 => serde_json::from_str(&response.body).map_err(|error| {
+            Error::new(
+                ErrorKind::Other,
+                format!("Cloud Monitoring answered with something unreadable: {error}"),
+            )
+        }),
+        401 | 403 => Err(Error::new(
+            ErrorKind::Forbidden,
+            "Cloud Monitoring refused: it may be turned off for the project, or reading it \
+             isn't allowed",
+        )),
+        status => Err(Error::new(
+            ErrorKind::Other,
+            format!("Cloud Monitoring answered {status}"),
+        )),
     }
-    let made = match cluster.in_cluster() {
-        // The sign-in plugin keeps its own token fresh.
-        false => cluster
-            .google_client(MONITORING)
-            .await?
-            .map(|client| (client, None))
-            .ok_or_else(|| {
-                ServiceError::new(
-                    ErrorKind::Forbidden,
-                    "This context doesn't sign in with gke-gcloud-auth-plugin",
-                )
-            })?,
-        true => {
-            let (token, lasts) = metadata_token().await?;
-            let mut config = Config::new(
-                MONITORING
-                    .parse()
-                    .map_err(|_| ServiceError::new(ErrorKind::Other, "bad URL"))?,
-            );
-            config.auth_info.token = Some(token.into());
-            let client = connect(config).await?;
-            // A minute early, so it isn't used as it runs out.
-            let expires = Instant::now() + lasts.saturating_sub(Duration::from_secs(60));
-            (client, Some(expires))
-        }
-    };
-    known.client = Some(made.clone());
-    Ok(made.0)
-}
-
-/// The metadata server every GKE node and pod can reach, which knows the project and cluster.
-async fn metadata_client() -> Result<Client, ServiceError> {
-    let mut config = Config::new(
-        METADATA
-            .parse()
-            .map_err(|_| ServiceError::new(ErrorKind::Other, "bad URL"))?,
-    );
-    // Outside Google Cloud the name doesn't resolve, which shouldn't hold anything up.
-    config.connect_timeout = Some(Duration::from_secs(2));
-    config.read_timeout = Some(Duration::from_secs(5));
-    config.default_retry = false;
-    connect(config).await
-}
-
-async fn metadata(client: &Client, path: &str) -> Option<String> {
-    let request = http::Request::get(format!("/computeMetadata/v1/{path}"))
-        .header("Metadata-Flavor", "Google")
-        .body(Vec::new())
-        .ok()?;
-    let text = client.request_text(request).await.ok()?;
-    Some(text.trim().to_string()).filter(|text| !text.is_empty())
-}
-
-async fn from_metadata() -> Option<Gke> {
-    let client = metadata_client().await.ok()?;
-    Some(Gke {
-        project: metadata(&client, "project/project-id").await?,
-        location: metadata(&client, "instance/attributes/cluster-location").await?,
-        cluster: metadata(&client, "instance/attributes/cluster-name").await?,
-    })
-}
-
-/// A token for the pod's Google service account, through Workload Identity, and how long it
-/// lasts.
-async fn metadata_token() -> Result<(String, Duration), ServiceError> {
-    #[derive(Deserialize)]
-    struct Token {
-        access_token: String,
-        expires_in: u64,
-    }
-    let unavailable =
-        || ServiceError::new(ErrorKind::Forbidden, "No Google token is available here");
-    let client = metadata_client().await.map_err(|_| unavailable())?;
-    let text = metadata(&client, "instance/service-accounts/default/token")
-        .await
-        .ok_or_else(unavailable)?;
-    let token: Token = serde_json::from_str(&text).map_err(|_| unavailable())?;
-    Ok((token.access_token, Duration::from_secs(token.expires_in)))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    use kubeslop_extension::{ClusterInfo, HttpResponse, KubeRequest, Level};
+
     use super::*;
 
     #[test]
@@ -353,5 +292,137 @@ mod tests {
             gke.selector("shop", "web-.*"),
             r#"monitored_resource="k8s_container",project_id="acme",location="us-west2",cluster_name="main",namespace_name="shop",pod_name=~"web-.*""#
         );
+    }
+
+    /// A host that answers fetches from a list, and remembers what was asked.
+    struct Answering {
+        cluster: ClusterInfo,
+        answers: Vec<(&'static str, u16, &'static str)>,
+        asked: RefCell<Vec<HttpRequest>>,
+    }
+
+    impl Host for Answering {
+        fn kubernetes(&self, _: KubeRequest) -> Result<Value, Error> {
+            Err(Error::new(ErrorKind::Forbidden, "no"))
+        }
+
+        fn config(&self) -> Value {
+            Value::Null
+        }
+
+        fn log(&self, _: Level, _: &str) {}
+
+        fn cluster(&self) -> ClusterInfo {
+            self.cluster.clone()
+        }
+
+        fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, Error> {
+            self.asked.borrow_mut().push(request.clone());
+            let (_, status, body) = self
+                .answers
+                .iter()
+                .find(|(ending, _, _)| request.url.contains(ending))
+                .ok_or_else(|| Error::new(ErrorKind::Disconnected, "nothing there"))?;
+            Ok(HttpResponse {
+                status: *status,
+                headers: Vec::new(),
+                body: (*body).into(),
+            })
+        }
+    }
+
+    fn host(in_cluster: bool, answers: Vec<(&'static str, u16, &'static str)>) -> Answering {
+        Answering {
+            cluster: ClusterInfo {
+                context: "gke_acme_us-west2_main".into(),
+                kubeconfig_names: match in_cluster {
+                    true => Vec::new(),
+                    false => vec!["gke_acme_us-west2_main".into()],
+                },
+                in_cluster,
+            },
+            answers,
+            asked: RefCell::default(),
+        }
+    }
+
+    fn target() -> Target {
+        Target {
+            context: "gke_acme_us-west2_main".into(),
+            object: None,
+        }
+    }
+
+    #[test]
+    fn clusters_are_found_by_name_or_from_the_metadata_server() {
+        let by_name = host(false, Vec::new());
+        let answer = CloudMonitoring
+            .metrics(&by_name, &target(), &MetricsRequest::Find)
+            .unwrap();
+        let MetricsAnswer::Found(Some(found)) = answer else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(found.finest_step, 60);
+        assert_eq!(found.source["project"], "acme");
+        assert!(by_name.asked.borrow().is_empty());
+
+        let in_cluster = host(
+            true,
+            vec![
+                ("project-id", 200, "acme\n"),
+                ("cluster-location", 200, "us-west2"),
+                ("cluster-name", 200, "main"),
+            ],
+        );
+        assert_eq!(find(&in_cluster), Gke::from_name("gke_acme_us-west2_main"));
+        assert!(in_cluster.asked.borrow().iter().all(|request| {
+            request.credentials.is_none()
+                && request
+                    .headers
+                    .contains(&("Metadata-Flavor".into(), "Google".into()))
+        }));
+
+        // Outside Google Cloud the metadata server can't be reached.
+        assert_eq!(find(&host(true, Vec::new())), None);
+    }
+
+    #[test]
+    fn range_queries_are_signed_with_google_credentials() {
+        let monitoring = host(
+            false,
+            vec![("query_range", 200, r#"{"status":"success","data":{}}"#)],
+        );
+        let source = json!(Gke::from_name("gke_acme_us-west2_main").unwrap());
+        let answer = CloudMonitoring
+            .metrics(
+                &monitoring,
+                &target(),
+                &MetricsRequest::Range {
+                    source: source.clone(),
+                    query: "query=up&start=0&end=60&step=60".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            answer,
+            MetricsAnswer::Range(json!({"status": "success", "data": {}}))
+        );
+        let asked = monitoring.asked.borrow();
+        assert_eq!(asked[0].credentials.as_deref(), Some(GOOGLE));
+        assert_eq!(
+            asked[0].url,
+            "https://monitoring.googleapis.com/v1/projects/acme/location/global/prometheus/api/v1/query_range?query=up&start=0&end=60&step=60"
+        );
+
+        let refused = host(false, vec![("query_range", 403, "")]);
+        let error = query_range(&refused, &Gke::from_name("gke_a_b_c").unwrap(), "query=up")
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Forbidden);
+    }
+
+    #[test]
+    fn sources_handed_back_are_checked_again() {
+        let forged = json!({"project": "acme/../other", "location": "a", "cluster": "b"});
+        assert!(gke(&forged).is_err());
     }
 }

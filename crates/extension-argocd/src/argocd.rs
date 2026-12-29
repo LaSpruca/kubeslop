@@ -557,6 +557,21 @@ mod tests {
         }
 
         fn log(&self, _: Level, _: &str) {}
+
+        fn cluster(&self) -> kubeslop_extension::ClusterInfo {
+            kubeslop_extension::ClusterInfo {
+                context: "kind".into(),
+                kubeconfig_names: Vec::new(),
+                in_cluster: false,
+            }
+        }
+
+        fn fetch(
+            &self,
+            _: kubeslop_extension::HttpRequest,
+        ) -> Result<kubeslop_extension::HttpResponse, Error> {
+            Err(Error::new(ErrorKind::Forbidden, "Argo CD reaches only the cluster"))
+        }
     }
 
     fn find<'a>(node: &'a UiNode, wanted: &mut impl FnMut(&UiNode) -> bool) -> Option<&'a UiNode> {

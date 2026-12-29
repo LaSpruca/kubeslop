@@ -6,7 +6,10 @@
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::{Error, ErrorKind, Extension, KubeRequest, Level, Target};
+use crate::{
+    ClusterInfo, Error, ErrorKind, Extension, HttpRequest, HttpResponse, KubeRequest, Level,
+    MetricsRequest, Target,
+};
 
 wit_bindgen::generate!({
     path: "wit",
@@ -46,6 +49,15 @@ impl Guest for Component {
         __kubeslop_extension()
             .invoke(&ImportedHost, &target, &action, &input)
             .map(|done| json(&done))
+            .map_err(|error| json(&error))
+    }
+
+    fn metrics(target: String, request: String) -> Result<String, String> {
+        let target: Target = parse(&target).map_err(|error| json(&error))?;
+        let request: MetricsRequest = parse(&request).map_err(|error| json(&error))?;
+        __kubeslop_extension()
+            .metrics(&ImportedHost, &target, &request)
+            .map(|answer| json(&answer))
             .map_err(|error| json(&error))
     }
 }
@@ -92,6 +104,23 @@ impl crate::Host for ImportedHost {
             Level::Debug => imports::Level::Debug,
         };
         imports::log(level, message);
+    }
+
+    fn cluster(&self) -> ClusterInfo {
+        parse(&imports::cluster()).unwrap_or_else(|_| ClusterInfo {
+            context: "".into(),
+            kubeconfig_names: Vec::new(),
+            in_cluster: false,
+        })
+    }
+
+    fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, Error> {
+        match imports::fetch(&json(&request)) {
+            Ok(response) => parse(&response),
+            Err(error) => {
+                Err(parse(&error).unwrap_or_else(|_| Error::new(ErrorKind::Other, error)))
+            }
+        }
     }
 }
 

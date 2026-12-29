@@ -1,7 +1,7 @@
 /// What an extension and kubeslop say to each other. Values cross as JSON text, in the shapes
 /// the `kubeslop-extension` crate gives them, so the interface stays this small while what it
 /// carries grows. A change that breaks extensions changes the version.
-package kubeslop:extension@0.1.0;
+package kubeslop:extension@0.2.0;
 
 /// What kubeslop offers an extension.
 interface host {
@@ -20,6 +20,13 @@ interface host {
     config: func() -> string;
 
     log: func(level: level, message: string);
+
+    /// The cluster the call is about: JSON of a `ClusterInfo`.
+    cluster: func() -> string;
+
+    /// A request outside the cluster, as JSON of an `HttpRequest`, to a host the manifest
+    /// names. JSON of an `HttpResponse`, or an error as JSON.
+    fetch: func(request: string) -> result<string, string>;
 }
 
 /// What an extension offers kubeslop. Targets, inputs and answers are JSON; errors are JSON of
@@ -33,6 +40,10 @@ interface guest {
 
     /// Runs an action: JSON of an `ActionResult`.
     invoke: func(target: string, action: string, input: string) -> result<string, string>;
+
+    /// Answers a `MetricsRequest` with a `MetricsAnswer`, for extensions that find usage
+    /// history.
+    metrics: func(target: string, request: string) -> result<string, string>;
 }
 
 world extension {

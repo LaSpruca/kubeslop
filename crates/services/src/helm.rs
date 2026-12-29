@@ -37,6 +37,43 @@ const LARGEST_RELEASE: u64 = 64 << 20;
 const FETCHES_AT_ONCE: usize = 8;
 
 /// The made-up kind releases are listed as.
+/// Helm releases, as an extension: built in, since it needs the `helm` command, and installed
+/// unless it is taken away. Its views are kubeslop's own, so it adds nothing through the
+/// extension interface; being loaded is what shows them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Helm;
+
+impl kubeslop_extension::Extension for Helm {
+    fn info(&self) -> services_api::ExtensionInfo {
+        services_api::ExtensionInfo {
+            id: services_api::HELM_EXTENSION.into(),
+            name: "Helm".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            contributions: Vec::new(),
+        }
+    }
+
+    fn render(
+        &self,
+        _: &dyn kubeslop_extension::Host,
+        _: &kubeslop_extension::Target,
+        view: &str,
+        _: &Value,
+    ) -> Result<services_api::UiNode, ServiceError> {
+        Err(kubeslop_extension::unknown("view", view))
+    }
+
+    fn invoke(
+        &self,
+        _: &dyn kubeslop_extension::Host,
+        _: &kubeslop_extension::Target,
+        action: &str,
+        _: &Value,
+    ) -> Result<services_api::ActionResult, ServiceError> {
+        Err(kubeslop_extension::unknown("action", action))
+    }
+}
+
 pub fn kind() -> Kind {
     Kind {
         id: KindId::helm_release(),

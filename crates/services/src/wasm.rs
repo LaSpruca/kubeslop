@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use kubeslop_extension::{Host, Target};
+use kubeslop_extension::{Host, MetricsAnswer, MetricsRequest, Target};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use services_api::{ActionResult, ErrorKind, ExtensionInfo, Manifest, ServiceError, UiNode};
@@ -21,7 +21,7 @@ use wasmtime::{
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
-use crate::extensions::Runnable;
+use crate::extensions::{Refusing, Runnable};
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -109,6 +109,18 @@ impl host::Host for State {
             host::Level::Debug => kubeslop_extension::Level::Debug,
         };
         self.host.log(level, &message);
+    }
+
+    fn cluster(&mut self) -> String {
+        json(&self.host.cluster())
+    }
+
+    fn fetch(&mut self, request: String) -> Result<String, String> {
+        let request = parse(&request).map_err(|error| json(&error))?;
+        self.host
+            .fetch(request)
+            .map(|response| json(&response))
+            .map_err(|error| json(&error))
     }
 }
 
@@ -222,6 +234,20 @@ impl Runnable for WasmExtension {
         self.call(host, |guest, store| {
             let answer = guest
                 .call_invoke(store, &json(target), action, &json(input))
+                .map_err(trapped)?;
+            Self::answer(answer)
+        })
+    }
+
+    fn metrics(
+        &self,
+        host: Arc<dyn Host + Send + Sync>,
+        target: &Target,
+        request: &MetricsRequest,
+    ) -> Result<MetricsAnswer, ServiceError> {
+        self.call(host, |guest, store| {
+            let answer = guest
+                .call_metrics(store, &json(target), &json(request))
                 .map_err(trapped)?;
             Self::answer(answer)
         })
@@ -348,26 +374,6 @@ pub fn load_directory(directory: &std::path::Path, most: Limits) -> Vec<crate::L
             }
         })
         .collect()
-}
-
-/// The host while an extension says what it is: it may not reach anything yet.
-struct Refusing;
-
-impl Host for Refusing {
-    fn kubernetes(&self, _: kubeslop_extension::KubeRequest) -> Result<Value, ServiceError> {
-        Err(ServiceError::new(
-            ErrorKind::Forbidden,
-            "An extension can't reach the cluster while it is loaded",
-        ))
-    }
-
-    fn config(&self) -> Value {
-        Value::Null
-    }
-
-    fn log(&self, level: kubeslop_extension::Level, message: &str) {
-        log::debug!("while loading, at {level:?}: {message}");
-    }
 }
 
 /// A trap, or a failure to start: the extension stopped, rather than answering with an error.

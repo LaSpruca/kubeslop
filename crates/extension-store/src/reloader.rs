@@ -1,6 +1,9 @@
 //! Installing from the Helm values, on a server. The chart turns its `extensions:` list into a
 //! ConfigMap, one key for each extension; this watches it, and loads what it lists without the
 //! server restarting. Packages are kept on a volume, so a new pod needn't pull them again.
+//!
+//! Built-in extensions are loaded only when listed, as `version: builtin`: the chart lists
+//! those in `builtinExtensions`, which has Helm unless it is taken out.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -19,7 +22,11 @@ use services_api::{
 };
 use tokio::sync::Mutex;
 
-use crate::{Cache, Stores, installer::listings, load};
+use crate::{
+    Cache, Stores,
+    installer::{built_in_listings, listings},
+    load,
+};
 
 /// What a key of the ConfigMap holds.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -55,23 +62,28 @@ pub struct Reloader {
     cache: Cache,
     extensions: Extensions,
     built_in: Vec<Loaded>,
+    /// Loaded whatever the ConfigMap says, such as those from a development directory.
+    always: Vec<Loaded>,
     /// Held while applying, so that changes are applied one at a time, in order.
     applying: Mutex<()>,
 }
 
 impl Reloader {
+    /// Until the ConfigMap is read, or without one, every built-in extension is loaded.
     pub fn new(
         stores: Arc<Stores>,
         cache: Cache,
         extensions: Extensions,
         built_in: Vec<Loaded>,
+        always: Vec<Loaded>,
     ) -> Arc<Self> {
-        extensions.set(built_in.clone());
+        extensions.set(services::extensions::merge(built_in.clone(), always.clone()));
         Arc::new(Self {
             stores,
             cache,
             extensions,
             built_in,
+            always,
             applying: Mutex::new(()),
         })
     }
@@ -121,7 +133,7 @@ impl Reloader {
             }
         }
         self.extensions
-            .set(services::extensions::merge(self.built_in.clone(), loaded));
+            .set(services::extensions::merge(loaded, self.always.clone()));
         self.cache.prune(&keep).await;
     }
 
@@ -155,15 +167,24 @@ impl Reloader {
 impl Manager for Reloader {
     fn listings(&self) -> BoxFuture<'static, Result<Vec<Listing>, ServiceError>> {
         let (stores, extensions) = (self.stores.clone(), self.extensions.clone());
+        let built_in = built_in_listings(&self.built_in, &extensions);
         async move {
-            listings(&stores, |id| {
+            let stores = listings(&stores, |id| {
                 extensions
                     .current()
                     .iter()
                     .find(|loaded| loaded.info.id == id && loaded.manifest.is_some())
                     .map(|loaded| loaded.info.version.clone())
             })
-            .await
+            .await;
+            match stores {
+                Ok(listings) => Ok(built_in.into_iter().chain(listings).collect()),
+                Err(error) if !built_in.is_empty() => {
+                    log::warn!("no store can be read: {}", error.message);
+                    Ok(built_in)
+                }
+                Err(error) => Err(error),
+            }
         }
         .boxed()
     }
@@ -188,7 +209,10 @@ impl Manager for Reloader {
         async move {
             Err(ServiceError::new(
                 ErrorKind::Unsupported,
-                format!("Remove {id} from the extensions in the Helm values to uninstall it"),
+                format!(
+                    "Remove {id} from extensions, or builtinExtensions, in the Helm values to \
+                     uninstall it"
+                ),
             ))
         }
         .boxed()
@@ -243,6 +267,7 @@ mod tests {
             Cache::new(directory.path().into()),
             extensions.clone(),
             vec![Loaded::new(Hello, serde_json::json!({ "greeting": "hi" }))],
+            Vec::new(),
         );
         assert_eq!(extensions.current()[0].config["greeting"], "hi");
 
@@ -275,6 +300,17 @@ mod tests {
         ));
         reloader.apply(&both).await;
         assert_eq!(extensions.current().len(), 1);
+
+        // A built-in one the ConfigMap leaves out is taken away, and comes back when listed.
+        reloader.apply(&[]).await;
+        assert!(extensions.current().is_empty());
+        let listings = reloader.listings().await.unwrap();
+        assert_eq!(listings.len(), 1);
+        assert!(listings[0].is_built_in() && listings[0].installed.is_none());
+        reloader.apply(&configured("{}")).await;
+        assert_eq!(extensions.current().len(), 1);
+        let listings = reloader.listings().await.unwrap();
+        assert_eq!(listings[0].installed.as_deref(), Some("1.0.0"));
     }
 
     #[test]

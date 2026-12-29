@@ -33,7 +33,19 @@ pub struct Permissions {
     /// Whether it may read or change Secrets, which no rule grants by itself.
     #[serde(default)]
     pub secrets: bool,
+    /// The hosts it may make HTTP requests to, such as `monitoring.googleapis.com`. Nothing
+    /// else outside the cluster can be reached.
+    #[serde(default)]
+    pub http: Vec<String>,
+    /// Credentials kubeslop may add to its HTTP requests, without the extension seeing them:
+    /// `google`, for whoever is signed in to Google Cloud for the cluster.
+    #[serde(default)]
+    pub credentials: Vec<String>,
 }
+
+/// Credentials for Google APIs: those of `gke-gcloud-auth-plugin` where kubeconfig signs in
+/// with it, and the pod's Google service account in a cluster.
+pub const GOOGLE: &str = "google";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,11 +119,23 @@ impl Permissions {
                 .any(|rule| rule.allows(group, resource, verb))
     }
 
-    /// Whether it could take over more than it shows: read Secrets, change who may do what,
-    /// act as somebody else, write anything at all, or reach into what runs. A store won't list
-    /// such an extension unless its packages are signed, and installing one is asked about.
+    /// Whether it may make HTTP requests to `host`.
+    pub fn reaches_host(&self, host: &str) -> bool {
+        self.http.iter().any(|allowed| allowed.eq_ignore_ascii_case(host))
+    }
+
+    /// Whether kubeslop may sign its HTTP requests with `credentials`.
+    pub fn may_use(&self, credentials: &str) -> bool {
+        self.credentials.iter().any(|allowed| allowed == credentials)
+    }
+
+    /// Whether it could take over more than it shows: read Secrets, act with somebody's
+    /// credentials outside the cluster, change who may do what, act as somebody else, write
+    /// anything at all, or reach into what runs. A store won't list such an extension unless
+    /// its packages are signed, and installing one is asked about.
     pub fn privileged(&self) -> bool {
         self.secrets
+            || !self.credentials.is_empty()
             || self.kubernetes.iter().any(|rule| {
                 let any_verb = rule.verbs.iter().any(|verb| verb == "*");
                 let any_resource = rule.resources.iter().any(|resource| resource == "*");
@@ -216,6 +240,7 @@ mod tests {
                 rule(&["apps"], &["deployments/*"], &["get"]),
             ],
             secrets: false,
+            ..Permissions::default()
         };
         assert!(permissions.allows("argoproj.io", "applications", "patch"));
         assert!(!permissions.allows("argoproj.io", "applications", "delete"));
@@ -231,6 +256,7 @@ mod tests {
         let mut permissions = Permissions {
             kubernetes: vec![rule(&["*"], &["*"], &["get"])],
             secrets: false,
+            ..Permissions::default()
         };
         assert!(permissions.allows("", "configmaps", "get"));
         assert!(!permissions.allows("", "secrets", "get"));
@@ -240,11 +266,31 @@ mod tests {
     }
 
     #[test]
+    fn hosts_and_credentials_are_only_what_is_named() {
+        let permissions = Permissions {
+            http: vec!["monitoring.googleapis.com".into()],
+            ..Permissions::default()
+        };
+        assert!(permissions.reaches_host("Monitoring.googleapis.com"));
+        assert!(!permissions.reaches_host("example.com"));
+        assert!(!permissions.may_use(GOOGLE));
+        // Reaching a host is said at install; acting as somebody there needs signing.
+        assert!(!permissions.privileged());
+        let signed_in = Permissions {
+            credentials: vec![GOOGLE.into()],
+            ..permissions
+        };
+        assert!(signed_in.may_use(GOOGLE));
+        assert!(signed_in.privileged());
+    }
+
+    #[test]
     fn privileged_extensions_are_told_apart() {
         let privileged = |rules: Vec<Rule>| {
             Permissions {
                 kubernetes: rules,
                 secrets: false,
+                ..Permissions::default()
             }
             .privileged()
         };

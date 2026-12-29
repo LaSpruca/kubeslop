@@ -69,9 +69,14 @@ ingress:
   annotations: {}
   tlsSecret: ""
 
-# Extensions to install from the stores below. Each becomes a key of a ConfigMap that the
-# server watches, so adding, changing or removing one applies without a restart. Each acts as
-# whoever is looking, and only as far as its manifest allows.
+# Extensions built into the server, by id, with their config. Helm releases are shown by the
+# Helm extension: set it to null to take it away.
+builtinExtensions:
+  nz.laspruca.kubeslop.helm: {}
+
+# Extensions to install from the stores below. Each, like each built-in one above, becomes a
+# key of a ConfigMap that the server watches, so adding, changing or removing one applies
+# without a restart. Each acts as whoever is looking, and only as far as its manifest allows.
 extensions: []
 # - id: nz.laspruca.kubeslop.argocd
 #   version: 0.1.0
@@ -80,8 +85,8 @@ extensions: []
 #   # Handed to the extension as it is.
 #   config:
 #     url: https://argocd.example.com
-#
-# An extension built into the server takes `version: builtin`, to give it config.
+# - id: nz.laspruca.kubeslop.gcp
+#   version: 0.1.0
 
 # Where extensions are found. A store's index has to be signed with its key.
 extensionStores:

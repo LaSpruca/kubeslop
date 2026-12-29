@@ -44,6 +44,13 @@ impl ExtensionInfo {
             })
     }
 
+    /// Whether it finds usage history for the charts.
+    pub fn has_metrics(&self) -> bool {
+        self.contributions
+            .iter()
+            .any(|contribution| matches!(contribution, Contribution::Metrics(_)))
+    }
+
     /// The pages it adds to each cluster in the sidebar.
     pub fn sidebar_pages(&self) -> impl Iterator<Item = &SidebarPage> {
         self.contributions
@@ -62,7 +69,20 @@ pub enum Contribution {
     ObjectTab(ObjectTab),
     Action(ObjectAction),
     SidebarPage(SidebarPage),
+    /// Usage history for the charts, answered by the extension's `metrics`.
+    Metrics(MetricsContribution),
 }
+
+/// Usage history an extension can find for clusters, asked before kubeslop looks for a
+/// Prometheus.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MetricsContribution {
+    /// Where the history comes from, such as `Google Cloud Monitoring`.
+    pub name: String,
+}
+
+/// Helm releases: built in, installed unless it is taken away.
+pub const HELM_EXTENSION: &str = "nz.laspruca.kubeslop.helm";
 
 /// Kinds by group and plural, whatever their version.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
