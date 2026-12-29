@@ -77,12 +77,28 @@ type Made = (Client, Option<Instant>);
 /// Makes the request, as `cluster` signs in where it asks for credentials.
 pub async fn fetch(cluster: &Cluster, request: HttpRequest) -> Result<HttpResponse, ServiceError> {
     let destination = Destination::parse(&request.url)?;
-    let client = client(
-        cluster,
-        &destination.origin,
-        request.credentials.as_deref(),
-    )
-    .await?;
+    let client = client(cluster, &destination.origin, request.credentials.as_deref()).await?;
+    send(client, destination, request).await
+}
+
+/// Makes the request as nobody: for calls made before anybody is signed in.
+pub async fn fetch_unsigned(request: HttpRequest) -> Result<HttpResponse, ServiceError> {
+    if let Some(credentials) = &request.credentials {
+        return Err(ServiceError::new(
+            ErrorKind::Forbidden,
+            format!("Nobody is signed in yet, so there are no {credentials} credentials"),
+        ));
+    }
+    let destination = Destination::parse(&request.url)?;
+    let client = connect(config(&destination.origin)?).await?;
+    send(client, destination, request).await
+}
+
+async fn send(
+    client: Client,
+    destination: Destination,
+    request: HttpRequest,
+) -> Result<HttpResponse, ServiceError> {
     let method = match request.method {
         Method::Get => http::Method::GET,
         Method::Post => http::Method::POST,
@@ -119,7 +135,10 @@ pub async fn fetch(cluster: &Cluster, request: HttpRequest) -> Result<HttpRespon
             .map_err(|cause| {
                 ServiceError::new(
                     ErrorKind::Other,
-                    format!("{} answered with too much, or broke off: {cause}", destination.host),
+                    format!(
+                        "{} answered with too much, or broke off: {cause}",
+                        destination.host
+                    ),
                 )
             })?
             .to_bytes();
@@ -235,7 +254,9 @@ mod tests {
             }
         );
         assert_eq!(
-            Destination::parse("http://metadata.google.internal").unwrap().path,
+            Destination::parse("http://metadata.google.internal")
+                .unwrap()
+                .path,
             "/"
         );
         for refused in [
@@ -250,8 +271,7 @@ mod tests {
 
     #[test]
     fn asking_the_metadata_server_for_a_token_is_told_apart() {
-        let token =
-            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
+        let token = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
         assert!(Destination::parse(token).unwrap().is_token());
         let project = "http://metadata.google.internal/computeMetadata/v1/project/project-id";
         assert!(!Destination::parse(project).unwrap().is_token());

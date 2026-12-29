@@ -11,7 +11,9 @@ use std::{
     time::Duration,
 };
 
-use kubeslop_extension::{Host, MetricsAnswer, MetricsRequest, Target};
+use kubeslop_extension::{
+    AuthenticateAnswer, AuthenticateRequest, Host, MetricsAnswer, MetricsRequest, Target,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use services_api::{ActionResult, ErrorKind, ExtensionInfo, Manifest, ServiceError, UiNode};
@@ -23,6 +25,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::extensions::{Refusing, Runnable};
 
+/// The interface extensions are built against now.
 mod bindings {
     wasmtime::component::bindgen!({
         path: "../extension-sdk/wit",
@@ -30,7 +33,16 @@ mod bindings {
     });
 }
 
-use bindings::{Extension, ExtensionPre, kubeslop::extension::host};
+/// The interface as it was at 0.2.0, which extensions published then are built against. It
+/// lacks only `authenticate`.
+mod bindings_0_2 {
+    wasmtime::component::bindgen!({
+        path: "wit-0.2",
+        world: "extension",
+    });
+}
+
+use bindings::kubeslop::extension::host;
 
 /// How often the clock that ends long calls ticks.
 const TICK: Duration = Duration::from_millis(100);
@@ -124,9 +136,127 @@ impl host::Host for State {
     }
 }
 
+/// Extensions built against 0.2.0 import the same functions, under the old version.
+impl bindings_0_2::kubeslop::extension::host::Host for State {
+    fn kubernetes(&mut self, request: String) -> Result<String, String> {
+        host::Host::kubernetes(self, request)
+    }
+
+    fn config(&mut self) -> String {
+        host::Host::config(self)
+    }
+
+    fn log(&mut self, level: bindings_0_2::kubeslop::extension::host::Level, message: String) {
+        use bindings_0_2::kubeslop::extension::host::Level as Old;
+        let level = match level {
+            Old::Error => host::Level::Error,
+            Old::Warn => host::Level::Warn,
+            Old::Info => host::Level::Info,
+            Old::Debug => host::Level::Debug,
+        };
+        host::Host::log(self, level, message);
+    }
+
+    fn cluster(&mut self) -> String {
+        host::Host::cluster(self)
+    }
+
+    fn fetch(&mut self, request: String) -> Result<String, String> {
+        host::Host::fetch(self, request)
+    }
+}
+
+/// A component ready to make instances of, by the version of the interface it was built
+/// against.
+enum Pre {
+    Current(bindings::ExtensionPre<State>),
+    V0_2(bindings_0_2::ExtensionPre<State>),
+}
+
+/// An instance of either version.
+enum Instance {
+    Current(bindings::Extension),
+    V0_2(bindings_0_2::Extension),
+}
+
+impl Instance {
+    fn info(&self, store: &mut Store<State>) -> wasmtime::Result<String> {
+        match self {
+            Self::Current(instance) => instance.kubeslop_extension_guest().call_info(store),
+            Self::V0_2(instance) => instance.kubeslop_extension_guest().call_info(store),
+        }
+    }
+
+    fn render(
+        &self,
+        store: &mut Store<State>,
+        target: &str,
+        view: &str,
+        input: &str,
+    ) -> wasmtime::Result<Result<String, String>> {
+        match self {
+            Self::Current(instance) => instance
+                .kubeslop_extension_guest()
+                .call_render(store, target, view, input),
+            Self::V0_2(instance) => instance
+                .kubeslop_extension_guest()
+                .call_render(store, target, view, input),
+        }
+    }
+
+    fn invoke(
+        &self,
+        store: &mut Store<State>,
+        target: &str,
+        action: &str,
+        input: &str,
+    ) -> wasmtime::Result<Result<String, String>> {
+        match self {
+            Self::Current(instance) => instance
+                .kubeslop_extension_guest()
+                .call_invoke(store, target, action, input),
+            Self::V0_2(instance) => instance
+                .kubeslop_extension_guest()
+                .call_invoke(store, target, action, input),
+        }
+    }
+
+    fn metrics(
+        &self,
+        store: &mut Store<State>,
+        target: &str,
+        request: &str,
+    ) -> wasmtime::Result<Result<String, String>> {
+        match self {
+            Self::Current(instance) => instance
+                .kubeslop_extension_guest()
+                .call_metrics(store, target, request),
+            Self::V0_2(instance) => instance
+                .kubeslop_extension_guest()
+                .call_metrics(store, target, request),
+        }
+    }
+
+    /// `None` for an extension built before there was such a call.
+    fn authenticate(
+        &self,
+        store: &mut Store<State>,
+        request: &str,
+    ) -> Option<wasmtime::Result<Result<String, String>>> {
+        match self {
+            Self::Current(instance) => Some(
+                instance
+                    .kubeslop_extension_guest()
+                    .call_authenticate(store, request),
+            ),
+            Self::V0_2(_) => None,
+        }
+    }
+}
+
 /// A WebAssembly extension, compiled and ready to make instances of.
 pub struct WasmExtension {
-    pre: ExtensionPre<State>,
+    pre: Pre,
     info: ExtensionInfo,
     limits: Limits,
 }
@@ -142,14 +272,29 @@ impl WasmExtension {
         })?;
         let mut linker = Linker::new(&ENGINE);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(trapped)?;
-        Extension::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(trapped)?;
+        bindings::Extension::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(trapped)?;
+        bindings_0_2::Extension::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(trapped)?;
         let pre = linker.instantiate_pre(&component).map_err(|error| {
             ServiceError::new(
                 ErrorKind::Unsupported,
                 format!("The extension asks for what kubeslop doesn't offer: {error:#}"),
             )
         })?;
-        let pre = ExtensionPre::new(pre).map_err(trapped)?;
+        // The newest interface the component offers.
+        let pre = match bindings::ExtensionPre::new(pre.clone()) {
+            Ok(current) => Pre::Current(current),
+            Err(current) => match bindings_0_2::ExtensionPre::new(pre) {
+                Ok(old) => Pre::V0_2(old),
+                Err(_) => {
+                    return Err(ServiceError::new(
+                        ErrorKind::Unsupported,
+                        format!("The extension offers what kubeslop doesn't know: {current:#}"),
+                    ));
+                }
+            },
+        };
         let mut extension = Self {
             pre,
             info: ExtensionInfo {
@@ -160,8 +305,8 @@ impl WasmExtension {
             },
             limits,
         };
-        extension.info = extension.call(Arc::new(Refusing), |guest, store| {
-            let info = guest.call_info(store).map_err(trapped)?;
+        extension.info = extension.call(Arc::new(Refusing), |instance, store| {
+            let info = instance.info(store).map_err(trapped)?;
             parse(&info)
         })?;
         Ok(extension)
@@ -171,10 +316,7 @@ impl WasmExtension {
     fn call<T>(
         &self,
         host: Arc<dyn Host + Send + Sync>,
-        call: impl FnOnce(
-            &bindings::exports::kubeslop::extension::guest::Guest,
-            &mut Store<State>,
-        ) -> Result<T, ServiceError>,
+        call: impl FnOnce(&Instance, &mut Store<State>) -> Result<T, ServiceError>,
     ) -> Result<T, ServiceError> {
         let state = State {
             host,
@@ -190,8 +332,11 @@ impl WasmExtension {
         let ticks = (self.limits.time.as_millis() / TICK.as_millis()).max(1) as u64;
         store.set_epoch_deadline(ticks);
         store.epoch_deadline_trap();
-        let instance = self.pre.instantiate(&mut store).map_err(trapped)?;
-        call(instance.kubeslop_extension_guest(), &mut store)
+        let instance = match &self.pre {
+            Pre::Current(pre) => Instance::Current(pre.instantiate(&mut store).map_err(trapped)?),
+            Pre::V0_2(pre) => Instance::V0_2(pre.instantiate(&mut store).map_err(trapped)?),
+        };
+        call(&instance, &mut store)
     }
 
     fn answer<T: DeserializeOwned>(answer: Result<String, String>) -> Result<T, ServiceError> {
@@ -216,9 +361,9 @@ impl Runnable for WasmExtension {
         view: &str,
         input: &Value,
     ) -> Result<UiNode, ServiceError> {
-        self.call(host, |guest, store| {
-            let answer = guest
-                .call_render(store, &json(target), view, &json(input))
+        self.call(host, |instance, store| {
+            let answer = instance
+                .render(store, &json(target), view, &json(input))
                 .map_err(trapped)?;
             Self::answer(answer)
         })
@@ -231,9 +376,9 @@ impl Runnable for WasmExtension {
         action: &str,
         input: &Value,
     ) -> Result<ActionResult, ServiceError> {
-        self.call(host, |guest, store| {
-            let answer = guest
-                .call_invoke(store, &json(target), action, &json(input))
+        self.call(host, |instance, store| {
+            let answer = instance
+                .invoke(store, &json(target), action, &json(input))
                 .map_err(trapped)?;
             Self::answer(answer)
         })
@@ -245,12 +390,40 @@ impl Runnable for WasmExtension {
         target: &Target,
         request: &MetricsRequest,
     ) -> Result<MetricsAnswer, ServiceError> {
-        self.call(host, |guest, store| {
-            let answer = guest
-                .call_metrics(store, &json(target), &json(request))
+        self.call(host, |instance, store| {
+            let answer = instance
+                .metrics(store, &json(target), &json(request))
                 .map_err(trapped)?;
             Self::answer(answer)
         })
+    }
+
+    fn authenticate(
+        &self,
+        host: Arc<dyn Host + Send + Sync>,
+        request: &AuthenticateRequest,
+    ) -> Result<AuthenticateAnswer, ServiceError> {
+        self.call(host, |instance, store| {
+            let answer = instance
+                .authenticate(store, &json(request))
+                .ok_or_else(|| {
+                    ServiceError::new(
+                        ErrorKind::Unsupported,
+                        "This extension was built before extensions could sign people in",
+                    )
+                })?;
+            Self::answer(answer.map_err(trapped)?)
+        })
+    }
+}
+
+impl WasmExtension {
+    /// The version of the interface it was built against.
+    pub fn interface(&self) -> &'static str {
+        match self.pre {
+            Pre::Current(_) => "0.3.0",
+            Pre::V0_2(_) => "0.2.0",
+        }
     }
 }
 

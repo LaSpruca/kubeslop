@@ -20,8 +20,14 @@ const MOST_REQUESTS: usize = 64;
 const PING_EVERY: Duration = Duration::from_secs(25);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Everything the tab started ends with it, because the tasks live in sets owned here.
-pub async fn run(socket: WebSocket, services: ServicesHandle, session: u64) {
+/// Everything the tab started ends with it, because the tasks live in sets owned here. It ends at
+/// `ends` too, when what signed its person in runs out.
+pub async fn run(
+    socket: WebSocket,
+    services: ServicesHandle,
+    session: u64,
+    ends: Option<tokio::time::Instant>,
+) {
     let (mut sink, mut incoming) = socket.split();
     // Bounded, so a slow browser holds back its own subscriptions and nobody else's.
     let (sender, mut outgoing) = mpsc::channel::<ServerMessage>(64);
@@ -131,9 +137,16 @@ pub async fn run(socket: WebSocket, services: ServicesHandle, session: u64) {
         }
     };
 
+    let ended = async {
+        match ends {
+            Some(ends) => tokio::time::sleep_until(ends).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         () = send => {}
         () = receive => {}
+        () = ended => log::info!("closed session {session}: its sign-in ran out"),
     }
 }
 

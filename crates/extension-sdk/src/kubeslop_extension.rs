@@ -13,9 +13,9 @@ pub mod guest;
 use serde::{Deserialize, Serialize};
 pub use serde_json::{self, Value, json};
 pub use services_api::{
-    ActionResult, Button, ContextId, Contribution, ErrorKind, ExtensionInfo, Field, FieldKind,
-    GOOGLE, KindId, KindMatch, MetricsContribution, ObjectAction, ObjectRef, ObjectTab,
-    ServiceError as Error, SidebarPage, Tone, UiNode,
+    ActionResult, AuthenticatorContribution, Button, ContextId, Contribution, ErrorKind,
+    ExtensionInfo, Field, FieldKind, GOOGLE, KindId, KindMatch, MetricsContribution, ObjectAction,
+    ObjectRef, ObjectTab, ServiceError as Error, SidebarPage, Tone, UiNode,
 };
 
 /// What a call is about: a cluster, and for tabs and actions an object in it.
@@ -68,6 +68,21 @@ pub trait Extension: Send + Sync + 'static {
         Err(Error::new(
             ErrorKind::Unsupported,
             "This extension has no usage history",
+        ))
+    }
+
+    /// Says who sent a request to a kubeslop server, for an extension that contributes
+    /// [`Contribution::Authenticator`]. The host reaches no cluster here: there is nobody yet
+    /// to act as. It still offers [`Host::config`] and [`Host::fetch`].
+    fn authenticate(
+        &self,
+        host: &dyn Host,
+        request: &AuthenticateRequest,
+    ) -> Result<AuthenticateAnswer, Error> {
+        let _ = (host, request);
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "This extension doesn't sign people in",
         ))
     }
 }
@@ -214,6 +229,91 @@ pub fn allotted(set: &str, containers: &str) -> String {
     )
 }
 
+/// A request to a kubeslop server, to say who sent it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticateRequest {
+    /// Its headers, with names in lowercase. A header sent more than once is here more than
+    /// once.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// What the extension answered with as `keep` last time, or null: an extension keeps
+    /// nothing between calls, so signing keys it fetched are kept for it here. Kept in memory
+    /// only, and shared by every request, so it holds nothing about anyone.
+    #[serde(default)]
+    pub kept: Value,
+}
+
+impl AuthenticateRequest {
+    /// The header called `name`, if it was sent exactly once.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut found = self
+            .headers
+            .iter()
+            .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str());
+        match (found.next(), found.next()) {
+            (Some(value), None) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The cookie called `name`, from every `Cookie` header.
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .filter(|(header, _)| header.eq_ignore_ascii_case("cookie"))
+            .flat_map(|(_, value)| value.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .find(|(cookie, _)| *cookie == name)
+            .map(|(_, value)| value)
+    }
+}
+
+/// Who sent a request, if anybody, and what to keep for the next one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticateAnswer {
+    pub verdict: Verdict,
+    /// Handed back with the next request as `kept`. `None` keeps what was kept before.
+    #[serde(default)]
+    pub keep: Option<Value>,
+}
+
+impl AuthenticateAnswer {
+    pub fn new(verdict: Verdict) -> Self {
+        Self {
+            verdict,
+            keep: None,
+        }
+    }
+
+    pub fn keeping(mut self, keep: Value) -> Self {
+        self.keep = Some(keep);
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum Verdict {
+    /// Somebody the extension trusts sent it. The server acts as them, with its own prefix, so
+    /// the cluster's role bindings decide what they may do.
+    SignedIn {
+        user: String,
+        #[serde(default)]
+        groups: Vec<String>,
+        /// When what proves it runs out, in seconds since 1970. A connection made with it is
+        /// closed then, and the page connects again with whatever proves it next.
+        #[serde(default)]
+        expires: Option<i64>,
+    },
+    /// Nobody is signed in, or what says so can't be trusted. Answered with 401.
+    Unauthenticated { reason: String },
+    /// Somebody is signed in, but isn't let in. Answered with 403.
+    Forbidden { reason: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KubeRequest {
     pub context: ContextId,
@@ -325,5 +425,26 @@ mod tests {
             collection_path(&KindId::new("", "v1", "nodes"), ""),
             "/api/v1/nodes"
         );
+    }
+
+    #[test]
+    fn headers_and_cookies_are_found_in_a_request() {
+        let request = AuthenticateRequest {
+            headers: vec![
+                ("cf-access-jwt-assertion".into(), "token".into()),
+                ("x-twice".into(), "a".into()),
+                ("x-twice".into(), "b".into()),
+                ("cookie".into(), "a=1; CF_Authorization=cookie".into()),
+                ("cookie".into(), "b=2".into()),
+            ],
+            kept: Value::Null,
+        };
+        assert_eq!(request.header("Cf-Access-Jwt-Assertion"), Some("token"));
+        // Sent twice, it can't be told which is meant.
+        assert_eq!(request.header("x-twice"), None);
+        assert_eq!(request.header("x-missing"), None);
+        assert_eq!(request.cookie("CF_Authorization"), Some("cookie"));
+        assert_eq!(request.cookie("b"), Some("2"));
+        assert_eq!(request.cookie("cf_authorization"), None);
     }
 }

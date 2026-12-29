@@ -384,6 +384,9 @@ fn permission_lines(listing: &Listing) -> Vec<String> {
         };
         lines.push(format!("• Sign requests to {whose}"));
     }
+    if permissions.authenticate {
+        lines.push("• Decide who is signed in to a kubeslop server, and so whom it acts as".into());
+    }
     lines
 }
 

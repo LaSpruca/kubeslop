@@ -1,6 +1,7 @@
 //! The backend: everything that talks to Kubernetes. Credentials never leave it.
 
 mod actions;
+mod authenticator;
 mod cluster;
 pub mod extensions;
 mod forwards;
@@ -41,11 +42,12 @@ use tokio::{
     time::sleep,
 };
 
+pub use authenticator::Authenticator;
 use cluster::Source;
 pub use cluster::{Cluster, HOST_PATH, connect, error};
 pub use extensions::{Extensions, Loaded};
-pub use helm::Helm;
 use forwards::Forwards;
+pub use helm::Helm;
 pub use kubeslop_extension;
 pub use prometheus::{MetricsSource, UsageSource};
 use streams::{Heard, ShellInput, Shells};

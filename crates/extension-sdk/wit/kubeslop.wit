@@ -1,7 +1,8 @@
 /// What an extension and kubeslop say to each other. Values cross as JSON text, in the shapes
 /// the `kubeslop-extension` crate gives them, so the interface stays this small while what it
-/// carries grows. A change that breaks extensions changes the version.
-package kubeslop:extension@0.2.0;
+/// carries grows. A change that breaks extensions changes the version; kubeslop still loads
+/// extensions built against 0.2.0.
+package kubeslop:extension@0.3.0;
 
 /// What kubeslop offers an extension.
 interface host {
@@ -44,6 +45,12 @@ interface guest {
     /// Answers a `MetricsRequest` with a `MetricsAnswer`, for extensions that find usage
     /// history.
     metrics: func(target: string, request: string) -> result<string, string>;
+
+    /// Answers an `AuthenticateRequest`, the headers of a request to a kubeslop server, with an
+    /// `AuthenticateAnswer`: who sent it, if anybody. Only a server asks, and only of an
+    /// extension that contributes an `Authenticator` and whose manifest allows `authenticate`.
+    /// Added in 0.3.0.
+    authenticate: func(request: string) -> result<string, string>;
 }
 
 world extension {
