@@ -1,0 +1,5 @@
+# What the store says about it beside its versions, which the release workflow adds.
+name: Google Cloud Monitoring
+description: Usage history for GKE clusters, from Google Cloud Monitoring.
+homepage: https://github.com/LaSpruca/kubeslop/tree/main/extensions/gcp
+keywords: [gcp, gke, google, monitoring, metrics, usage]

@@ -1,0 +1,7 @@
+# What the store says about it beside its versions, which the release workflow adds.
+name: Argo CD
+description: Sync, refresh and inspect Argo CD Applications.
+homepage: https://github.com/LaSpruca/kubeslop/tree/main/extensions/argocd
+keywords: [argocd, argo, gitops, sync, deploy]
+detect:
+  - kind: { group: argoproj.io, plural: applications }

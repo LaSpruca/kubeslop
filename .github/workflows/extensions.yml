@@ -1,6 +1,10 @@
-# Publishes an extension in extensions/ as a package, when a tag like extension/argocd/v0.1.0 is
-# pushed: builds it, pushes it to ghcr.io, signs its digest, and writes the version's entry for
-# the store's listing into the run's summary, ready for a pull request to the store.
+# Publishes an extension in extensions/ when a tag like extension/argocd/v0.1.0 is pushed: builds
+# it, pushes it to ghcr.io, signs its digest, and opens a pull request to the store adding the
+# version, which merges itself once the store's checks pass.
+#
+# Needs two secrets: EXTENSION_SIGNING_KEY, the OpenSSH key packages are signed with, and
+# STORE_TOKEN, a token that may open pull requests in the store as the extensions' owner. The
+# store is LaSpruca/kubeslop-extensions unless the EXTENSION_STORE variable names another.
 name: Publish an extension
 
 on:
@@ -14,6 +18,9 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    env:
+      STORE: ${{ vars.EXTENSION_STORE || 'LaSpruca/kubeslop-extensions' }}
+      HAS_STORE_TOKEN: ${{ secrets.STORE_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v7
       - id: tag
@@ -30,10 +37,12 @@ jobs:
             exit 1
           fi
           id=$(sed -n 's/^id: *//p' "$manifest" | head -1)
+          owner=${GITHUB_REPOSITORY_OWNER,,}
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "id=$id" >> "$GITHUB_OUTPUT"
-          echo "repository=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kubeslop-$name" >> "$GITHUB_OUTPUT"
+          echo "path=$owner/kubeslop-$name" >> "$GITHUB_OUTPUT"
+          echo "repository=ghcr.io/$owner/kubeslop-$name" >> "$GITHUB_OUTPUT"
       - run: rustup target add wasm32-wasip2
       - run: script/build-extension "${{ steps.tag.outputs.name }}"
       - uses: oras-project/setup-oras@v1
@@ -51,7 +60,9 @@ jobs:
             kubeslop-extension.yaml:application/vnd.kubeslop.extension.manifest.v1+yaml \
             --format go-template='{{.digest}}')
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - name: Sign the digest
+          echo "package=${{ steps.tag.outputs.repository }}@$digest" >> "$GITHUB_OUTPUT"
+      - id: sign
+        name: Sign the digest
         env:
           KEY: ${{ secrets.EXTENSION_SIGNING_KEY }}
         run: |
@@ -62,20 +73,74 @@ jobs:
           umask 077
           printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
           printf '%s' "${{ steps.push.outputs.digest }}" > "$RUNNER_TEMP/digest"
-          ssh-keygen -q -Y sign -n kubeslop-extension -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/digest"
-          cp "$RUNNER_TEMP/digest.sig" digest.sig
+          ssh-keygen -q -Y sign -n kubeslop-extension -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/digest" < /dev/null
+          echo "public-key=$(ssh-keygen -y -f "$RUNNER_TEMP/key")" >> "$GITHUB_OUTPUT"
+          cp "$RUNNER_TEMP/digest.sig" "$RUNNER_TEMP/signature"
           rm "$RUNNER_TEMP/key"
-      - name: Write the store entry
+      - name: Check that anyone can pull it
         run: |
-          {
-            echo "Add this version to \`extensions/${{ steps.tag.outputs.id }}/listing.yaml\` in the store, in a pull request:"
-            echo
-            echo '```yaml'
-            echo "  - version: ${{ steps.tag.outputs.version }}"
-            echo "    package: ${{ steps.tag.outputs.repository }}@${{ steps.push.outputs.digest }}"
-            if [[ -f digest.sig ]]; then
-              echo "    signature: |"
-              sed 's/^/      /' digest.sig
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          # The store, and kubeslop, pull packages without signing in, and a new package on
+          # ghcr.io starts out private.
+          path=${{ steps.tag.outputs.path }}
+          token=$(curl -fsS "https://ghcr.io/token?scope=repository:$path:pull" | jq -r .token)
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+            "https://ghcr.io/v2/$path/manifests/${{ steps.push.outputs.digest }}")
+          if [[ "$status" != 200 ]]; then
+            settings="https://github.com/users/${GITHUB_REPOSITORY_OWNER}/packages/container/kubeslop-${{ steps.tag.outputs.name }}/settings"
+            echo "::error::ghcr.io answered $status to an anonymous pull: the package is private. Make it public at $settings (Danger Zone → Change visibility), then re-run this job."
+            exit 1
+          fi
+      - name: Without STORE_TOKEN, say how to list it by hand
+        if: env.HAS_STORE_TOKEN != 'true'
+        run: echo "::warning::STORE_TOKEN isn't set, so no pull request is opened in $STORE"
+      - uses: actions/checkout@v7
+        if: env.HAS_STORE_TOKEN == 'true'
+        with:
+          repository: ${{ env.STORE }}
+          token: ${{ secrets.STORE_TOKEN }}
+          path: store
+      - id: listing
+        name: Add the version to the store's listing
+        if: env.HAS_STORE_TOKEN == 'true'
+        run: |
+          pip install --quiet pyyaml==6.0.3
+          signed=()
+          if [[ -f "$RUNNER_TEMP/signature" ]]; then
+            signed=(--signature "$RUNNER_TEMP/signature" --public-key "${{ steps.sign.outputs.public-key }}")
+          fi
+          written=$(script/store-listing "${{ steps.tag.outputs.name }}" "${{ steps.tag.outputs.version }}" \
+            "${{ steps.push.outputs.package }}" store "${signed[@]}")
+          echo "written=$written" >> "$GITHUB_OUTPUT"
+      - name: Open a pull request to the store, merged once its checks pass
+        if: env.HAS_STORE_TOKEN == 'true' && steps.listing.outputs.written != 'unchanged'
+        env:
+          GH_TOKEN: ${{ secrets.STORE_TOKEN }}
+          ID: ${{ steps.tag.outputs.id }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          cd store
+          branch="publish/$ID/$VERSION"
+          git config user.name "kubeslop release"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add "extensions/$ID/listing.yaml"
+          git commit -q -m "Publish $ID $VERSION" \
+            -m "From ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          git push --force origin "$branch"
+          url=$(gh pr list --repo "$STORE" --head "$branch" --json url --jq '.[0].url')
+          if [[ -z "$url" ]]; then
+            url=$(gh pr create --repo "$STORE" --head "$branch" --base main \
+              --title "Publish $ID $VERSION" \
+              --body "Published by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} from \`$GITHUB_REF_NAME\`.")
+          fi
+          gh pr merge "$url" --repo "$STORE" --auto --squash
+          echo "Opened $url; it merges itself once the store's checks pass." >> "$GITHUB_STEP_SUMMARY"
+      - name: Say what was published
+        if: always() && steps.push.outputs.package
+        run: |
+          echo "Published \`${{ steps.push.outputs.package }}\`." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ steps.listing.outputs.written }}" == unchanged ]]; then
+            echo "The store already lists it." >> "$GITHUB_STEP_SUMMARY"
+          fi

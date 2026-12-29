@@ -1,13 +1,16 @@
 # Writing an extension
 
-An extension adds tabs and actions to kinds of objects, and pages of its own. It never draws
+An extension adds tabs and actions to kinds of objects, pages of its own, and usage history for
+the charts. It never draws
 anything: it answers with a tree of parts (`UiNode`), and kubeslop draws them with its own
 components. The parts are text, statuses, banners, tables, key-value lists, YAML, diffs, logs,
 charts, buttons, forms with text, checkbox and editor fields, and links to objects and pages. So
 an extension looks at home, and works the same on the desktop and in the browser.
 
 It reaches the cluster only through the host, which makes every request as the person looking,
-and only as far as the extension's manifest allows.
+and only as far as the extension's manifest allows. Outside the cluster it reaches only the hosts
+its manifest names, with `host.fetch`; the host can sign those requests with credentials, such as
+Google Cloud's, which the extension never sees.
 
 ## A minimal extension
 
@@ -48,8 +51,16 @@ export_extension!(Hello);
 ```
 
 The crate is a `cdylib` that depends on `kubeslop-extension` with the `guest` feature. See
-[`argocd/`](argocd) for a whole one; it is the same code as the Argo CD extension built into
-kubeslop, in [`crates/extension-argocd`](../crates/extension-argocd).
+[`argocd/`](argocd) for a whole one, built from
+[`crates/extension-argocd`](../crates/extension-argocd), where it is tested natively.
+
+## Usage history
+
+An extension that contributes `Contribution::Metrics` answers `metrics`: asked `Find`, it says
+whether it knows where a cluster's usage history is, with whatever it needs to ask again as
+`source`; asked `Queries`, `Allotted` or `Range`, it gets that `source` back, since an extension
+keeps nothing between calls. Its history is asked for before kubeslop looks for a Prometheus. See
+[`gcp/`](gcp), built from [`crates/extension-gcp`](../crates/extension-gcp).
 
 ## The manifest
 
@@ -67,6 +78,9 @@ permissions:
       resources: [deployments]
       verbs: [get]
   secrets: false      # Secrets need saying so, whatever the rules say
+  http:               # hosts host.fetch may reach; nothing else outside the cluster
+    - api.example.com
+  credentials: []     # `google`: sign requests as whoever is signed in to Google Cloud
 limits:
   memory: 32Mi
   timeout: 20s
@@ -74,8 +88,9 @@ limits:
 
 Discovery (`/api`, `/apis/...`), `/version` and OpenAPI documents can always be read. `*` doesn't
 cover exec, attach, port-forward, proxy or token subresources: those have to be named. Naming one
-makes the extension privileged, as does reading Secrets, writing to everything or to RBAC, or
-impersonating. A privileged extension has to be signed to be listed in a store.
+makes the extension privileged, as does reading Secrets, signing requests with credentials,
+writing to everything or to RBAC, or impersonating. A privileged extension has to be signed to be
+listed in a store. The metadata server's tokens count as credentials, however they are asked for.
 
 ## Building and trying it
 
@@ -90,7 +105,20 @@ The server takes the same variable.
 
 ## Publishing
 
-Tag `extension/NAME/vX.Y.Z`. The *Publish an extension* workflow builds the package, pushes it to
-ghcr.io, signs its digest with the `EXTENSION_SIGNING_KEY` secret, and writes the entry to add to
-the store's listing into the run's summary. Then open a pull request to
-[the store](https://github.com/LaSpruca/kubeslop-extensions).
+Beside its manifest, an extension here has a `listing.yaml`: what the store says about it, such as
+its keywords and the kinds that suggest it.
+
+Tag `extension/NAME/vX.Y.Z`, where the version is the manifest's. The *Publish an extension*
+workflow then:
+
+1. builds the package and pushes it to `ghcr.io/laspruca/kubeslop-NAME`;
+2. signs its digest with the `EXTENSION_SIGNING_KEY` secret;
+3. checks the package can be pulled without signing in. A new package on ghcr.io starts out
+   private: make it public in its settings once, then re-run the job;
+4. opens a pull request to [the store](https://github.com/LaSpruca/kubeslop-extensions), as the
+   `STORE_TOKEN` secret's account, adding the version to the listing, and sets it to merge itself
+   once the store's checks pass. The store's index is published again when it merges.
+
+```bash
+git tag extension/gcp/v0.1.0 && git push origin extension/gcp/v0.1.0
+```
