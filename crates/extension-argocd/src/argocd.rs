@@ -2,7 +2,8 @@
 //!
 //! Everything goes through the Kubernetes API as the person looking, never through Argo CD's own
 //! server: an Application is a custom resource, a sync is a patch to its `operation` field and a
-//! refresh is an annotation, so the cluster's RBAC decides who may do which.
+//! refresh is an annotation, so the cluster's RBAC decides who may do which. Sync and refresh are
+//! actions on every Application, and on its Sync tab, which also shows how a sync is going.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +35,17 @@ impl Extension for ArgoCd {
                     kind: applications(),
                     title: "Sync".into(),
                     view: "sync".into(),
+                }),
+                Contribution::Action(ObjectAction {
+                    kind: applications(),
+                    title: "Sync".into(),
+                    action: "sync".into(),
+                    confirm: Some(
+                        "Sync this Application with Git? Its Sync tab has prune, dry run and \
+                         revision options."
+                            .into(),
+                    ),
+                    mutates: true,
                 }),
                 Contribution::Action(ObjectAction {
                     kind: applications(),
@@ -75,11 +87,8 @@ impl Extension for ArgoCd {
         match action {
             "sync" => {
                 let application = host.get_object(object)?;
-                if phase(&application) == Some("Running") {
-                    return Err(Error::new(
-                        ErrorKind::Conflict,
-                        "A sync is already running. Wait for it to finish, or terminate it in Argo CD.",
-                    ));
+                if let Some(busy) = busy(&application) {
+                    return Err(Error::new(ErrorKind::Conflict, busy));
                 }
                 let patch = sync_patch(&application, input);
                 host.merge_patch(
@@ -89,8 +98,14 @@ impl Extension for ArgoCd {
                 )?;
                 let dry = input["dryRun"].as_bool().unwrap_or(false);
                 let message = match dry {
-                    true => format!("Started a dry run of {}", object.name),
-                    false => format!("Started syncing {}", object.name),
+                    true => format!(
+                        "Started a dry run of {}. Its Sync tab shows how it goes.",
+                        object.name
+                    ),
+                    false => format!(
+                        "Started syncing {}. Its Sync tab shows how it goes.",
+                        object.name
+                    ),
                 };
                 Ok(ActionResult::said(Tone::Good, message))
             }
@@ -120,22 +135,38 @@ impl Extension for ArgoCd {
     }
 }
 
-/// The operation Argo CD's controller picks up and runs, as `argocd app sync` writes it.
+/// The operation Argo CD's controller picks up and runs, as `argocd app sync` writes it. With
+/// no input, as from the Sync action, it is a plain sync to the target revision.
 fn sync_patch(application: &Value, input: &Value) -> Value {
     let spec = &application["spec"];
-    let typed = input["revision"]
-        .as_str()
-        .map(str::trim)
-        .unwrap_or_default();
-    let revision = match typed {
-        "" => source(spec)["targetRevision"].as_str().unwrap_or("HEAD"),
-        typed => typed,
-    };
     let mut sync = json!({
-        "revision": revision,
         "prune": input["prune"].as_bool().unwrap_or(false),
         "dryRun": input["dryRun"].as_bool().unwrap_or(false),
     });
+    match spec["sources"]
+        .as_array()
+        .filter(|_| spec["source"].is_null())
+    {
+        // Each source syncs to its own target, as there is no one revision to type.
+        Some(sources) => {
+            let revisions = sources
+                .iter()
+                .map(|source| source["targetRevision"].as_str().unwrap_or("HEAD"))
+                .collect::<Vec<_>>();
+            sync["revisions"] = json!(revisions);
+        }
+        None => {
+            let typed = input["revision"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or_default();
+            let revision = match typed {
+                "" => spec["source"]["targetRevision"].as_str().unwrap_or("HEAD"),
+                typed => typed,
+            };
+            sync["revision"] = json!(revision);
+        }
+    }
     if let Some(options) = spec["syncPolicy"]["syncOptions"].as_array() {
         sync["syncOptions"] = Value::Array(options.clone());
     }
@@ -156,8 +187,25 @@ fn source(spec: &Value) -> &Value {
     }
 }
 
+fn multi_source(spec: &Value) -> bool {
+    spec["source"].is_null() && spec["sources"].is_array()
+}
+
 fn phase(application: &Value) -> Option<&str> {
     application["status"]["operationState"]["phase"].as_str()
+}
+
+/// Why a sync can't start now: one is running, or asked for and not yet picked up.
+fn busy(application: &Value) -> Option<&'static str> {
+    if phase(application) == Some("Running") {
+        return Some(
+            "A sync is already running. Wait for it to finish, or terminate it in Argo CD.",
+        );
+    }
+    if !application["operation"].is_null() {
+        return Some("A sync has been asked for, and Argo CD hasn't started it yet.");
+    }
+    None
 }
 
 fn sync_tone(status: &str) -> Tone {
@@ -203,13 +251,26 @@ fn sync_view(object: &ObjectRef, application: &Value, plurals: &Plurals, config:
             _ => Tone::Neutral,
         };
         let message = text(&operation["message"]);
-        let said = match message.as_str() {
+        let mut said = match message.as_str() {
             "" => format!("Last operation: {phase}"),
             message => format!("Last operation: {phase}. {message}"),
         };
+        if phase == "Running" {
+            said = match progress(operation) {
+                Some((done, all)) => format!("Syncing: {done} of {all} resources done. {message}"),
+                None => format!("Syncing. {message}"),
+            };
+            said = said.trim_end().to_string();
+        }
         if tone == Tone::Error || phase == "Running" {
             parts.push(UiNode::Banner { tone, text: said });
         }
+    }
+    if phase(application) != Some("Running") && !application["operation"].is_null() {
+        parts.push(UiNode::Banner {
+            tone: Tone::Neutral,
+            text: "A sync has been asked for. Waiting for Argo CD to start it.".into(),
+        });
     }
     for condition in status["conditions"].as_array().into_iter().flatten() {
         let kind = text(&condition["type"]);
@@ -223,17 +284,36 @@ fn sync_view(object: &ObjectRef, application: &Value, plurals: &Plurals, config:
         });
     }
 
+    let multi = multi_source(spec);
     let source = source(spec);
-    let mut facts = vec![("Repository".into(), UiNode::text(text(&source["repoURL"])))];
-    for (label, field) in [("Path", "path"), ("Chart", "chart")] {
-        if let Some(value) = source[field].as_str() {
-            facts.push((label.into(), UiNode::text(value)));
-        }
-    }
     let target_revision = source["targetRevision"].as_str().unwrap_or("HEAD");
-    facts.push(("Target".into(), UiNode::text(target_revision)));
-    if let Some(revision) = status["sync"]["revision"].as_str() {
-        facts.push(("Synced revision".into(), UiNode::text(short(revision))));
+    let mut facts: Vec<(String, UiNode)> = vec![];
+    if multi {
+        let synced = status["sync"]["revisions"].as_array();
+        for (index, source) in spec["sources"].as_array().into_iter().flatten().enumerate() {
+            let what = source["chart"]
+                .as_str()
+                .or(source["path"].as_str())
+                .map(|what| format!(" {what}"))
+                .unwrap_or_default();
+            let target = source["targetRevision"].as_str().unwrap_or("HEAD");
+            let mut line = format!("{}{what} at {target}", text(&source["repoURL"]));
+            if let Some(revision) = synced.and_then(|synced| synced.get(index)?.as_str()) {
+                line.push_str(&format!(", synced {}", short(revision)));
+            }
+            facts.push((format!("Source {}", index + 1), UiNode::text(line)));
+        }
+    } else {
+        facts.push(("Repository".into(), UiNode::text(text(&source["repoURL"]))));
+        for (label, field) in [("Path", "path"), ("Chart", "chart")] {
+            if let Some(value) = source[field].as_str() {
+                facts.push((label.into(), UiNode::text(value)));
+            }
+        }
+        facts.push(("Target".into(), UiNode::text(target_revision)));
+        if let Some(revision) = status["sync"]["revision"].as_str() {
+            facts.push(("Synced revision".into(), UiNode::text(short(revision))));
+        }
     }
     let destination = &spec["destination"];
     let cluster = destination["name"]
@@ -268,8 +348,30 @@ fn sync_view(object: &ObjectRef, application: &Value, plurals: &Plurals, config:
         }
     };
     facts.push(("Sync policy".into(), UiNode::text(policy)));
-    if let Some(finished) = operation["finishedAt"].as_str() {
-        facts.push(("Last synced".into(), UiNode::text(finished)));
+    if let (Some(phase), Some(finished)) = (
+        operation["phase"].as_str(),
+        operation["finishedAt"].as_str(),
+    ) {
+        let tone = match phase {
+            "Succeeded" => Tone::Good,
+            "Failed" | "Error" => Tone::Error,
+            _ => Tone::Neutral,
+        };
+        let by = operation["operation"]["initiatedBy"]["username"]
+            .as_str()
+            .map(|by| format!(" by {by}"))
+            .or_else(|| {
+                (operation["operation"]["initiatedBy"]["automated"] == true)
+                    .then(|| " automatically".to_string())
+            })
+            .unwrap_or_default();
+        facts.push((
+            "Last sync".into(),
+            UiNode::Columns(vec![
+                UiNode::status(tone, phase),
+                UiNode::text(format!("{finished}{by}")),
+            ]),
+        ));
     }
     parts.push(UiNode::KeyValue(facts));
 
@@ -328,39 +430,44 @@ fn sync_view(object: &ObjectRef, application: &Value, plurals: &Plurals, config:
         1 => format!("Sync {}? 1 resource differs from Git.", object.name),
         differ => format!("Sync {}? {differ} resources differ from Git.", object.name),
     };
-    let busy = phase(application) == Some("Running");
+    let busy = busy(application).is_some();
     let mut buttons = vec![];
     if !busy {
         buttons.push(Button::new("Sync", "sync").primary().confirm(question));
     }
     buttons.push(Button::new("Refresh", "refresh"));
     buttons.push(Button::new("Hard refresh", "hard-refresh"));
-    parts.push(UiNode::section(
-        "Sync",
-        vec![UiNode::Form {
-            fields: vec![
-                Field {
-                    id: "revision".into(),
-                    label: "Revision".into(),
-                    kind: FieldKind::Text {
-                        value: String::new(),
-                        placeholder: target_revision.into(),
-                    },
-                },
-                Field {
-                    id: "prune".into(),
-                    label: "Prune resources Git no longer has".into(),
-                    kind: FieldKind::Checkbox { value: prune },
-                },
-                Field {
-                    id: "dryRun".into(),
-                    label: "Dry run".into(),
-                    kind: FieldKind::Checkbox { value: false },
-                },
-            ],
-            buttons,
-        }],
-    ));
+    let mut fields = vec![];
+    if !multi {
+        fields.push(Field {
+            id: "revision".into(),
+            label: "Revision".into(),
+            kind: FieldKind::Text {
+                value: String::new(),
+                placeholder: target_revision.into(),
+            },
+        });
+    }
+    let mut sync_part = vec![];
+    if multi {
+        sync_part.push(UiNode::note(
+            "Each source syncs to its own target revision.",
+        ));
+    }
+    fields.extend([
+        Field {
+            id: "prune".into(),
+            label: "Prune resources Git no longer has".into(),
+            kind: FieldKind::Checkbox { value: prune },
+        },
+        Field {
+            id: "dryRun".into(),
+            label: "Dry run".into(),
+            kind: FieldKind::Checkbox { value: false },
+        },
+    ]);
+    sync_part.push(UiNode::Form { fields, buttons });
+    parts.push(UiNode::section("Sync", sync_part));
 
     let history: Vec<&Value> = status["history"].as_array().into_iter().flatten().collect();
     if !history.is_empty() {
@@ -402,6 +509,19 @@ fn sync_view(object: &ObjectRef, application: &Value, plurals: &Plurals, config:
         });
     }
     UiNode::Stack(parts)
+}
+
+/// How many of the resources a running sync has dealt with, of those it knows about so far.
+fn progress(operation: &Value) -> Option<(usize, usize)> {
+    let resources = operation["syncResult"]["resources"].as_array()?;
+    let done = resources
+        .iter()
+        .filter(|resource| {
+            let hook = resource["hookPhase"].as_str().unwrap_or_default();
+            !resource["status"].is_null() && !matches!(hook, "Running" | "Pending")
+        })
+        .count();
+    Some((done, resources.len()))
 }
 
 /// A commit hash as people quote it.
@@ -570,7 +690,10 @@ mod tests {
             &self,
             _: kubeslop_extension::HttpRequest,
         ) -> Result<kubeslop_extension::HttpResponse, Error> {
-            Err(Error::new(ErrorKind::Forbidden, "Argo CD reaches only the cluster"))
+            Err(Error::new(
+                ErrorKind::Forbidden,
+                "Argo CD reaches only the cluster",
+            ))
         }
     }
 
@@ -654,6 +777,161 @@ mod tests {
             .render(&fake, &Fake::target(), "sync", &Value::Null)
             .unwrap();
         assert!(view.buttons().iter().all(|button| button.action != "sync"));
+    }
+
+    #[test]
+    fn sync_is_offered_beside_refresh() {
+        let actions: Vec<String> = ArgoCd
+            .info()
+            .contributions
+            .into_iter()
+            .filter_map(|contribution| match contribution {
+                Contribution::Action(action) => Some(action.action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actions, ["sync", "refresh"]);
+    }
+
+    #[test]
+    fn the_sync_action_is_a_plain_sync() {
+        let fake = Fake::new();
+        // An action from the object's menu has no form, so no input.
+        let result = ArgoCd
+            .invoke(&fake, &Fake::target(), "sync", &Value::Null)
+            .unwrap();
+        assert!(result.message.unwrap().starts_with("Started syncing shop"));
+        let patches = fake.patches.lock().unwrap();
+        let operation = &patches[0].1["operation"];
+        assert_eq!(operation["initiatedBy"]["username"], "kubeslop");
+        assert_eq!(operation["sync"]["revision"], "main");
+        assert_eq!(operation["sync"]["prune"], false);
+        assert_eq!(operation["sync"]["dryRun"], false);
+        assert!(operation["sync"]["revisions"].is_null());
+    }
+
+    /// A pinned chart with its values from Git, as an app of apps' children often are.
+    fn multi_source(fake: &mut Fake) {
+        let spec = &mut fake.application["spec"];
+        spec["source"] = Value::Null;
+        spec["sources"] = json!([
+            { "repoURL": "https://charts.keel.sh", "chart": "keel", "targetRevision": "1.2.3",
+              "helm": { "valueFiles": ["$values/apps/infra/keel/values.yaml"] } },
+            { "repoURL": "https://github.com/example/apps.git", "targetRevision": "main", "ref": "values" }
+        ]);
+        fake.application["status"]["sync"] = json!({
+            "status": "OutOfSync",
+            "revisions": ["1.2.3", "89abcdef0123456789abcdef0123456789abcdef"]
+        });
+    }
+
+    #[test]
+    fn each_source_syncs_to_its_own_target() {
+        let mut fake = Fake::new();
+        multi_source(&mut fake);
+        let input = json!({ "revision": "ignored", "prune": false, "dryRun": false });
+        ArgoCd
+            .invoke(&fake, &Fake::target(), "sync", &input)
+            .unwrap();
+        let patches = fake.patches.lock().unwrap();
+        let sync = &patches[0].1["operation"]["sync"];
+        assert_eq!(sync["revisions"], json!(["1.2.3", "main"]));
+        assert!(sync["revision"].is_null());
+        assert_eq!(sync["syncOptions"], json!(["CreateNamespace=true"]));
+    }
+
+    #[test]
+    fn the_sync_tab_lists_every_source_and_asks_for_no_revision() {
+        let mut fake = Fake::new();
+        multi_source(&mut fake);
+        let view = ArgoCd
+            .render(&fake, &Fake::target(), "sync", &Value::Null)
+            .unwrap();
+        assert!(
+            find(&view, &mut |node| *node
+                == UiNode::text(
+                    "https://charts.keel.sh keel at 1.2.3, synced 1.2.3"
+                ))
+            .is_some(),
+            "{view:#?}"
+        );
+        assert!(
+            find(&view, &mut |node| *node
+                == UiNode::text(
+                    "https://github.com/example/apps.git at main, synced 89abcde"
+                ))
+            .is_some()
+        );
+        let form = find(&view, &mut |node| matches!(node, UiNode::Form { .. }));
+        let Some(UiNode::Form { fields, .. }) = form else {
+            panic!("no form: {view:#?}");
+        };
+        assert!(fields.iter().all(|field| field.id != "revision"));
+    }
+
+    #[test]
+    fn a_running_sync_shows_how_far_it_has_got() {
+        let mut fake = Fake::new();
+        fake.application["status"]["operationState"] = json!({
+            "phase": "Running",
+            "message": "waiting for healthy state of apps/Deployment/web",
+            "syncResult": { "resources": [
+                { "kind": "Service", "name": "web", "status": "Synced" },
+                { "kind": "Deployment", "name": "web", "status": "Synced" },
+                { "kind": "Job", "name": "migrate", "status": "Synced", "hookPhase": "Running" }
+            ]}
+        });
+        let view = ArgoCd
+            .render(&fake, &Fake::target(), "sync", &Value::Null)
+            .unwrap();
+        let banner = UiNode::Banner {
+            tone: Tone::Neutral,
+            text:
+                "Syncing: 2 of 3 resources done. waiting for healthy state of apps/Deployment/web"
+                    .into(),
+        };
+        assert!(
+            find(&view, &mut |node| *node == banner).is_some(),
+            "{view:#?}"
+        );
+    }
+
+    #[test]
+    fn a_sync_asked_for_but_not_started_is_not_asked_for_again() {
+        let mut fake = Fake::new();
+        fake.application["operation"] = json!({ "sync": { "revision": "main" } });
+        let error = ArgoCd
+            .invoke(&fake, &Fake::target(), "sync", &Value::Null)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert!(fake.patches.lock().unwrap().is_empty());
+        let view = ArgoCd
+            .render(&fake, &Fake::target(), "sync", &Value::Null)
+            .unwrap();
+        assert!(view.buttons().iter().all(|button| button.action != "sync"));
+    }
+
+    #[test]
+    fn the_last_sync_says_how_it_went_and_who_asked() {
+        let mut fake = Fake::new();
+        fake.application["status"]["operationState"] = json!({
+            "phase": "Succeeded",
+            "finishedAt": "2026-12-01T10:00:00Z",
+            "operation": { "initiatedBy": { "username": "kubeslop" } }
+        });
+        let view = ArgoCd
+            .render(&fake, &Fake::target(), "sync", &Value::Null)
+            .unwrap();
+        assert!(
+            find(&view, &mut |node| *node
+                == UiNode::status(Tone::Good, "Succeeded"))
+            .is_some()
+        );
+        assert!(
+            find(&view, &mut |node| *node
+                == UiNode::text("2026-12-01T10:00:00Z by kubeslop"))
+            .is_some()
+        );
     }
 
     #[test]

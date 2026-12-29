@@ -1,7 +1,7 @@
 [package]
 name = "kubeslop-argocd-wasm"
 description = "The Argo CD extension, as a WebAssembly component that kubeslop loads while running"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 

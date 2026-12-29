@@ -1,7 +1,13 @@
 # What the store says about it beside its versions, which the release workflow adds.
 name: Argo CD
-description: Sync, refresh and inspect Argo CD Applications.
+description: Sync, refresh and inspect Argo CD Applications, from a Sync tab or an object's actions.
 homepage: https://github.com/LaSpruca/kubeslop/tree/main/extensions/argocd
 keywords: [argocd, argo, gitops, sync, deploy]
 detect:
   - kind: { group: argoproj.io, plural: applications }
+# The store has no field for release notes, so they are kept here, newest first.
+# 0.2.0: Sync is an action beside Refresh, as well as on the Sync tab. Multi-source
+#        Applications sync each source to its own target revision. A running sync shows how far
+#        it has got, a sync asked for but not yet started isn't asked for twice, and the last
+#        sync says how it went and who started it.
+# 0.1.0: The Sync tab: status, resources, history, and syncing or refreshing an Application.
