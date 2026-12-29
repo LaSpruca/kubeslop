@@ -4,9 +4,9 @@
 //! `Cf-Access-Jwt-Assertion` header and the `CF_Authorization` cookie. This checks it as
 //! Cloudflare says to: an RS256 signature by one of the keys your team publishes at
 //! `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, issued by that team, for your
-//! application's AUD tag, and not run out. Whoever it names is who the server acts as, so the
-//! cluster's role bindings decide what they may do; the settings can also let in only those whose
-//! token has some claims.
+//! application's AUD tag, and not run out. Whoever it names, and the groups it says they are in,
+//! are who the server acts as, so the cluster's role bindings decide what they may do; the
+//! settings can also let in only those whose token has some claims.
 //!
 //! Checking the token is what matters: anything that reaches the server without going through
 //! Access, such as another pod or a port-forward, has no token Access signed.
@@ -18,17 +18,26 @@
 //!   "teamDomain": "your-team.cloudflareaccess.com",
 //!   "audience": "the application's AUD tag",
 //!   "claims": {
-//!     "custom.groups": "admin",
+//!     "custom": { "groups": "admin" },
 //!     "country": ["NZ", "AU"]
+//!   },
+//!   "identity": {
+//!     "user": "email",
+//!     "group": "custom.groups"
 //!   }
 //! }
 //! ```
 //!
-//! `audience` may be a list. `claims` lets in only those whose token has every claim named, each
-//! a path of names into the token. A claim matches a value when it is that value or, being a list
-//! such as groups, holds it; given a list of values, any one of them will do. Without `claims`,
-//! everybody Access lets through is let in. Either way the server acts only as the person: the
-//! token's groups are not passed on, so role bindings name people.
+//! `audience` may be a list.
+//!
+//! `claims` lets in only those whose token has every claim named. A map goes into the token's
+//! claims as they nest, and a key may also be a path of names, as `custom.groups`. A claim matches
+//! a value when it is that value or, being a list such as groups, holds it; given a list of
+//! values, any one of them will do. Without `claims`, everybody Access lets through is let in.
+//!
+//! `identity` says which claims, as paths, name who the server acts as. `user` is `email` unless
+//! it says otherwise, falling back to `common_name` for service tokens. `group` names a claim
+//! holding a group or a list of them; without it, no groups are acted as.
 
 use std::collections::BTreeMap;
 
@@ -111,9 +120,55 @@ pub struct Config {
     pub team_domain: String,
     /// The application's AUD tag, or several.
     pub audience: OneOrMore,
-    /// The claims a token must have to be let in, by their path, such as `custom.groups`.
+    /// The claims a token must have to be let in, nested as in the token or by their path, such
+    /// as `custom.groups`.
     #[serde(default)]
     pub claims: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub identity: Identity,
+}
+
+/// Which claims name who the server acts as.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Identity {
+    /// The user's claim, as a path. `email` when not given, then `common_name`.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// The claim holding their groups, as a path, such as `custom.groups`.
+    #[serde(default, alias = "groups")]
+    pub group: Option<String>,
+}
+
+/// The claim at `path`, names separated by dots.
+fn at<'a>(claims: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.')
+        .try_fold(claims, |value, name| value.get(name))
+}
+
+/// Whether every claim `wanted` names is in `claims`, as `Config::claims` says.
+fn matches(claims: &Value, wanted: &BTreeMap<String, Value>) -> bool {
+    wanted.iter().all(|(path, wanted)| {
+        let Some(claim) = at(claims, path) else {
+            return false;
+        };
+        match wanted {
+            // Nested, as the token nests its claims.
+            Value::Object(inner) => matches(
+                claim,
+                &inner.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            ),
+            Value::Array(any) => any.iter().any(|one| holds(claim, one)),
+            one => holds(claim, one),
+        }
+    })
+}
+
+/// Whether a claim is `wanted`, or being a list, holds it.
+fn holds(claim: &Value, wanted: &Value) -> bool {
+    match claim {
+        Value::Array(held) => held.contains(wanted),
+        claim => claim == wanted,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -181,22 +236,7 @@ impl Config {
 
     /// Whether the settings let in somebody Access let through, by their token's claims.
     pub fn lets_in(&self, claims: &Value) -> bool {
-        self.claims.iter().all(|(path, wanted)| {
-            let Some(claim) = path
-                .split('.')
-                .try_fold(claims, |value, name| value.get(name))
-            else {
-                return false;
-            };
-            let has = |wanted: &Value| match claim {
-                Value::Array(held) => held.contains(wanted),
-                claim => claim == wanted,
-            };
-            match wanted {
-                Value::Array(any) => any.iter().any(has),
-                one => has(one),
-            }
-        })
+        matches(claims, &self.claims)
     }
 }
 
@@ -229,6 +269,8 @@ impl Keys {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Claims {
     pub user: String,
+    /// From the claim `identity.group` names, if it does.
+    pub groups: Vec<String>,
     pub expires: i64,
     /// All of them, for the settings' `claims` to look at.
     pub all: Value,
@@ -322,15 +364,39 @@ pub fn verify(token: &str, config: &Config, keys: &Keys, now: i64) -> Result<Cla
         return Err(untrusted("The Cloudflare Access token isn't valid yet"));
     }
     // People have an email; service tokens have only their client id.
-    let user = [&claims["email"], &claims["common_name"]]
+    let named: Vec<&str> = match config.identity.user.as_deref() {
+        Some(path) => vec![path],
+        None => vec!["email", "common_name"],
+    };
+    let user = named
         .into_iter()
-        .filter_map(Value::as_str)
+        .filter_map(|path| at(&claims, path)?.as_str())
         .map(str::trim)
         .find(|user| !user.is_empty())
         .ok_or_else(|| untrusted("The Cloudflare Access token doesn't say who it is for"))?
         .to_string();
+    let groups = match config
+        .identity
+        .group
+        .as_deref()
+        .and_then(|path| at(&claims, path))
+    {
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(Value::Array(many)) => many
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let groups = groups
+        .into_iter()
+        .map(|group| group.trim().to_string())
+        .filter(|group| !group.is_empty())
+        .collect();
     Ok(Claims {
         user,
+        groups,
         expires,
         all: claims,
     })
@@ -428,10 +494,9 @@ pub fn authenticate(
         checked = verify(token, config, &keys, now);
     }
     let verdict = match checked {
-        // Only the person is acted as: role bindings name people, not the token's groups.
         Ok(claims) if config.lets_in(&claims.all) => Verdict::SignedIn {
             user: claims.user,
-            groups: Vec::new(),
+            groups: claims.groups,
             expires: Some(claims.expires),
         },
         Ok(claims) => Verdict::Forbidden {
@@ -549,6 +614,7 @@ mod tests {
             checked,
             Claims {
                 user: "you@example.com".into(),
+                groups: Vec::new(),
                 expires: NOW + 3600,
                 all: claims(),
             }
@@ -798,19 +864,60 @@ mod tests {
         assert!(!let_in(json!({ "custom.groups": "ops" })));
         assert!(!let_in(json!({ "custom.teams": "admin" })));
         assert!(!let_in(json!({ "email": "You@Example.com" })));
+        // Nested as the token nests them, alone or with paths.
+        assert!(let_in(
+            json!({ "custom": { "groups": "admin" }, "country": ["AU", "NZ"] })
+        ));
+        assert!(let_in(json!({ "custom": { "groups": ["ops", "admin"] } })));
+        assert!(!let_in(json!({ "custom": { "groups": "ops" } })));
+        assert!(!let_in(json!({ "custom": { "teams": "admin" } })));
     }
 
     #[test]
-    fn only_the_person_is_acted_as() {
+    fn identity_says_which_claims_name_the_user_and_groups() {
         let host = FakeHost::new(vec![published(0, "one")]);
-        let good = request(&token(0, "one", &claims()), Value::Null);
-        let Verdict::SignedIn { user, groups, .. } =
-            authenticate(&host, &config(), &good, NOW).unwrap().verdict
-        else {
-            panic!("not signed in");
+        let mut token_claims = claims();
+        token_claims["custom"]["username"] = json!("you");
+        token_claims["custom"]["team"] = json!("ops");
+        let good = request(&token(0, "one", &token_claims), Value::Null);
+        let signed_in = |identity: Value| {
+            let config = Config {
+                identity: serde_json::from_value(identity).unwrap(),
+                ..config()
+            };
+            match authenticate(&host, &config, &good, NOW).unwrap().verdict {
+                Verdict::SignedIn { user, groups, .. } => (user, groups),
+                other => panic!("not signed in: {other:?}"),
+            }
         };
-        assert_eq!(user, "you@example.com");
-        assert!(groups.is_empty(), "the token's groups aren't passed on");
+        // Without it: the email, and no groups.
+        assert_eq!(signed_in(json!({})), ("you@example.com".into(), vec![]));
+        // A list of groups, and a single one.
+        assert_eq!(
+            signed_in(json!({ "user": "email", "group": "custom.groups" })),
+            (
+                "you@example.com".into(),
+                vec!["admin".into(), "cf-access".into()]
+            )
+        );
+        assert_eq!(
+            signed_in(json!({ "user": "custom.username", "groups": "custom.team" })),
+            ("you".into(), vec!["ops".into()])
+        );
+        // A group claim the token doesn't have is no groups; a user claim it doesn't have is
+        // nobody.
+        assert_eq!(
+            signed_in(json!({ "group": "custom.teams" })),
+            ("you@example.com".into(), vec![])
+        );
+        let config = Config {
+            identity: serde_json::from_value(json!({ "user": "custom.nickname" })).unwrap(),
+            ..config()
+        };
+        assert!(matches!(
+            authenticate(&host, &config, &good, NOW).unwrap().verdict,
+            Verdict::Unauthenticated { .. }
+        ));
     }
 
     #[test]

@@ -54,7 +54,7 @@ signIn:
   emailDomains: []
   scope: openid email profile groups
   # Put before user and group names, to match how your role bindings name them, such as "cf:"
-  # for Cloudflare Access: role bindings then name cf:you@example.com.
+  # for Cloudflare Access: role bindings then name cf:you@example.com and cf:admin.
   identityPrefix: ""
   # The server may act only as these, prefix included. Being allowed to act as anybody is as good
   # as being a cluster administrator, so name them where you can. Empty allows every user and
@@ -62,7 +62,7 @@ signIn:
   allowedUsers: []
   allowedGroups: []
   # Whether the server may act as people's groups too. Set it to false when sign-in passes on no
-  # groups, as with Cloudflare Access, so that the server can't act as any group at all.
+  # groups, such as Cloudflare Access without identity.group, so that it can't act as any group.
   actAsGroups: true
   # Only offered to people who are signed in, and only if their own roles permit it.
   allowEdit: true
@@ -111,7 +111,12 @@ extensions: []
 #     # Who may use kubeslop at all, by their token's claims; without it, everybody Access lets
 #     # through. A list claim, such as groups, matches when it holds the value.
 #     claims:
-#       custom.groups: admin
+#       custom:
+#         groups: admin
+#     # Which claims name the user and their groups.
+#     identity:
+#       user: email
+#       group: custom.groups
 
 # Where extensions are found. A store's index has to be signed with its key.
 extensionStores:

@@ -287,7 +287,9 @@ mod cloudflare_access {
         }
 
         fn config(&self) -> Value {
-            json!({ "teamDomain": "your-team.cloudflareaccess.com", "audience": AUD, "claims": { "custom.groups": "admin" } })
+            json!({ "teamDomain": "your-team.cloudflareaccess.com", "audience": AUD,
+                "claims": { "custom": { "groups": "admin" } },
+                "identity": { "user": "email", "group": "custom.groups" } })
         }
 
         fn log(&self, _: Level, _: &str) {}
@@ -367,8 +369,7 @@ mod cloudflare_access {
             );
         };
         assert_eq!(user, "you@example.com");
-        // Only the person is acted as.
-        assert!(groups.is_empty());
+        assert_eq!(groups, vec!["admin".to_string()]);
         assert!(expires.is_some());
         // The keys it fetched are kept for it, and used again.
         let kept = answer.keep.expect("the keys to keep");

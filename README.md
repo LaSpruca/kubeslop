@@ -172,10 +172,9 @@ signIn:
   method: extension
   extension: nz.laspruca.kubeslop.cloudflare-access
   host: kubeslop.example.com
-  # Role bindings name people, as cf:you@example.com. Only they are acted as, and no groups.
+  # Role bindings name cf:you@example.com and cf:admin. Only these groups are acted as.
   identityPrefix: "cf:"
-  allowedUsers: ["cf:you@example.com"]
-  actAsGroups: false
+  allowedGroups: ["cf:admin"]
 extensions:
   - id: nz.laspruca.kubeslop.cloudflare-access
     version: 0.1.0
@@ -186,24 +185,33 @@ extensions:
       # Who may use kubeslop at all, by their token's claims. Without it, everybody Access lets
       # through; they can still do only what their role bindings allow.
       claims:
-        custom.groups: admin
+        custom:
+          groups: admin
+        country: [AU, NZ]
+      # Which claims name who the server acts as: the user, and their groups.
+      identity:
+        user: email
+        group: custom.groups
 ```
 
 - **In Cloudflare Zero Trust**, the team domain is in *Settings* (it is also the `iss` of a
-  token), and the AUD tag on the Access application's *Overview*. Each key of `claims` is a path
-  into the token, such as `custom.groups` for groups your identity provider adds as custom OIDC
-  claims, or `country`. A claim matches when it equals the value or, being a list, holds it; a list
-  of values lets in any of them. Every claim named has to match.
-- **In the cluster**, bind roles to the prefixed names of people. The token's groups aren't acted
-  as, so name each person:
+  token), and the AUD tag on the Access application's *Overview*. `claims` nests as the token
+  does (keys can also be paths, as `custom.groups`); groups your identity provider adds as custom
+  OIDC claims are under `custom`. A claim matches when it equals the value or, being a list, holds
+  it; a list of values lets in any of them. Every claim named has to match.
+- **`identity`** says which claims name the user (`email` unless it says otherwise, then
+  `common_name` for service tokens) and their groups. Without `group`, no groups are acted as.
+- **In the cluster**, bind roles to the prefixed names. With the values above, everybody in the
+  `admin` group may do anything, without a binding for each of them:
 
   ```bash
-  kubectl create clusterrolebinding kubeslop-you --clusterrole=cluster-admin --user=cf:you@example.com
+  kubectl create clusterrolebinding kubeslop-cf-admin --clusterrole=cluster-admin --group=cf:admin
   ```
 
-  or, read-only: `--clusterrole=view`. The chart lets the service account impersonate only the
-  users in `signIn.allowedUsers` (all of them when empty), and with `actAsGroups: false` no group
-  at all.
+  or, read-only for one person: `--clusterrole=view --user=cf:you@example.com`. Somebody in several
+  groups gets what all of their bindings allow. The chart lets the service account impersonate only
+  the users and groups in `signIn.allowedUsers` and `signIn.allowedGroups` (all of them when
+  empty); groups not named there are left out. With `actAsGroups: false` it may act as no group.
 
 A connection ends when the token it was opened with runs out, and the page connects again with the
 token Access gives it next.
