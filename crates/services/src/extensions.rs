@@ -13,8 +13,8 @@ use std::{
 use futures::{FutureExt as _, future::BoxFuture};
 
 use kubeslop_extension::{
-    ClusterInfo, Extension, Host, HttpRequest, HttpResponse, KubeRequest, Level, Method,
-    MetricsAnswer, MetricsRequest, Target,
+    AuthenticateAnswer, AuthenticateRequest, ClusterInfo, Extension, Host, HttpRequest,
+    HttpResponse, KubeRequest, Level, Method, MetricsAnswer, MetricsRequest, Target,
 };
 use serde_json::Value;
 use services_api::{
@@ -59,6 +59,12 @@ pub trait Runnable: Send + Sync + 'static {
         target: &Target,
         request: &MetricsRequest,
     ) -> Result<MetricsAnswer, ServiceError>;
+
+    fn authenticate(
+        &self,
+        host: Arc<dyn Host + Send + Sync>,
+        request: &AuthenticateRequest,
+    ) -> Result<AuthenticateAnswer, ServiceError>;
 }
 
 /// An extension compiled into kubeslop.
@@ -96,6 +102,14 @@ impl Runnable for Native {
         request: &MetricsRequest,
     ) -> Result<MetricsAnswer, ServiceError> {
         self.0.metrics(&*host, target, request)
+    }
+
+    fn authenticate(
+        &self,
+        host: Arc<dyn Host + Send + Sync>,
+        request: &AuthenticateRequest,
+    ) -> Result<AuthenticateAnswer, ServiceError> {
+        self.0.authenticate(&*host, request)
     }
 }
 
@@ -341,7 +355,7 @@ impl Host for ClusterHost {
 }
 
 /// Refuses requests outside the cluster beyond what the manifest allows.
-fn reachable(
+pub(crate) fn reachable(
     permissions: &Permissions,
     destination: &Destination,
     credentials: Option<&str>,
@@ -599,7 +613,10 @@ impl UsageSource for ExtensionUsage {
         match self.metrics.ask_now(request) {
             Ok(MetricsAnswer::Queries { cpu, memory }) => (cpu, memory),
             answer => {
-                log::warn!("{} can't write usage queries: {answer:?}", self.metrics.id());
+                log::warn!(
+                    "{} can't write usage queries: {answer:?}",
+                    self.metrics.id()
+                );
                 // Asking with nothing fails, and the source is then left alone a while.
                 (String::new(), String::new())
             }
@@ -615,7 +632,10 @@ impl UsageSource for ExtensionUsage {
         match self.metrics.ask_now(request) {
             Ok(MetricsAnswer::Allotted(queries)) => queries,
             answer => {
-                log::warn!("{} can't write allotted queries: {answer:?}", self.metrics.id());
+                log::warn!(
+                    "{} can't write allotted queries: {answer:?}",
+                    self.metrics.id()
+                );
                 Default::default()
             }
         }
@@ -635,7 +655,10 @@ impl UsageSource for ExtensionUsage {
                 MetricsAnswer::Range(answer) => Ok(answer),
                 _ => Err(ServiceError::new(
                     ErrorKind::Invalid,
-                    format!("{} answered a range query with something else", self.metrics.id()),
+                    format!(
+                        "{} answered a range query with something else",
+                        self.metrics.id()
+                    ),
                 )),
             }
         }
@@ -650,11 +673,10 @@ impl UsageSource for ExtensionUsage {
                 cluster.context
             );
             let found = cluster.kept::<Found>();
-            found
-                .0
-                .lock()
-                .await
-                .insert(self.metrics.id().to_string(), Looked::Failed(Instant::now()));
+            found.0.lock().await.insert(
+                self.metrics.id().to_string(),
+                Looked::Failed(Instant::now()),
+            );
         }
         .boxed()
     }
@@ -713,7 +735,10 @@ mod tests {
     #[test]
     fn outside_the_cluster_only_named_hosts_and_credentials_are_used() {
         let permissions = Permissions {
-            http: vec!["monitoring.googleapis.com".into(), "metadata.google.internal".into()],
+            http: vec![
+                "monitoring.googleapis.com".into(),
+                "metadata.google.internal".into(),
+            ],
             ..Permissions::default()
         };
         let to = |url: &str| Destination::parse(url).unwrap();

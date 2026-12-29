@@ -157,6 +157,65 @@ hosts: [kubeslop.example.com]
 allowWithoutSignIn: true
 ```
 
+### Behind Cloudflare Access
+
+Behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/),
+kubeslop can act as each person Access lets through instead, with the Cloudflare Access extension.
+Access adds a token it signed to every request; the extension checks it against your team's keys,
+and the server acts as whoever it names, so your role bindings decide what each of them may do.
+Requests without a good token are refused, the page included, so nothing that gets around Access,
+such as another pod, reaches the cluster.
+
+```yaml
+signIn:
+  enabled: true
+  method: extension
+  extension: nz.laspruca.kubeslop.cloudflare-access
+  host: kubeslop.example.com
+  # Role bindings name cf:you@example.com and cf:admin. Only these groups are acted as.
+  identityPrefix: "cf:"
+  allowedGroups: ["cf:admin"]
+extensions:
+  - id: nz.laspruca.kubeslop.cloudflare-access
+    version: 0.1.0
+    config:
+      teamDomain: your-team.cloudflareaccess.com
+      # The application's Application Audience (AUD) tag.
+      audience: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      # Who may use kubeslop at all, by their token's claims. Without it, everybody Access lets
+      # through; they can still do only what their role bindings allow.
+      claims:
+        custom:
+          groups: admin
+        country: [AU, NZ]
+      # Which claims name who the server acts as: the user, and their groups.
+      identity:
+        user: email
+        group: custom.groups
+```
+
+- **In Cloudflare Zero Trust**, the team domain is in *Settings* (it is also the `iss` of a
+  token), and the AUD tag on the Access application's *Overview*. `claims` nests as the token
+  does (keys can also be paths, as `custom.groups`); groups your identity provider adds as custom
+  OIDC claims are under `custom`. A claim matches when it equals the value or, being a list, holds
+  it; a list of values lets in any of them. Every claim named has to match.
+- **`identity`** says which claims name the user (`email` unless it says otherwise, then
+  `common_name` for service tokens) and their groups. Without `group`, no groups are acted as.
+- **In the cluster**, bind roles to the prefixed names. With the values above, everybody in the
+  `admin` group may do anything, without a binding for each of them:
+
+  ```bash
+  kubectl create clusterrolebinding kubeslop-cf-admin --clusterrole=cluster-admin --group=cf:admin
+  ```
+
+  or, read-only for one person: `--clusterrole=view --user=cf:you@example.com`. Somebody in several
+  groups gets what all of their bindings allow. The chart lets the service account impersonate only
+  the users and groups in `signIn.allowedUsers` and `signIn.allowedGroups` (all of them when
+  empty); groups not named there are left out. With `actAsGroups: false` it may act as no group.
+
+A connection ends when the token it was opened with runs out, and the page connects again with the
+token Access gives it next.
+
 ### Extensions
 
 Extensions add tabs and actions to objects, such as syncing an Argo CD Application, and sources of
@@ -210,7 +269,7 @@ building needs are listed in [`packaging/linux/Dockerfile`](packaging/linux/Dock
 | `app-desktop`, `app-browser` | The two ways to run it |
 | `extension-sdk` | Writes extensions |
 | `extension-store` | Reads stores and installs extensions from them |
-| `extension-argocd`, `extension-gcp` | Argo CD, and usage from Google Cloud Monitoring, published to the store from `extensions/` |
+| `extension-argocd`, `extension-gcp`, `extension-cloudflare-access` | Argo CD, usage from Google Cloud Monitoring, and signing in with Cloudflare Access, published to the store from `extensions/` |
 
 ### Hosting the demo
 

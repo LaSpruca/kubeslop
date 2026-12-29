@@ -7,8 +7,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
-    ClusterInfo, Error, ErrorKind, Extension, HttpRequest, HttpResponse, KubeRequest, Level,
-    MetricsRequest, Target,
+    AuthenticateRequest, ClusterInfo, Error, ErrorKind, Extension, HttpRequest, HttpResponse,
+    KubeRequest, Level, MetricsRequest, Target,
 };
 
 wit_bindgen::generate!({
@@ -57,6 +57,14 @@ impl Guest for Component {
         let request: MetricsRequest = parse(&request).map_err(|error| json(&error))?;
         __kubeslop_extension()
             .metrics(&ImportedHost, &target, &request)
+            .map(|answer| json(&answer))
+            .map_err(|error| json(&error))
+    }
+
+    fn authenticate(request: String) -> Result<String, String> {
+        let request: AuthenticateRequest = parse(&request).map_err(|error| json(&error))?;
+        __kubeslop_extension()
+            .authenticate(&ImportedHost, &request)
             .map(|answer| json(&answer))
             .map_err(|error| json(&error))
     }

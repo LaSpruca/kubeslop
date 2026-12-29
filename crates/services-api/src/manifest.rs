@@ -34,13 +34,18 @@ pub struct Permissions {
     #[serde(default)]
     pub secrets: bool,
     /// The hosts it may make HTTP requests to, such as `monitoring.googleapis.com`. Nothing
-    /// else outside the cluster can be reached.
+    /// else outside the cluster can be reached. `*.example.com` names every host under
+    /// `example.com`, but not `example.com` itself.
     #[serde(default)]
     pub http: Vec<String>,
     /// Credentials kubeslop may add to its HTTP requests, without the extension seeing them:
     /// `google`, for whoever is signed in to Google Cloud for the cluster.
     #[serde(default)]
     pub credentials: Vec<String>,
+    /// Whether a kubeslop server may let it decide who is signed in, and so as whom the server
+    /// acts. Only a server asks, and only of the extension its settings name.
+    #[serde(default)]
+    pub authenticate: bool,
 }
 
 /// Credentials for Google APIs: those of `gke-gcloud-auth-plugin` where kubeconfig signs in
@@ -121,20 +126,33 @@ impl Permissions {
 
     /// Whether it may make HTTP requests to `host`.
     pub fn reaches_host(&self, host: &str) -> bool {
-        self.http.iter().any(|allowed| allowed.eq_ignore_ascii_case(host))
+        let host = host.to_ascii_lowercase();
+        self.http.iter().any(|allowed| {
+            let allowed = allowed.to_ascii_lowercase();
+            match allowed.strip_prefix("*.") {
+                Some(domain) => host
+                    .strip_suffix(domain)
+                    .and_then(|label| label.strip_suffix('.'))
+                    .is_some_and(|label| !label.is_empty()),
+                None => allowed == host,
+            }
+        })
     }
 
     /// Whether kubeslop may sign its HTTP requests with `credentials`.
     pub fn may_use(&self, credentials: &str) -> bool {
-        self.credentials.iter().any(|allowed| allowed == credentials)
+        self.credentials
+            .iter()
+            .any(|allowed| allowed == credentials)
     }
 
     /// Whether it could take over more than it shows: read Secrets, act with somebody's
-    /// credentials outside the cluster, change who may do what, act as somebody else, write
-    /// anything at all, or reach into what runs. A store won't list such an extension unless
-    /// its packages are signed, and installing one is asked about.
+    /// credentials outside the cluster, change who may do what, act as somebody else, decide
+    /// who is signed in, write anything at all, or reach into what runs. A store won't list
+    /// such an extension unless its packages are signed, and installing one is asked about.
     pub fn privileged(&self) -> bool {
         self.secrets
+            || self.authenticate
             || !self.credentials.is_empty()
             || self.kubernetes.iter().any(|rule| {
                 let any_verb = rule.verbs.iter().any(|verb| verb == "*");
@@ -282,6 +300,31 @@ mod tests {
         };
         assert!(signed_in.may_use(GOOGLE));
         assert!(signed_in.privileged());
+    }
+
+    #[test]
+    fn a_wildcard_names_the_hosts_under_a_domain() {
+        let permissions = Permissions {
+            http: vec!["*.cloudflareaccess.com".into()],
+            ..Permissions::default()
+        };
+        assert!(permissions.reaches_host("team.cloudflareaccess.com"));
+        assert!(permissions.reaches_host("Team.CloudflareAccess.com"));
+        assert!(permissions.reaches_host("a.b.cloudflareaccess.com"));
+        assert!(!permissions.reaches_host("cloudflareaccess.com"));
+        assert!(!permissions.reaches_host(".cloudflareaccess.com"));
+        assert!(!permissions.reaches_host("evilcloudflareaccess.com"));
+        assert!(!permissions.reaches_host("cloudflareaccess.com.evil.example"));
+    }
+
+    #[test]
+    fn deciding_who_is_signed_in_is_privileged() {
+        let permissions = Permissions {
+            authenticate: true,
+            ..Permissions::default()
+        };
+        assert!(permissions.privileged());
+        assert!(!Permissions::default().privileged());
     }
 
     #[test]

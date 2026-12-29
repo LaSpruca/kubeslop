@@ -62,6 +62,20 @@ whether it knows where a cluster's usage history is, with whatever it needs to a
 keeps nothing between calls. Its history is asked for before kubeslop looks for a Prometheus. See
 [`gcp/`](gcp), built from [`crates/extension-gcp`](../crates/extension-gcp).
 
+## Signing people in
+
+On a server, an extension can decide who is signed in. One that contributes
+`Contribution::Authenticator` answers `authenticate`: it is handed the headers of each request and
+says who sent it (`Verdict::SignedIn`, with their user and groups and when that runs out), that
+nobody it trusts did (`Unauthenticated`, a 401), or that they may not come in (`Forbidden`, a 403).
+The server then acts as them, through Kubernetes impersonation, so the cluster decides what they may
+do. While it answers, the host offers its settings and `fetch`, but no cluster. What it answers
+with as `keep`, such as signing keys, is handed back as `kept` with the next request.
+
+Only a server asks, only the extension `signIn.extension` names, and only if its manifest says
+`authenticate: true`. See [`cloudflare-access/`](cloudflare-access), built from
+[`crates/extension-cloudflare-access`](../crates/extension-cloudflare-access).
+
 ## The manifest
 
 Every package carries a `kubeslop-extension.yaml`, and kubeslop holds the extension to it:
@@ -80,7 +94,9 @@ permissions:
   secrets: false      # Secrets need saying so, whatever the rules say
   http:               # hosts host.fetch may reach; nothing else outside the cluster
     - api.example.com
+    - "*.example.org" # every host under example.org
   credentials: []     # `google`: sign requests as whoever is signed in to Google Cloud
+  authenticate: false # whether a server may let it decide who is signed in
 limits:
   memory: 32Mi
   timeout: 20s
@@ -89,8 +105,14 @@ limits:
 Discovery (`/api`, `/apis/...`), `/version` and OpenAPI documents can always be read. `*` doesn't
 cover exec, attach, port-forward, proxy or token subresources: those have to be named. Naming one
 makes the extension privileged, as does reading Secrets, signing requests with credentials,
-writing to everything or to RBAC, or impersonating. A privileged extension has to be signed to be
-listed in a store. The metadata server's tokens count as credentials, however they are asked for.
+deciding who is signed in, writing to everything or to RBAC, or impersonating. A privileged
+extension has to be signed to be listed in a store. The metadata server's tokens count as
+credentials, however they are asked for.
+
+## Versions of the interface
+
+The interface is `kubeslop:extension@0.3.0`, in [`wit/`](../crates/extension-sdk/wit). It added
+`authenticate`. kubeslop still loads extensions built against 0.2.0, which can't sign people in.
 
 ## Building and trying it
 

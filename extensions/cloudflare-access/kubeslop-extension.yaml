@@ -1,0 +1,16 @@
+# What the Cloudflare Access extension is, and all it may do. kubeslop holds it to this.
+id: nz.laspruca.kubeslop.cloudflare-access
+name: Cloudflare Access
+version: 0.1.0
+owner: LaSpruca
+description: Signs people in to a kubeslop server with the token Cloudflare Access adds to each request, so that the cluster's role bindings decide what each of them may do.
+permissions:
+  # Decides who is signed in to the server, and so as whom it acts. That makes it privileged,
+  # so its packages are signed. It never reaches the cluster itself.
+  authenticate: true
+  # Fetches the keys Access signs its tokens with, from your team's domain.
+  http:
+    - "*.cloudflareaccess.com"
+limits:
+  memory: 32Mi
+  timeout: 15s

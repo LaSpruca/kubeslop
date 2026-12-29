@@ -51,6 +51,13 @@ impl ExtensionInfo {
             .any(|contribution| matches!(contribution, Contribution::Metrics(_)))
     }
 
+    /// Whether it can decide who is signed in to a server, with its `authenticate`.
+    pub fn authenticates(&self) -> bool {
+        self.contributions
+            .iter()
+            .any(|contribution| matches!(contribution, Contribution::Authenticator(_)))
+    }
+
     /// The pages it adds to each cluster in the sidebar.
     pub fn sidebar_pages(&self) -> impl Iterator<Item = &SidebarPage> {
         self.contributions
@@ -71,6 +78,16 @@ pub enum Contribution {
     SidebarPage(SidebarPage),
     /// Usage history for the charts, answered by the extension's `metrics`.
     Metrics(MetricsContribution),
+    /// Says who is signed in to a kubeslop server, answered by the extension's `authenticate`.
+    /// Only a server asks, only the extension its settings name, and only if the manifest
+    /// allows it.
+    Authenticator(AuthenticatorContribution),
+}
+
+/// Who signs people in, such as `Cloudflare Access`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuthenticatorContribution {
+    pub name: String,
 }
 
 /// Usage history an extension can find for clusters, asked before kubeslop looks for a

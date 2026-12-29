@@ -1,0 +1,5 @@
+# What the store says about it beside its versions, which the release workflow adds.
+name: Cloudflare Access
+description: Signs people in to a kubeslop server with Cloudflare Access, and acts as each of them in the cluster.
+homepage: https://github.com/LaSpruca/kubeslop/tree/main/extensions/cloudflare-access
+keywords: [cloudflare, access, zero trust, sign in, authentication, sso, jwt]

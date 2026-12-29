@@ -1774,6 +1774,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
+ "pem-rfc7468",
  "zeroize",
 ]
 
@@ -4161,6 +4162,18 @@ name = "kubeslop-argocd"
 version = "0.2.0"
 dependencies = [
  "kubeslop-extension",
+]
+
+[[package]]
+name = "kubeslop-cloudflare-access"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "kubeslop-extension",
+ "rand 0.8.8",
+ "rsa",
+ "serde",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -6786,10 +6799,13 @@ dependencies = [
  "kubeslop-extension",
  "log",
  "parking_lot 0.12.5",
+ "rand 0.8.8",
+ "rsa",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "services-api",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-util",

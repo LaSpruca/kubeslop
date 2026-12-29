@@ -15,6 +15,9 @@ enum SignInMode {
     None,
     /// A proxy on the same host signs people in, and the server acts as each of them.
     Proxy,
+    /// An installed extension says who sent each request, such as from the token Cloudflare
+    /// Access adds, and the server acts as each of them.
+    Extension,
 }
 
 /// Serves kubeslop to browsers.
@@ -65,6 +68,11 @@ struct Arguments {
         hide_env_values = true
     )]
     proxy_secret: String,
+
+    /// The extension that signs people in, by id, with `--sign-in extension`. It has to be
+    /// installed, contribute an authenticator, and have a manifest that allows it.
+    #[arg(long, env = "KUBESLOP_AUTHENTICATOR", default_value = "")]
+    authenticator: String,
 
     /// Put before user and group names, where the cluster's own sign-in does the same.
     #[arg(long, env = "KUBESLOP_IDENTITY_PREFIX", default_value = "")]
@@ -123,30 +131,6 @@ async fn main() -> anyhow::Result<()> {
         // Set by the backend, from whether it installs extensions itself.
         install_extensions: false,
     };
-    let sign_in = match arguments.sign_in {
-        SignInMode::None => SignIn::None,
-        SignInMode::Proxy => {
-            ensure!(
-                arguments.listen.ip().is_loopback(),
-                "signing in through a proxy needs a loopback address to listen on"
-            );
-            ensure!(
-                arguments.kubeconfig.is_empty(),
-                "signing in works only for the cluster the server runs in"
-            );
-            ensure!(
-                arguments.proxy_secret.len() >= 16,
-                "signing in through a proxy needs a proxy secret of at least 16 characters"
-            );
-            SignIn::Proxy {
-                secret: arguments.proxy_secret,
-                user: arguments.user_header,
-                groups: arguments.groups_header,
-                prefix: arguments.identity_prefix,
-                allowed_groups: arguments.allowed_groups,
-            }
-        }
-    };
     let mut hosts = arguments.hosts;
     hosts.extend(["localhost", "127.0.0.1", "::1"].map(String::from));
 
@@ -187,6 +171,50 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(reloader.clone().watch(client, namespace, name));
     }
 
+    let sign_in = match arguments.sign_in {
+        SignInMode::None => SignIn::None,
+        SignInMode::Proxy => {
+            ensure!(
+                arguments.listen.ip().is_loopback(),
+                "signing in through a proxy needs a loopback address to listen on"
+            );
+            ensure!(
+                arguments.kubeconfig.is_empty(),
+                "signing in works only for the cluster the server runs in"
+            );
+            ensure!(
+                arguments.proxy_secret.len() >= 16,
+                "signing in through a proxy needs a proxy secret of at least 16 characters"
+            );
+            SignIn::Proxy {
+                secret: arguments.proxy_secret,
+                user: arguments.user_header,
+                groups: arguments.groups_header,
+                prefix: arguments.identity_prefix,
+                allowed_groups: arguments.allowed_groups,
+            }
+        }
+        SignInMode::Extension => {
+            ensure!(
+                arguments.kubeconfig.is_empty(),
+                "signing in works only for the cluster the server runs in"
+            );
+            ensure!(
+                !arguments.authenticator.is_empty(),
+                "signing in with an extension needs --authenticator, the extension's id"
+            );
+            log::info!("{} signs people in", arguments.authenticator);
+            SignIn::Extension {
+                authenticator: services::Authenticator::new(
+                    extensions.clone(),
+                    arguments.authenticator,
+                    Handle::current(),
+                ),
+                prefix: arguments.identity_prefix,
+                allowed_groups: arguments.allowed_groups,
+            }
+        }
+    };
     let runtime = Handle::current();
     let (kubeconfig, cluster_name) = (arguments.kubeconfig, arguments.cluster_name);
     let options = Options {

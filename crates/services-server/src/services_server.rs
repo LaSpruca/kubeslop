@@ -12,15 +12,16 @@ use std::{
 };
 
 use axum::{
-    Router,
-    extract::{State, WebSocketUpgrade},
+    Extension, Router,
+    extract::{Request, State, WebSocketUpgrade},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
-    response::{IntoResponse as _, Response},
+    middleware::{self, Next},
+    response::{Html, IntoResponse as _, Response},
     routing::get,
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD as BASE64};
 use parking_lot::Mutex;
-use services::Identity;
+use services::{Authenticator, Identity, kubeslop_extension::Verdict};
 use services_api::{Services, ServicesHandle};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
@@ -44,6 +45,21 @@ pub enum SignIn {
         /// outright if it names one that isn't allowed, so the others are left out.
         allowed_groups: Vec<String>,
     },
+    /// An installed extension checks every request, such as the token Cloudflare Access signs.
+    /// Whatever it doesn't let in is refused, the page included.
+    Extension {
+        authenticator: Authenticator,
+        prefix: String,
+        allowed_groups: Vec<String>,
+    },
+}
+
+/// Who an extension signed in, and until when, kept with the request.
+#[derive(Clone, Debug)]
+struct SignedIn {
+    identity: Identity,
+    /// Seconds since 1970.
+    expires: Option<i64>,
 }
 
 pub type Connect = dyn Fn(Option<Identity>) -> ServicesHandle + Send + Sync;
@@ -76,19 +92,94 @@ pub fn router(options: Options) -> Router {
         open: Mutex::default(),
         next_session: AtomicU64::new(1),
     };
+    let server = Arc::new(server);
     Router::new()
         .route("/api/connect", get(connect))
-        .route("/healthz", get(|| async { "ok" }))
         .fallback_service(files)
+        // Everything above; health checks come from the cluster, not through the sign-in.
+        .layer(middleware::from_fn_with_state(server.clone(), sign_in))
+        .route("/healthz", get(|| async { "ok" }))
         .layer(header(header::CACHE_CONTROL, "no-cache"))
         .layer(header(header::CONTENT_SECURITY_POLICY, policy))
         .layer(header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .layer(header(header::REFERRER_POLICY, "no-referrer"))
-        .with_state(Arc::new(server))
+        .with_state(server)
+}
+
+/// With an extension signing people in, lets through only the requests it signs somebody in
+/// for, and says why it refused the others on a page of their own.
+async fn sign_in(State(server): State<Arc<Server>>, mut request: Request, next: Next) -> Response {
+    let SignIn::Extension {
+        authenticator,
+        prefix,
+        allowed_groups,
+    } = &server.options.sign_in
+    else {
+        return next.run(request).await;
+    };
+    let headers = request
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))
+        .collect();
+    let path = request.uri().path().to_string();
+    let refuse = |status: StatusCode, reason: &str| {
+        log::info!("refused {path}: {reason}");
+        refusal(status, reason)
+    };
+    let signed_in = match authenticator.authenticate(headers).await {
+        Ok(Verdict::SignedIn {
+            user,
+            groups,
+            expires,
+        }) => match impersonated(&user, groups, prefix, allowed_groups) {
+            Ok(identity) => SignedIn { identity, expires },
+            Err(reason) => return refuse(StatusCode::FORBIDDEN, reason),
+        },
+        Ok(Verdict::Unauthenticated { reason }) => {
+            return refuse(StatusCode::UNAUTHORIZED, &reason);
+        }
+        Ok(Verdict::Forbidden { reason }) => return refuse(StatusCode::FORBIDDEN, &reason),
+        Err(error) => {
+            log::warn!("nobody can sign in: {}", error.message);
+            return refusal(StatusCode::SERVICE_UNAVAILABLE, &error.message);
+        }
+    };
+    request.extensions_mut().insert(signed_in);
+    next.run(request).await
+}
+
+/// A page saying why a request was refused.
+fn refusal(status: StatusCode, reason: &str) -> Response {
+    let title = match status {
+        StatusCode::UNAUTHORIZED => "You aren't signed in",
+        StatusCode::FORBIDDEN => "You can't use kubeslop here",
+        _ => "kubeslop can't sign anybody in right now",
+    };
+    let escaped: String = reason
+        .chars()
+        .map(|c| match c {
+            '<' => "&lt;".to_string(),
+            '>' => "&gt;".to_string(),
+            '&' => "&amp;".to_string(),
+            '"' => "&quot;".to_string(),
+            '\'' => "&#39;".to_string(),
+            c => c.to_string(),
+        })
+        .collect();
+    let page = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>\
+         <style>body{{font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;\
+         padding:0 1rem;line-height:1.5}}</style></head>\
+         <body><h1>{title}</h1><p>{escaped}</p></body></html>"
+    );
+    (status, Html(page)).into_response()
 }
 
 async fn connect(
     State(server): State<Arc<Server>>,
+    signed_in: Option<Extension<SignedIn>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -96,21 +187,38 @@ async fn connect(
         log::warn!("refused a connection: {reason}");
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
-    let identity = match identify(&headers, &server.options.sign_in) {
-        Ok(identity) => identity,
-        Err(reason) => {
-            log::warn!("refused a connection: {reason}");
-            return (StatusCode::UNAUTHORIZED, reason).into_response();
+    let (identity, expires) = match (&server.options.sign_in, signed_in) {
+        (SignIn::Extension { .. }, Some(Extension(signed_in))) => {
+            (Some(signed_in.identity), signed_in.expires)
         }
+        // The layer in front refuses everything it doesn't sign in.
+        (SignIn::Extension { .. }, None) => {
+            return (StatusCode::UNAUTHORIZED, "nobody is signed in").into_response();
+        }
+        (sign_in, _) => match identify(&headers, sign_in) {
+            Ok(identity) => (identity, None),
+            Err(reason) => {
+                log::warn!("refused a connection: {reason}");
+                return (StatusCode::UNAUTHORIZED, reason).into_response();
+            }
+        },
     };
     if let Some(identity) = &identity {
         log::info!("{} connected", identity.user);
     }
+    // What proves who they are runs out: the page connects again with whatever proves it next.
+    let ends = expires.map(|expires| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        tokio::time::Instant::now()
+            + std::time::Duration::from_secs(expires.saturating_sub(now).max(0) as u64)
+    });
     let services = server.services(identity);
     let session = server.next_session.fetch_add(1, Ordering::Relaxed);
     upgrade
         .max_message_size(LARGEST_MESSAGE)
-        .on_upgrade(move |socket| session::run(socket, services, session))
+        .on_upgrade(move |socket| session::run(socket, services, session, ends))
 }
 
 impl Server {
@@ -188,7 +296,11 @@ fn identify(headers: &HeaderMap, sign_in: &SignIn) -> Result<Option<Identity>, &
         allowed_groups,
     } = sign_in
     else {
-        return Ok(None);
+        // Signed in by an extension: the layer in front decided.
+        return match sign_in {
+            SignIn::Extension { .. } => Err("nobody is signed in"),
+            _ => Ok(None),
+        };
     };
     if !is_from_proxy(headers, secret) {
         return Err("the request did not come through the sign-in proxy");
@@ -202,16 +314,35 @@ fn identify(headers: &HeaderMap, sign_in: &SignIn) -> Result<Option<Identity>, &
     if name.is_empty() || users.next().is_some() {
         return Err("nobody is signed in");
     }
-    let name = format!("{prefix}{name}");
-    // These are the cluster's own, such as system:masters, and never come from a sign-in.
-    if name.starts_with("system:") {
-        return Err("that user is reserved");
-    }
-    let mut groups: Vec<String> = headers
+    let groups = headers
         .get_all(groups)
         .iter()
         .filter_map(|groups| groups.to_str().ok())
         .flat_map(|groups| groups.split(','))
+        .map(String::from)
+        .collect();
+    impersonated(name, groups, prefix, allowed_groups).map(Some)
+}
+
+/// Who the server acts as for somebody signed in: their names with the prefix, leaving out the
+/// groups it may not act as.
+fn impersonated(
+    user: &str,
+    groups: Vec<String>,
+    prefix: &str,
+    allowed_groups: &[String],
+) -> Result<Identity, &'static str> {
+    let user = user.trim();
+    if user.is_empty() {
+        return Err("nobody is signed in");
+    }
+    let user = format!("{prefix}{user}");
+    // These are the cluster's own, such as system:masters, and never come from a sign-in.
+    if user.starts_with("system:") {
+        return Err("that user is reserved");
+    }
+    let mut groups: Vec<String> = groups
+        .iter()
         .map(|group| group.trim())
         .filter(|group| !group.is_empty())
         .map(|group| format!("{prefix}{group}"))
@@ -220,7 +351,7 @@ fn identify(headers: &HeaderMap, sign_in: &SignIn) -> Result<Option<Identity>, &
         .collect();
     groups.sort();
     groups.dedup();
-    Ok(Some(Identity { user: name, groups }))
+    Ok(Identity { user, groups })
 }
 
 #[cfg(test)]

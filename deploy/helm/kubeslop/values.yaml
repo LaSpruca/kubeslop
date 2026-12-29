@@ -31,12 +31,21 @@ rbac:
   #   resources: ["*"]
   #   verbs: [get, list, watch]
 
-# With sign-in, an oauth2-proxy in the same pod signs people in, and the server acts as each of
-# them. What they may do is then up to the cluster's own role bindings.
+# With sign-in, the server acts as each person who signs in, so what they may do is up to the
+# cluster's own role bindings. The service account itself may only act as them.
 signIn:
   enabled: false
+  # How people sign in:
+  #   oidc       an oauth2-proxy in the same pod signs them in with your OpenID Connect provider.
+  #   extension  an installed extension says who sent each request, such as from the token
+  #              Cloudflare Access signs. Name it in `extension`, and install it in `extensions`.
+  #              Requests it doesn't sign somebody in for are refused, the page included.
+  method: oidc
+  # With method extension, the extension's id, such as nz.laspruca.kubeslop.cloudflare-access.
+  extension: ""
   # The host people open, such as kubeslop.example.com.
   host: ""
+  # The rest of these, up to identityPrefix, are for method oidc.
   issuerUrl: ""
   # A Secret with the keys client-id, client-secret, cookie-secret (32 random bytes) and
   # proxy-secret (any long random text; it is how the server knows the proxy).
@@ -44,16 +53,21 @@ signIn:
   # Who may sign in at all.
   emailDomains: []
   scope: openid email profile groups
-  # Put before user and group names, to match how your role bindings name them.
+  # Put before user and group names, to match how your role bindings name them, such as "cf:"
+  # for Cloudflare Access: role bindings then name cf:you@example.com and cf:admin.
   identityPrefix: ""
-  # The server may act only as these. Being allowed to act as anybody is as good as being a
-  # cluster administrator, so name them where you can. Empty allows every user and group.
+  # The server may act only as these, prefix included. Being allowed to act as anybody is as good
+  # as being a cluster administrator, so name them where you can. Empty allows every user and
+  # group. Groups not named here are left out of what the server acts as.
   allowedUsers: []
   allowedGroups: []
+  # Whether the server may act as people's groups too. Set it to false when sign-in passes on no
+  # groups, such as Cloudflare Access without identity.group, so that it can't act as any group.
+  actAsGroups: true
   # Only offered to people who are signed in, and only if their own roles permit it.
   allowEdit: true
   allowShell: true
-  # Which header names the user: x-forwarded-email or x-forwarded-user.
+  # With method oidc, which header names the user: x-forwarded-email or x-forwarded-user.
   userHeader: x-forwarded-email
   proxy:
     image: quay.io/oauth2-proxy/oauth2-proxy:v7.13.0
@@ -87,6 +101,22 @@ extensions: []
 #     url: https://argocd.example.com
 # - id: nz.laspruca.kubeslop.gcp
 #   version: 0.1.0
+# # Signs people in with Cloudflare Access, with signIn.method extension.
+# - id: nz.laspruca.kubeslop.cloudflare-access
+#   version: 0.1.0
+#   config:
+#     teamDomain: your-team.cloudflareaccess.com
+#     # The Access application's AUD tag.
+#     audience: 0123456789abcdef...
+#     # Who may use kubeslop at all, by their token's claims; without it, everybody Access lets
+#     # through. A list claim, such as groups, matches when it holds the value.
+#     claims:
+#       custom:
+#         groups: admin
+#     # Which claims name the user and their groups.
+#     identity:
+#       user: email
+#       group: custom.groups
 
 # Where extensions are found. A store's index has to be signed with its key.
 extensionStores:
