@@ -4,11 +4,18 @@
 //! cluster connection of whoever is looking, so the cluster decides what the extension may do
 //! for them. Writes are refused outright where changes are turned off.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use futures::future::BoxFuture;
+use futures::{FutureExt as _, future::BoxFuture};
 
-use kubeslop_extension::{Extension, Host, KubeRequest, Level, Method, Target};
+use kubeslop_extension::{
+    ClusterInfo, Extension, Host, HttpRequest, HttpResponse, KubeRequest, Level, Method,
+    MetricsAnswer, MetricsRequest, Target,
+};
 use serde_json::Value;
 use services_api::{
     ActionResult, CallAnswer, CallKind, ContextId, ErrorKind, ExtensionCall, ExtensionInfo,
@@ -20,7 +27,11 @@ use services_api::{
 };
 use tokio::{runtime::Handle, sync::watch};
 
-use crate::cluster::Cluster;
+use crate::{
+    cluster::Cluster,
+    outbound::{self, Destination},
+    prometheus::{MetricsSource, UsageSource},
+};
 
 /// Something that runs an extension's calls: one compiled in, or one loaded as WebAssembly.
 pub trait Runnable: Send + Sync + 'static {
@@ -41,6 +52,13 @@ pub trait Runnable: Send + Sync + 'static {
         action: &str,
         input: &Value,
     ) -> Result<ActionResult, ServiceError>;
+
+    fn metrics(
+        &self,
+        host: Arc<dyn Host + Send + Sync>,
+        target: &Target,
+        request: &MetricsRequest,
+    ) -> Result<MetricsAnswer, ServiceError>;
 }
 
 /// An extension compiled into kubeslop.
@@ -69,6 +87,15 @@ impl Runnable for Native {
         input: &Value,
     ) -> Result<ActionResult, ServiceError> {
         self.0.invoke(&*host, target, action, input)
+    }
+
+    fn metrics(
+        &self,
+        host: Arc<dyn Host + Send + Sync>,
+        target: &Target,
+        request: &MetricsRequest,
+    ) -> Result<MetricsAnswer, ServiceError> {
+        self.0.metrics(&*host, target, request)
     }
 }
 
@@ -195,17 +222,7 @@ pub async fn call(
     runtime: Handle,
     edit: bool,
 ) -> Result<CallAnswer, ServiceError> {
-    let host = ClusterHost {
-        cluster,
-        runtime: runtime.clone(),
-        edit,
-        config: loaded.config.clone(),
-        extension: loaded.info.id.clone(),
-        permissions: loaded
-            .manifest
-            .as_ref()
-            .map(|manifest| Arc::new(manifest.permissions.clone())),
-    };
+    let host = ClusterHost::new(&loaded, cluster, runtime.clone(), edit);
     let target = Target {
         context: call.context,
         object: call.object,
@@ -236,6 +253,20 @@ pub struct ClusterHost {
 }
 
 impl ClusterHost {
+    pub fn new(loaded: &Loaded, cluster: Arc<Cluster>, runtime: Handle, edit: bool) -> Self {
+        Self {
+            cluster,
+            runtime,
+            edit,
+            config: loaded.config.clone(),
+            extension: loaded.info.id.clone(),
+            permissions: loaded
+                .manifest
+                .as_ref()
+                .map(|manifest| Arc::new(manifest.permissions.clone())),
+        }
+    }
+
     fn context(&self) -> &ContextId {
         &self.cluster.context
     }
@@ -289,6 +320,51 @@ impl Host for ClusterHost {
         };
         log::log!(level, "{}: {message}", self.extension);
     }
+
+    fn cluster(&self) -> ClusterInfo {
+        ClusterInfo {
+            context: self.context().clone(),
+            kubeconfig_names: self.cluster.kubeconfig_names(),
+            in_cluster: self.cluster.in_cluster(),
+        }
+    }
+
+    fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, ServiceError> {
+        let destination = Destination::parse(&request.url)?;
+        if let Some(permissions) = &self.permissions {
+            reachable(permissions, &destination, request.credentials.as_deref())?;
+        }
+        let cluster = self.cluster.clone();
+        self.runtime
+            .block_on(async move { outbound::fetch(&cluster, request).await })
+    }
+}
+
+/// Refuses requests outside the cluster beyond what the manifest allows.
+fn reachable(
+    permissions: &Permissions,
+    destination: &Destination,
+    credentials: Option<&str>,
+) -> Result<(), ServiceError> {
+    let refused = |what: String| {
+        ServiceError::new(
+            ErrorKind::Forbidden,
+            format!("The extension's manifest doesn't let it {what}"),
+        )
+    };
+    if !permissions.reaches_host(&destination.host) {
+        return Err(refused(format!("reach {}", destination.host)));
+    }
+    if let Some(credentials) = credentials
+        && !permissions.may_use(credentials)
+    {
+        return Err(refused(format!("use {credentials} credentials")));
+    }
+    // A token from the metadata server is the pod's credentials, however it is asked for.
+    if destination.is_token() && !permissions.may_use(services_api::GOOGLE) {
+        return Err(refused("ask for Google tokens".into()));
+    }
+    Ok(())
 }
 
 /// What a request does, as RBAC names it.
@@ -379,6 +455,247 @@ fn permitted(permissions: &Permissions, method: Method, path: &str) -> Result<()
     }
 }
 
+/// How long what a metrics extension found in a cluster is trusted, found or not.
+const LOOK_AGAIN: Duration = Duration::from_secs(300);
+/// After an extension's history fails, it isn't asked again for a while: it would fail the
+/// same way.
+const AFTER_FAILING: Duration = Duration::from_secs(600);
+
+/// What each metrics extension found in a cluster, by extension id.
+#[derive(Default)]
+struct Found(tokio::sync::Mutex<HashMap<String, Looked>>);
+
+#[derive(Clone)]
+enum Looked {
+    Found(Instant, Option<kubeslop_extension::UsageSource>),
+    Failed(Instant),
+}
+
+/// The extensions that find usage history, as sources of it, in the order they were loaded.
+pub fn metrics_sources(loaded: &[Loaded], runtime: &Handle) -> Vec<Arc<dyn MetricsSource>> {
+    loaded
+        .iter()
+        .filter(|loaded| loaded.info.has_metrics())
+        .map(|loaded| {
+            Arc::new(ExtensionMetrics {
+                loaded: loaded.clone(),
+                runtime: runtime.clone(),
+            }) as Arc<dyn MetricsSource>
+        })
+        .collect()
+}
+
+/// An extension that finds usage history. It keeps nothing between calls, so what it found is
+/// kept here, with the cluster, and handed back to it.
+#[derive(Clone)]
+struct ExtensionMetrics {
+    loaded: Loaded,
+    runtime: Handle,
+}
+
+impl ExtensionMetrics {
+    /// Asks as nobody in particular: usage history changes nothing, and is read with the
+    /// credentials the manifest names.
+    async fn ask(
+        &self,
+        cluster: &Arc<Cluster>,
+        request: MetricsRequest,
+    ) -> Result<MetricsAnswer, ServiceError> {
+        let host = ClusterHost::new(&self.loaded, cluster.clone(), self.runtime.clone(), false);
+        let target = Target {
+            context: cluster.context.clone(),
+            object: None,
+        };
+        let (runnable, host) = (self.loaded.runnable.clone(), Arc::new(host));
+        self.runtime
+            .spawn_blocking(move || runnable.metrics(host, &target, &request))
+            .await
+            .map_err(|error| ServiceError::new(ErrorKind::Other, error.to_string()))?
+    }
+
+    /// Asks something that needs nothing from the host, such as how to write a query.
+    fn ask_now(&self, request: MetricsRequest) -> Result<MetricsAnswer, ServiceError> {
+        let target = Target {
+            context: "".into(),
+            object: None,
+        };
+        self.loaded
+            .runnable
+            .metrics(Arc::new(Refusing), &target, &request)
+    }
+
+    fn id(&self) -> &str {
+        &self.loaded.info.id
+    }
+}
+
+impl MetricsSource for ExtensionMetrics {
+    fn find<'a>(
+        &'a self,
+        cluster: &'a Arc<Cluster>,
+    ) -> BoxFuture<'a, Option<Arc<dyn UsageSource>>> {
+        async move {
+            let found = cluster.kept::<Found>();
+            // Held while asking, so charts opening together share one question.
+            let mut found = found.0.lock().await;
+            let source = match found.get(self.id()) {
+                Some(Looked::Failed(when)) if when.elapsed() < AFTER_FAILING => return None,
+                Some(Looked::Found(when, source)) if when.elapsed() < LOOK_AGAIN => source.clone(),
+                _ => {
+                    let source = match self.ask(cluster, MetricsRequest::Find).await {
+                        Ok(MetricsAnswer::Found(source)) => source,
+                        Ok(_) => {
+                            log::warn!("{} answered Find with something else", self.id());
+                            None
+                        }
+                        Err(error) => {
+                            log::info!(
+                                "{} can't find usage history for {}: {}",
+                                self.id(),
+                                cluster.context,
+                                error.message
+                            );
+                            None
+                        }
+                    };
+                    found.insert(
+                        self.id().to_string(),
+                        Looked::Found(Instant::now(), source.clone()),
+                    );
+                    source
+                }
+            }?;
+            Some(Arc::new(ExtensionUsage {
+                metrics: self.clone(),
+                source,
+            }) as Arc<dyn UsageSource>)
+        }
+        .boxed()
+    }
+}
+
+/// Where an extension found a cluster's usage history.
+struct ExtensionUsage {
+    metrics: ExtensionMetrics,
+    source: kubeslop_extension::UsageSource,
+}
+
+impl UsageSource for ExtensionUsage {
+    fn name(&self) -> String {
+        self.source.name.clone()
+    }
+
+    fn finest_step(&self) -> i64 {
+        self.source.finest_step.max(1)
+    }
+
+    fn queries(&self, namespace: &str, pods: &str, step: i64) -> (String, String) {
+        let request = MetricsRequest::Queries {
+            source: self.source.source.clone(),
+            namespace: namespace.into(),
+            pods: pods.into(),
+            step,
+        };
+        match self.metrics.ask_now(request) {
+            Ok(MetricsAnswer::Queries { cpu, memory }) => (cpu, memory),
+            answer => {
+                log::warn!("{} can't write usage queries: {answer:?}", self.metrics.id());
+                // Asking with nothing fails, and the source is then left alone a while.
+                (String::new(), String::new())
+            }
+        }
+    }
+
+    fn allotted_queries(&self, namespace: &str, pods: &str) -> [String; 4] {
+        let request = MetricsRequest::Allotted {
+            source: self.source.source.clone(),
+            namespace: namespace.into(),
+            pods: pods.into(),
+        };
+        match self.metrics.ask_now(request) {
+            Ok(MetricsAnswer::Allotted(queries)) => queries,
+            answer => {
+                log::warn!("{} can't write allotted queries: {answer:?}", self.metrics.id());
+                Default::default()
+            }
+        }
+    }
+
+    fn range<'a>(
+        &'a self,
+        cluster: &'a Arc<Cluster>,
+        query_string: &'a str,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        async move {
+            let request = MetricsRequest::Range {
+                source: self.source.source.clone(),
+                query: query_string.into(),
+            };
+            match self.metrics.ask(cluster, request).await? {
+                MetricsAnswer::Range(answer) => Ok(answer),
+                _ => Err(ServiceError::new(
+                    ErrorKind::Invalid,
+                    format!("{} answered a range query with something else", self.metrics.id()),
+                )),
+            }
+        }
+        .boxed()
+    }
+
+    fn failed<'a>(&'a self, cluster: &'a Arc<Cluster>, why: &'a str) -> BoxFuture<'a, ()> {
+        async move {
+            log::info!(
+                "{} can't be used for {}: {why}",
+                self.source.name,
+                cluster.context
+            );
+            let found = cluster.kept::<Found>();
+            found
+                .0
+                .lock()
+                .await
+                .insert(self.metrics.id().to_string(), Looked::Failed(Instant::now()));
+        }
+        .boxed()
+    }
+}
+
+/// A host that reaches nothing: for an extension saying what it is, or writing a query.
+pub(crate) struct Refusing;
+
+impl Host for Refusing {
+    fn kubernetes(&self, _: KubeRequest) -> Result<Value, ServiceError> {
+        Err(refusing())
+    }
+
+    fn config(&self) -> Value {
+        Value::Null
+    }
+
+    fn log(&self, level: Level, message: &str) {
+        log::debug!("from an extension that can't reach anything, at {level:?}: {message}");
+    }
+
+    fn cluster(&self) -> ClusterInfo {
+        ClusterInfo {
+            context: "".into(),
+            kubeconfig_names: Vec::new(),
+            in_cluster: false,
+        }
+    }
+
+    fn fetch(&self, _: HttpRequest) -> Result<HttpResponse, ServiceError> {
+        Err(refusing())
+    }
+}
+
+fn refusing() -> ServiceError {
+    ServiceError::new(
+        ErrorKind::Forbidden,
+        "An extension can't reach anything while it says what it is or writes a query",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use services_api::Rule;
@@ -391,6 +708,32 @@ mod tests {
             resource: resource.into(),
             verb,
         })
+    }
+
+    #[test]
+    fn outside_the_cluster_only_named_hosts_and_credentials_are_used() {
+        let permissions = Permissions {
+            http: vec!["monitoring.googleapis.com".into(), "metadata.google.internal".into()],
+            ..Permissions::default()
+        };
+        let to = |url: &str| Destination::parse(url).unwrap();
+        let monitoring = to("https://monitoring.googleapis.com/v1/projects/a");
+        assert!(reachable(&permissions, &monitoring, None).is_ok());
+        assert!(reachable(&permissions, &to("https://example.com/"), None).is_err());
+        assert!(reachable(&permissions, &monitoring, Some("google")).is_err());
+        let project = to("http://metadata.google.internal/computeMetadata/v1/project/project-id");
+        assert!(reachable(&permissions, &project, None).is_ok());
+        // The metadata server's tokens are credentials, however they are asked for.
+        let token = to(
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+        );
+        assert!(reachable(&permissions, &token, None).is_err());
+        let signing = Permissions {
+            credentials: vec!["google".into()],
+            ..permissions
+        };
+        assert!(reachable(&signing, &monitoring, Some("google")).is_ok());
+        assert!(reachable(&signing, &monitoring, Some("aws")).is_err());
     }
 
     #[test]
@@ -446,6 +789,7 @@ mod tests {
                 verbs: vec!["get".into(), "patch".into()],
             }],
             secrets: false,
+            ..Permissions::default()
         };
         let path = "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/shop";
         assert!(permitted(&permissions, Method::Get, path).is_ok());

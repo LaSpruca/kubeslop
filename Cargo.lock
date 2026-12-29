@@ -289,8 +289,6 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
- "kubeslop-argocd",
- "kubeslop-gcp",
  "kubeslop-store",
  "log",
  "serde_json",
@@ -4177,17 +4175,10 @@ dependencies = [
 
 [[package]]
 name = "kubeslop-gcp"
-version = "0.2.2"
+version = "0.1.0"
 dependencies = [
- "futures",
- "http",
- "kube",
- "log",
+ "kubeslop-extension",
  "serde",
- "serde_json",
- "services",
- "services-api",
- "tokio",
 ]
 
 [[package]]
@@ -6828,8 +6819,6 @@ dependencies = [
  "env_logger",
  "futures",
  "kube",
- "kubeslop-argocd",
- "kubeslop-gcp",
  "kubeslop-store",
  "log",
  "parking_lot 0.12.5",

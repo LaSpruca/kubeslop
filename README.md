@@ -15,10 +15,11 @@ A Kubernetes client for your desktop or your browser. It is written in Rust with
 - Opens shells in containers and on nodes, using [Ghostty](https://ghostty.org)'s terminal core.
   A node's shell comes from a short-lived privileged pod in `kube-system`; if the cluster can't
   pull `busybox`, set `node_shell_image` in the settings file to an image that has `nsenter`.
-- Charts CPU and memory against requests and limits. On GKE the charts reach back through
-  Google Cloud Monitoring, signed in the way the context's `gke-gcloud-auth-plugin` is (or, in a
-  pod, as the node's service account), which needs the Monitoring Viewer role. Elsewhere, if the
-  cluster runs Prometheus, they reach back a week; kubeslop finds it through the API server, and
+- Charts CPU and memory against requests and limits. On GKE, with the Google Cloud Monitoring
+  extension installed, the charts reach back through Cloud Monitoring, signed in the way the
+  context's `gke-gcloud-auth-plugin` is (or, in a pod, as the node's service account), which
+  needs the Monitoring Viewer role. Elsewhere, if the cluster runs Prometheus, they reach back a
+  week; kubeslop finds it through the API server, and
   you can name it per context as `"prometheus": "namespace/service:port"` in the settings file,
   or `"off"` for neither. Without them, the metrics server's readings are recorded while you
   watch.
@@ -158,19 +159,25 @@ allowWithoutSignIn: true
 
 ### Extensions
 
-Extensions add tabs and actions to objects, such as syncing an Argo CD Application. They come from
-[stores](https://github.com/LaSpruca/kubeslop-extensions). On the desktop, install them from the
-**Extensions** page. A server installs only what its values list:
+Extensions add tabs and actions to objects, such as syncing an Argo CD Application, and sources of
+usage history, such as Google Cloud Monitoring. They come from
+[stores](https://github.com/LaSpruca/kubeslop-extensions). Helm releases are shown by an extension
+too: it is built in and installed unless you take it away. On the desktop, install and uninstall
+them from the **Extensions** page. A server installs only what its values list:
 
 ```yaml
+builtinExtensions:
+  nz.laspruca.kubeslop.helm: {}   # the default; set it to null to take Helm away
 extensions:
   - id: nz.laspruca.kubeslop.argocd
     version: 0.1.0
     config:
       url: https://argocd.example.com
+  - id: nz.laspruca.kubeslop.gcp
+    version: 0.1.0
 ```
 
-The chart turns the list into a ConfigMap that the server watches, so a `helm upgrade` applies in
+The chart turns the lists into a ConfigMap that the server watches, so a `helm upgrade` applies in
 seconds without restarting it. Pulled packages are kept on a volume. Each extension acts as
 whoever is looking, and its manifest limits that further, so an extension can never do more than
 the person using it. To write one, see [`extensions/`](extensions/README.md).
@@ -203,7 +210,7 @@ building needs are listed in [`packaging/linux/Dockerfile`](packaging/linux/Dock
 | `app-desktop`, `app-browser` | The two ways to run it |
 | `extension-sdk` | Writes extensions |
 | `extension-store` | Reads stores and installs extensions from them |
-| `extension-argocd`, `extension-gcp` | Argo CD, and usage from Google Cloud Monitoring |
+| `extension-argocd`, `extension-gcp` | Argo CD, and usage from Google Cloud Monitoring, published to the store from `extensions/` |
 
 ### Hosting the demo
 

@@ -111,6 +111,10 @@ impl IndexEntry {
     }
 }
 
+/// The store built-in extensions are listed under: they come with kubeslop, and installing one
+/// only turns it back on.
+pub const BUILT_IN: &str = "built-in";
+
 /// An extension as the interface lists it: from a store, and whether it is installed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +127,39 @@ pub struct Listing {
 }
 
 impl Listing {
+    /// One built into kubeslop, as the interface lists it beside the stores'.
+    pub fn built_in(info: &crate::ExtensionInfo, installed: bool) -> Self {
+        Self {
+            store: BUILT_IN.into(),
+            entry: IndexEntry {
+                id: info.id.clone(),
+                name: info.name.clone(),
+                owner: "kubeslop".into(),
+                description: "Comes with kubeslop.".into(),
+                homepage: String::new(),
+                keywords: Vec::new(),
+                detect: Vec::new(),
+                public_key: None,
+                versions: vec![IndexVersion {
+                    version: info.version.clone(),
+                    package: String::new(),
+                    signature: None,
+                    manifest: crate::Manifest {
+                        id: info.id.clone(),
+                        name: info.name.clone(),
+                        version: info.version.clone(),
+                        ..crate::Manifest::default()
+                    },
+                }],
+            },
+            installed: installed.then(|| info.version.clone()),
+        }
+    }
+
+    pub fn is_built_in(&self) -> bool {
+        self.store == BUILT_IN
+    }
+
     pub fn privileged(&self) -> bool {
         self.entry
             .latest()
@@ -146,6 +183,9 @@ pub enum Installed {
 
 /// The `extensions:` entry of the Helm chart's values for an extension.
 pub fn values_snippet(id: &str, version: &str, store: &str) -> String {
+    if store == BUILT_IN {
+        return format!("builtinExtensions:\n  {id}: {{}}\n");
+    }
     let store = match store {
         "kubeslop" => String::new(),
         store => format!("\n    store: {store}"),

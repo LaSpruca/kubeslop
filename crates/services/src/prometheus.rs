@@ -30,7 +30,7 @@ const POINTS: i64 = 240;
 /// Somewhere usage history might be, looked for in each cluster.
 pub trait MetricsSource: Send + Sync + 'static {
     /// Where to ask in `cluster`, if this source knows of somewhere.
-    fn find<'a>(&'a self, cluster: &'a Cluster) -> BoxFuture<'a, Option<Arc<dyn UsageSource>>>;
+    fn find<'a>(&'a self, cluster: &'a Arc<Cluster>) -> BoxFuture<'a, Option<Arc<dyn UsageSource>>>;
 }
 
 /// Somewhere usage history can be asked for, with PromQL.
@@ -51,12 +51,12 @@ pub trait UsageSource: Send + Sync + 'static {
     /// Answers a range query, given as `query=…&start=…&end=…&step=…`.
     fn range<'a>(
         &'a self,
-        cluster: &'a Cluster,
+        cluster: &'a Arc<Cluster>,
         query_string: &'a str,
     ) -> BoxFuture<'a, Result<Value, ServiceError>>;
 
     /// Hears that the first question asked failed, so the source can stay quiet for a while.
-    fn failed<'a>(&'a self, _cluster: &'a Cluster, _why: &'a str) -> BoxFuture<'a, ()> {
+    fn failed<'a>(&'a self, _cluster: &'a Arc<Cluster>, _why: &'a str) -> BoxFuture<'a, ()> {
         async {}.boxed()
     }
 }
@@ -123,7 +123,7 @@ impl UsageSource for Prometheus {
 
     fn range<'a>(
         &'a self,
-        cluster: &'a Cluster,
+        cluster: &'a Arc<Cluster>,
         query_string: &'a str,
     ) -> BoxFuture<'a, Result<Value, ServiceError>> {
         let path = self.path(&format!("query_range?{query_string}"));
@@ -161,7 +161,7 @@ impl Prometheus {
 pub struct FindPrometheus;
 
 impl MetricsSource for FindPrometheus {
-    fn find<'a>(&'a self, cluster: &'a Cluster) -> BoxFuture<'a, Option<Arc<dyn UsageSource>>> {
+    fn find<'a>(&'a self, cluster: &'a Arc<Cluster>) -> BoxFuture<'a, Option<Arc<dyn UsageSource>>> {
         async move {
             let found = find(cluster).await?;
             Some(Arc::new(found) as Arc<dyn UsageSource>)
@@ -173,7 +173,7 @@ impl MetricsSource for FindPrometheus {
 /// Where to ask for usage history, in order: the Prometheus named, alone; or else what each
 /// source finds, in the order they are given. Nothing when the name is `off`.
 pub async fn sources(
-    cluster: &Cluster,
+    cluster: &Arc<Cluster>,
     named: Option<&str>,
     known: &[Arc<dyn MetricsSource>],
 ) -> Vec<Arc<dyn UsageSource>> {
@@ -291,7 +291,7 @@ fn candidate(service: &Value) -> Option<(u8, Prometheus)> {
 /// Sends usage from Prometheus until nobody listens. Answers `false` straight away, having sent
 /// nothing, when Prometheus has no usage for the object, so it can be measured another way.
 pub async fn follow(
-    cluster: &Cluster,
+    cluster: &Arc<Cluster>,
     source: &dyn UsageSource,
     object: &ObjectRef,
     range: i64,
@@ -327,7 +327,7 @@ pub async fn follow(
 }
 
 async fn usage(
-    cluster: &Cluster,
+    cluster: &Arc<Cluster>,
     source: &dyn UsageSource,
     object: &ObjectRef,
     range: i64,
@@ -406,15 +406,7 @@ fn pods_pattern(kind: &KindId, name: &str, pods: &[&str]) -> Option<String> {
     Some(pattern)
 }
 
-/// The sum of `set` over `containers`, which it is part of, where every one of them has it; -1
-/// where some don't, as then there is no total; and nothing where nothing is known. Zero counts as
-/// left out, which is how GKE may report a limit that isn't set.
-pub fn allotted(set: &str, containers: &str) -> String {
-    let set = format!("({set} > 0)");
-    format!(
-        "(sum({set}) and (count({set}) == count({containers}))) or (count({containers}) * 0 - 1)"
-    )
-}
+pub use kubeslop_extension::allotted;
 
 /// A name as it matches itself in a PromQL regular expression. Names hold only letters, digits,
 /// `-` and `.`, and the dot needs escaping twice: once for the string and once for the pattern.

@@ -2344,7 +2344,9 @@ fn extensions_are_installed_from_the_store_page(cx: &mut TestAppContext) {
     );
     let argocd = cx.update(|_, cx| {
         let listings = page.read(cx).listings();
-        assert_eq!(listings.len(), 2);
+        // Helm, built in, and the store's two.
+        assert_eq!(listings.len(), 3);
+        assert!(listings[0].is_built_in() && listings[0].installed.is_some());
         listings
             .iter()
             .find(|listing| listing.entry.name == "Argo CD")
@@ -2398,7 +2400,14 @@ fn a_server_says_what_to_add_to_its_values(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(Shell::new);
     settle(cx);
     let page = extensions_page(cx);
-    let argocd = cx.update(|_, cx| page.read(cx).listings()[0].clone());
+    let argocd = cx.update(|_, cx| {
+        page.read(cx)
+            .listings()
+            .iter()
+            .find(|listing| listing.entry.id == "nz.laspruca.kubeslop.argocd")
+            .cloned()
+            .unwrap()
+    });
     page.update_in(cx, |page, window, cx| page.install(&argocd, window, cx));
     settle(cx);
     let snippet = cx

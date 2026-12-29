@@ -415,6 +415,7 @@ mod tests {
                     verbs: vec![if privileged { "*" } else { "get" }.into()],
                 }],
                 secrets: false,
+                ..Permissions::default()
             },
             ..Manifest::default()
         }

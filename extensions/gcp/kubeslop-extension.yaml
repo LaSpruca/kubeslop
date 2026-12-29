@@ -1,0 +1,18 @@
+# What the Google Cloud Monitoring extension is, and all it may do. kubeslop holds it to this.
+id: nz.laspruca.kubeslop.gcp
+name: Google Cloud Monitoring
+version: 0.1.0
+owner: LaSpruca
+description: Usage history for GKE clusters, from Google Cloud Monitoring.
+permissions:
+  # Asks Cloud Monitoring for usage, and in a cluster asks the metadata server where it is.
+  http:
+    - monitoring.googleapis.com
+    - metadata.google.internal
+  # Signs its requests to Cloud Monitoring as whoever is signed in to Google for the cluster:
+  # gke-gcloud-auth-plugin's sign-in on the desktop, the pod's service account in a cluster.
+  # That makes it privileged, so its packages are signed.
+  credentials: [google]
+limits:
+  memory: 32Mi
+  timeout: 30s

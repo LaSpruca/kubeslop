@@ -7,6 +7,7 @@ mod forwards;
 mod helm;
 mod json_path;
 mod node_shell;
+mod outbound;
 mod project;
 pub mod prometheus;
 mod streams;
@@ -43,6 +44,7 @@ use tokio::{
 use cluster::Source;
 pub use cluster::{Cluster, HOST_PATH, connect, error};
 pub use extensions::{Extensions, Loaded};
+pub use helm::Helm;
 use forwards::Forwards;
 pub use kubeslop_extension;
 pub use prometheus::{MetricsSource, UsageSource};
@@ -163,6 +165,15 @@ impl KubeServices {
 
     pub fn extensions(&self) -> &Extensions {
         &self.extensions
+    }
+
+    /// Whether Helm releases are shown: Helm is an extension, built in and installed unless
+    /// it was taken away.
+    fn helm(&self) -> bool {
+        self.extensions
+            .current()
+            .iter()
+            .any(|loaded| loaded.info.id == services_api::HELM_EXTENSION)
     }
 
     /// Adds files to read from, after checking that they can be.
@@ -406,11 +417,19 @@ impl KubeServices {
             }
             Request::Discover { context } => {
                 let mut kinds = self.cluster(&context)?.discover().await?.to_vec();
-                // Helm keeps its releases in Secrets.
+                // Helm keeps its releases in Secrets. Listed whether or not the Helm extension
+                // is loaded, so the interface can show them as soon as it is.
                 if kinds.iter().any(|kind| kind.id.is("", "secrets")) {
                     kinds.push(helm::kind());
                 }
                 Ok(Response::Kinds(kinds))
+            }
+            Request::HelmRollback { .. }
+            | Request::HelmUninstall { .. }
+            | Request::HelmRelease { .. }
+                if !self.helm() =>
+            {
+                Err(no_helm())
             }
             Request::HelmRollback { object, revision } => {
                 let cluster = self.cluster(&object.context)?;
@@ -823,6 +842,9 @@ impl Services for KubeServices {
             Topic::Connection { .. } => self.stream_latest(cluster, |cluster, events| async move {
                 cluster.monitor(events).await
             }),
+            Topic::Resources(query) if query.kind.is_helm_release() && !self.helm() => {
+                Box::pin(futures::stream::iter([Event::Failed(no_helm())]))
+            }
             Topic::Resources(query) if query.kind.is_helm_release() => self
                 .stream_latest(cluster, move |cluster, events| {
                     helm::releases(cluster, query.clone(), events)
@@ -844,9 +866,17 @@ impl Services for KubeServices {
                 range,
                 prometheus,
             } => {
-                let known = self.metrics_sources.clone();
+                let (built_in, extensions) =
+                    (self.metrics_sources.clone(), self.extensions.clone());
+                let runtime = self.runtime.clone();
                 self.stream_latest(cluster, move |cluster, events| {
-                    let known = known.clone();
+                    // Extensions first: they know where a cluster keeps its history, where
+                    // looking for a Prometheus only guesses.
+                    let known: Arc<[Arc<dyn MetricsSource>]> =
+                        extensions::metrics_sources(&extensions.current(), &runtime)
+                            .into_iter()
+                            .chain(built_in.iter().cloned())
+                            .collect();
                     streams::metrics(
                         cluster,
                         object.clone(),
@@ -920,6 +950,13 @@ impl<T> Stream for Subscription<T> {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         self.events.poll_recv(cx)
     }
+}
+
+fn no_helm() -> ServiceError {
+    ServiceError::new(
+        ErrorKind::Unsupported,
+        "The Helm extension isn't installed here",
+    )
 }
 
 fn no_stores() -> ServiceError {

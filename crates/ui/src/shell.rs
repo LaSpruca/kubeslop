@@ -128,11 +128,17 @@ pub fn open_window(cx: &mut App) -> gpui::Task<anyhow::Result<WindowHandle<Shell
 
 /// Every kind any selected cluster serves.
 pub fn kinds(cx: &App) -> Vec<Kind> {
-    let contexts = AppState::get(cx).contexts.read(cx);
+    let state = AppState::get(cx);
+    let contexts = state.contexts.read(cx);
+    // Helm's releases are shown by the Helm extension, which can be taken away.
+    let helm = state.extensions.read(cx).has(services_api::HELM_EXTENSION);
     let mut kinds: Vec<Kind> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for id in contexts.selected(cx) {
         for kind in contexts.kinds(&id).iter() {
+            if kind.id.is_helm_release() && !helm {
+                continue;
+            }
             if seen.insert((kind.id.group.clone(), kind.id.plural.clone())) {
                 kinds.push(kind.clone());
             }

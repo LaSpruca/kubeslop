@@ -1,11 +1,15 @@
 {{- /*
-The extensions to install, one key each, named by id. The server watches this ConfigMap and
-loads what it lists without restarting, so a `helm upgrade` that changes `extensions` applies
-in seconds.
+The extensions to install, one key each, named by id: those built into the server, then those
+from the stores. The server watches this ConfigMap and loads what it lists without restarting,
+so a `helm upgrade` that changes them applies in seconds. A built-in extension it doesn't list
+isn't loaded.
 */}}
 {{- range .Values.extensions }}
 {{- if not (regexMatch "^[a-z0-9-]+(\\.[a-z0-9-]+)+$" (required "every extension needs an id" .id)) }}
 {{- fail (printf "%q isn't an extension id: write it as reverse DNS, such as nz.example.hello" .id) }}
+{{- end }}
+{{- if hasKey ($.Values.builtinExtensions | default dict) .id }}
+{{- fail (printf "%s is built in: give its config in builtinExtensions, not extensions" .id) }}
 {{- end }}
 {{- end }}
 apiVersion: v1
@@ -14,6 +18,10 @@ metadata:
   name: {{ include "kubeslop.name" . }}-extensions
   labels: {{- include "kubeslop.labels" . | nindent 4 }}
 data:
+  {{- range $id, $config := .Values.builtinExtensions }}
+  {{ $id }}: |
+    {{- dict "version" "builtin" "config" ($config | default dict) | toYaml | nindent 4 }}
+  {{- end }}
   {{- range .Values.extensions }}
   {{ .id }}: |
     {{- dict "version" (required (printf "%s needs a version" .id) .version | toString) "store" (.store | default "kubeslop") "config" (.config | default dict) | toYaml | nindent 4 }}

@@ -7,7 +7,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use kubeslop_extension::{Host, KubeRequest, Level, Method, Target};
+use kubeslop_extension::{
+    ClusterInfo, GOOGLE, Host, HttpRequest, HttpResponse, KubeRequest, Level, MetricsAnswer,
+    MetricsRequest, Method, Target,
+};
 use serde_json::{Value, json};
 use services::{
     Loaded,
@@ -18,14 +21,19 @@ use services_api::{ErrorKind, KindId, ObjectRef, ServiceError, UiNode};
 const MANIFEST: &str = include_str!("../../../extensions/argocd/kubeslop-extension.yaml");
 
 fn component() -> Option<Vec<u8>> {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/extensions/argocd.wasm");
+    built("argocd")
+}
+
+fn built(name: &str) -> Option<Vec<u8>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../target/extensions/{name}.wasm"));
     std::fs::read(path).ok()
 }
 
 #[derive(Default)]
 struct Fake {
     requests: Mutex<Vec<KubeRequest>>,
+    fetched: Mutex<Vec<HttpRequest>>,
 }
 
 impl Host for Fake {
@@ -49,6 +57,23 @@ impl Host for Fake {
     }
 
     fn log(&self, _: Level, _: &str) {}
+
+    fn cluster(&self) -> ClusterInfo {
+        ClusterInfo {
+            context: "gke_acme_us-west2_main".into(),
+            kubeconfig_names: vec!["gke_acme_us-west2_main".into()],
+            in_cluster: false,
+        }
+    }
+
+    fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, ServiceError> {
+        self.fetched.lock().unwrap().push(request);
+        Ok(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: r#"{"status":"success","data":{"resultType":"matrix","result":[]}}"#.into(),
+        })
+    }
 }
 
 fn target() -> Target {
@@ -137,6 +162,56 @@ fn a_directory_of_packages_is_loaded_with_their_settings() {
     );
     assert_eq!(loaded[0].config, json!({ "url": "https://cd" }));
     assert!(loaded[0].manifest.is_some());
+}
+
+#[test]
+#[ignore = "needs script/build-extension gcp"]
+fn the_cloud_monitoring_component_finds_and_asks_through_the_host() {
+    let bytes = built("gcp").expect("run script/build-extension gcp first");
+    let extension = Arc::new(WasmExtension::load(&bytes, Limits::default()).unwrap());
+    let loaded = Loaded::shared(extension, Value::Null);
+    assert!(loaded.info.has_metrics());
+    let host = Arc::new(Fake::default());
+    let cluster = Target {
+        context: "gke_acme_us-west2_main".into(),
+        object: None,
+    };
+    let MetricsAnswer::Found(Some(found)) = loaded
+        .runnable
+        .metrics(host.clone(), &cluster, &MetricsRequest::Find)
+        .unwrap()
+    else {
+        panic!("a GKE cluster is found by its name");
+    };
+    let queries = loaded
+        .runnable
+        .metrics(
+            host.clone(),
+            &cluster,
+            &MetricsRequest::Queries {
+                source: found.source.clone(),
+                namespace: "shop".into(),
+                pods: "web-.*".into(),
+                step: 60,
+            },
+        )
+        .unwrap();
+    assert!(matches!(queries, MetricsAnswer::Queries { cpu, .. } if cpu.contains("project_id=\"acme\"")));
+    let range = loaded
+        .runnable
+        .metrics(
+            host.clone(),
+            &cluster,
+            &MetricsRequest::Range {
+                source: found.source,
+                query: "query=up".into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(range, MetricsAnswer::Range(answer) if answer["status"] == "success"));
+    let fetched = host.fetched.lock().unwrap();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].credentials.as_deref(), Some(GOOGLE));
 }
 
 #[test]

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 pub use serde_json::{self, Value, json};
 pub use services_api::{
     ActionResult, Button, ContextId, Contribution, ErrorKind, ExtensionInfo, Field, FieldKind,
-    KindId, KindMatch, ObjectAction, ObjectRef, ObjectTab, ServiceError as Error, SidebarPage,
-    Tone, UiNode,
+    GOOGLE, KindId, KindMatch, MetricsContribution, ObjectAction, ObjectRef, ObjectTab,
+    ServiceError as Error, SidebarPage, Tone, UiNode,
 };
 
 /// What a call is about: a cluster, and for tabs and actions an object in it.
@@ -55,6 +55,21 @@ pub trait Extension: Send + Sync + 'static {
         action: &str,
         input: &Value,
     ) -> Result<ActionResult, Error>;
+
+    /// Answers for usage history, for an extension that contributes
+    /// [`Contribution::Metrics`]. The target is the cluster, with no object.
+    fn metrics(
+        &self,
+        host: &dyn Host,
+        target: &Target,
+        request: &MetricsRequest,
+    ) -> Result<MetricsAnswer, Error> {
+        let _ = (host, target, request);
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "This extension has no usage history",
+        ))
+    }
 }
 
 /// What an extension may ask of kubeslop. Every call to the cluster is made as the person
@@ -64,6 +79,139 @@ pub trait Host {
     /// The extension's settings, as whoever installed it wrote them.
     fn config(&self) -> Value;
     fn log(&self, level: Level, message: &str);
+    /// The cluster the call is about.
+    fn cluster(&self) -> ClusterInfo;
+    /// An HTTP request to one of the hosts the manifest names, signed with credentials it
+    /// names if the request asks.
+    fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, Error>;
+}
+
+/// The cluster a call is about.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterInfo {
+    pub context: ContextId,
+    /// The names kubeconfig gives the context and its cluster, such as
+    /// `gke_PROJECT_LOCATION_CLUSTER`. Empty in a cluster.
+    #[serde(default)]
+    pub kubeconfig_names: Vec<String>,
+    /// Whether kubeslop runs inside the cluster, as its server does.
+    #[serde(default)]
+    pub in_cluster: bool,
+}
+
+/// A request to somewhere outside the cluster.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRequest {
+    pub method: Method,
+    /// `https://…`, or `http://…`.
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Credentials kubeslop signs the request with, such as [`GOOGLE`]. The extension never
+    /// sees them.
+    #[serde(default)]
+    pub credentials: Option<String>,
+}
+
+impl HttpRequest {
+    pub fn get(url: impl Into<String>) -> Self {
+        Self {
+            method: Method::Get,
+            url: url.into(),
+            headers: Vec::new(),
+            body: None,
+            credentials: None,
+        }
+    }
+
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn signed_with(mut self, credentials: impl Into<String>) -> Self {
+        self.credentials = Some(credentials.into());
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpResponse {
+    pub status: u16,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// As text; bytes that aren't UTF-8 are replaced.
+    #[serde(default)]
+    pub body: String,
+}
+
+impl HttpResponse {
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+/// A question about usage history. `source` is what the extension answered `Find` with, handed
+/// back, since an extension keeps nothing between calls.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum MetricsRequest {
+    /// Whether the extension knows where the cluster's history is.
+    Find,
+    /// CPU and memory used by the containers of the pods in `namespace` matching `pods`, a
+    /// regular expression, as PromQL.
+    Queries {
+        source: Value,
+        namespace: String,
+        pods: String,
+        /// Seconds between points.
+        step: i64,
+    },
+    /// The CPU requests and limits, then the memory ones, of running containers, as PromQL.
+    Allotted {
+        source: Value,
+        namespace: String,
+        pods: String,
+    },
+    /// Answers a range query, given as `query=…&start=…&end=…&step=…`, as Prometheus does.
+    Range { source: Value, query: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MetricsAnswer {
+    Found(Option<UsageSource>),
+    Queries { cpu: String, memory: String },
+    Allotted([String; 4]),
+    Range(Value),
+}
+
+/// Where a cluster's usage history is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSource {
+    /// How the charts say where usage came from.
+    pub name: String,
+    /// The fewest seconds between points.
+    pub finest_step: i64,
+    /// Whatever the extension needs to ask again, handed back with each request.
+    #[serde(default)]
+    pub source: Value,
+}
+
+/// The sum of `set` over `containers`, which it is part of, where every one of them has it; -1
+/// where some don't, as then there is no total; and nothing where nothing is known. Zero counts
+/// as left out, which is how GKE may report a limit that isn't set.
+pub fn allotted(set: &str, containers: &str) -> String {
+    let set = format!("({set} > 0)");
+    format!(
+        "(sum({set}) and (count({set}) == count({containers}))) or (count({containers}) * 0 - 1)"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

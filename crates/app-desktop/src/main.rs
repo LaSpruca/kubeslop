@@ -184,17 +184,16 @@ fn main() -> anyhow::Result<()> {
                 let settings = settings_path();
                 let files = kubeconfigs(settings.as_deref());
                 let extensions = services::Extensions::default();
+                // Helm, unless it is taken away. Everything else comes from the stores.
                 let built_in = vec![services::Loaded::new(
-                    kubeslop_argocd::ArgoCd,
-                    serde_json::json!({ "url": std::env::var("KUBESLOP_ARGOCD_URL").ok() }),
+                    services::Helm,
+                    serde_json::Value::Null,
                 )];
-                let installed = extensions_path(settings.as_deref())
+                let development = extensions_path(settings.as_deref())
                     .filter(|directory| directory.is_dir())
                     .map(|directory| services::wasm::load_directory(&directory, Default::default()))
                     .unwrap_or_default();
-                let built_in = services::extensions::merge(built_in, installed);
                 let mut services = KubeServices::from_kubeconfig(files, handle.clone())
-                    .with_metrics_source(kubeslop_gcp::CloudMonitoring)
                     .with_extensions(extensions.clone());
                 let stores = kubeslop_store::Stores::new(vec![
                     services_api::store::StoreSource::default_store(),
@@ -211,6 +210,7 @@ fn main() -> anyhow::Result<()> {
                             directory.join("extensions.json"),
                             extensions,
                             built_in,
+                            development,
                         );
                         handle.spawn({
                             let installer = installer.clone();
@@ -220,9 +220,11 @@ fn main() -> anyhow::Result<()> {
                     }
                     (Err(error), _) => {
                         log::warn!("extension stores can't be used: {}", error.message);
-                        extensions.set(built_in);
+                        extensions.set(services::extensions::merge(built_in, development));
                     }
-                    (_, None) => extensions.set(built_in),
+                    (_, None) => {
+                        extensions.set(services::extensions::merge(built_in, development))
+                    }
                 }
                 (
                     Arc::new(services.clone()),

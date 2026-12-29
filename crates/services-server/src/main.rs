@@ -3,7 +3,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use anyhow::{Context as _, ensure};
 use axum::http::HeaderName;
 use clap::{Parser, ValueEnum};
-use serde_json::json;
+use serde_json::Value;
 use services::{Extensions, KubeServices, Loaded};
 use services_api::Capabilities;
 use services_server::{Options, SignIn, router};
@@ -104,10 +104,6 @@ struct Arguments {
     /// kubeslop store.
     #[arg(long, env = "KUBESLOP_EXTENSION_STORES")]
     extension_stores: Option<String>,
-
-    /// Where Argo CD's own interface is, for links from Applications to it.
-    #[arg(long, env = "KUBESLOP_ARGOCD_URL")]
-    argocd_url: Option<String>,
 }
 
 #[tokio::main]
@@ -156,11 +152,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Shared by everybody signed in, so a change to them reaches every session.
     let extensions = Extensions::default();
-    let built_in = vec![Loaded::new(
-        kubeslop_argocd::ArgoCd,
-        json!({ "url": arguments.argocd_url }),
-    )];
-    let installed = match &arguments.extensions_dir {
+    // Helm, unless the ConfigMap leaves it out. Everything else comes from the stores.
+    let built_in = vec![Loaded::new(services::Helm, Value::Null)];
+    let development = match &arguments.extensions_dir {
         Some(directory) => {
             let directory = directory.clone();
             tokio::task::spawn_blocking(move || {
@@ -170,7 +164,6 @@ async fn main() -> anyhow::Result<()> {
         }
         None => Vec::new(),
     };
-    let built_in = services::extensions::merge(built_in, installed);
     let sources = match &arguments.extension_stores {
         Some(text) => serde_json::from_str(text).context("reading KUBESLOP_EXTENSION_STORES")?,
         None => vec![services_api::store::StoreSource::default_store()],
@@ -183,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
         kubeslop_store::Cache::new(arguments.extensions_cache.clone()),
         extensions.clone(),
         built_in,
+        development,
     );
     if let Some(name) = arguments.extensions_configmap.clone() {
         let client = kube::Client::try_default()
@@ -208,7 +202,6 @@ async fn main() -> anyhow::Result<()> {
             };
             Arc::new(
                 services
-                    .with_metrics_source(kubeslop_gcp::CloudMonitoring)
                     .with_extensions(extensions.clone())
                     .with_manager(reloader.clone()),
             )

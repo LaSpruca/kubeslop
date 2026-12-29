@@ -17,7 +17,7 @@ use futures::{Stream, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 
 pub use extension::*;
-pub use manifest::{Manifest, ManifestLimits, Permissions, Rule};
+pub use manifest::{GOOGLE, Manifest, ManifestLimits, Permissions, Rule};
 pub use model::*;
 
 /// Dropping the stream cancels the subscription.

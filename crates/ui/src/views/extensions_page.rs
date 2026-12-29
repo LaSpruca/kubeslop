@@ -288,22 +288,28 @@ impl ExtensionsPage {
                     .text_size(px(12.))
                     .text_color(theme::muted())
                     .copy_menu(SharedString::from(entry.id.clone()))
-                    .child(format!(
-                        "{} · by {} · from {}",
-                        entry.id, entry.owner, listing.store
-                    )),
+                    .child(match listing.is_built_in() {
+                        true => format!("{} · comes with kubeslop", entry.id),
+                        false => format!(
+                            "{} · by {} · from {}",
+                            entry.id, entry.owner, listing.store
+                        ),
+                    }),
             )
-            .when(!entry.description.is_empty(), |this| {
-                this.child(div().text_size(px(13.)).child(entry.description.clone()))
+            .when(
+                !entry.description.is_empty() && !listing.is_built_in(),
+                |this| this.child(div().text_size(px(13.)).child(entry.description.clone())),
+            )
+            .when(!listing.is_built_in(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .text_size(px(12.))
+                        .text_color(theme::muted())
+                        .children(permission_lines(listing)),
+                )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .text_size(px(12.))
-                    .text_color(theme::muted())
-                    .children(permission_lines(listing)),
-            )
             .when(!entry.keywords.is_empty(), |this| {
                 this.child(
                     div()
@@ -367,6 +373,16 @@ fn permission_lines(listing: &Listing) -> Vec<String> {
     }
     if lines.is_empty() {
         lines.push("• Nothing in the cluster".into());
+    }
+    if !permissions.http.is_empty() {
+        lines.push(format!("• Reach {}", permissions.http.join(", ")));
+    }
+    for credentials in &permissions.credentials {
+        let whose = match credentials.as_str() {
+            services_api::GOOGLE => "Google Cloud, as you are signed in to it",
+            other => other,
+        };
+        lines.push(format!("• Sign requests to {whose}"));
     }
     lines
 }
@@ -460,11 +476,27 @@ impl Render for ExtensionsPage {
                 .into_any_element(),
             ),
             Some(Ok(listings)) => {
-                let listings: Vec<_> = listings
+                let (built_in, listings): (Vec<_>, Vec<_>) = listings
                     .iter()
                     .filter(|listing| matches_search(listing, &search))
                     .cloned()
-                    .collect();
+                    .partition(Listing::is_built_in);
+                if !built_in.is_empty() {
+                    let mut cards = Vec::new();
+                    for listing in &built_in {
+                        cards.push(self.card(listing, index, cx));
+                        index += 1;
+                    }
+                    sections.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(section_title("BUILT IN"))
+                            .children(cards)
+                            .into_any_element(),
+                    );
+                }
                 let (suggestions, rest): (Vec<_>, Vec<_>) = listings
                     .into_iter()
                     .partition(|listing| listing.installed.is_none() && suggested(listing, &kinds));

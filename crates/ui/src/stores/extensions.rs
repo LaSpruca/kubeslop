@@ -38,6 +38,11 @@ impl ExtensionStore {
         &self.extensions
     }
 
+    /// Whether the extension called `id` is loaded.
+    pub fn has(&self, id: &str) -> bool {
+        self.extensions.iter().any(|info| info.id == id)
+    }
+
     /// The tabs extensions add to objects of a kind, with the extension each is from.
     pub fn object_tabs(&self, kind: &KindId) -> Vec<(String, ObjectTab)> {
         self.extensions

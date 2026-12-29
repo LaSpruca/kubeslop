@@ -77,6 +77,9 @@ impl Sidebar {
         let state = AppState::get(cx).clone();
         cx.observe(&state.contexts, |this, _, cx| this.rebuild(cx))
             .detach();
+        // Helm's folder comes and goes with its extension.
+        cx.observe(&state.extensions, |this, _, cx| this.rebuild(cx))
+            .detach();
         // For the counts next to the lists that are open.
         cx.observe(&state.resources, |_, _, cx| cx.notify())
             .detach();
