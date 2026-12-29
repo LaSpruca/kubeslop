@@ -287,7 +287,7 @@ mod cloudflare_access {
         }
 
         fn config(&self) -> Value {
-            json!({ "teamDomain": "your-team.cloudflareaccess.com", "audience": AUD, "allowedGroups": ["admin"] })
+            json!({ "teamDomain": "your-team.cloudflareaccess.com", "audience": AUD, "claims": { "custom.groups": "admin" } })
         }
 
         fn log(&self, _: Level, _: &str) {}
@@ -367,7 +367,8 @@ mod cloudflare_access {
             );
         };
         assert_eq!(user, "you@example.com");
-        assert_eq!(groups, vec!["admin".to_string()]);
+        // Only the person is acted as.
+        assert!(groups.is_empty());
         assert!(expires.is_some());
         // The keys it fetched are kept for it, and used again.
         let kept = answer.keep.expect("the keys to keep");
@@ -380,7 +381,7 @@ mod cloudflare_access {
             [format!("{TEAM}/cdn-cgi/access/certs")]
         );
 
-        // Not in an allowed group.
+        // Without the claim the settings ask for.
         assert!(matches!(
             ask(token(&team.key, &["others"]), kept.clone()).verdict,
             Verdict::Forbidden { .. }

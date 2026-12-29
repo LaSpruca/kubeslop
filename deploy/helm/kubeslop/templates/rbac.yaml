@@ -19,12 +19,14 @@ rules:
     {{- with .Values.signIn.allowedUsers }}
     resourceNames: {{- toYaml . | nindent 6 }}
     {{- end }}
+  {{- if .Values.signIn.actAsGroups }}
   - apiGroups: [""]
     resources: [groups]
     verbs: [impersonate]
     {{- with .Values.signIn.allowedGroups }}
     resourceNames: {{- toYaml . | nindent 6 }}
     {{- end }}
+  {{- end }}
   {{- else }}
   # Spelled out because "*" would include secrets.
   - apiGroups: [""]

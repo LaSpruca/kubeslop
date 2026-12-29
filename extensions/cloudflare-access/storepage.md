@@ -6,13 +6,14 @@ cluster's role bindings then decide what each of them may do.
 
 Access adds a token it signed to every request it lets through. The extension checks that token
 against your team's published keys (its signature, which team issued it, which Access application
-it's for, and that it hasn't run out) and tells the server who it names and their groups. The
-server then acts as that person in the cluster, with Kubernetes impersonation.
+it's for, and that it hasn't run out) and tells the server who it names. The server then acts as
+that person in the cluster, with Kubernetes impersonation: only the person, never the token's
+groups, so role bindings name people.
 
 - Requests without a good token are refused, the page included, so nothing that gets around Access
   reaches the cluster.
-- You can narrow who may use kubeslop at all, by email or group. Everybody else gets a page saying
-  they aren't allowed.
+- You can narrow who may use kubeslop at all by the claims in their token, such as a group or a
+  country. Everybody else gets a page saying they aren't allowed.
 - A connection ends when its token runs out, and the page connects again with the next one.
 
 It only runs on a server: the desktop app never asks it anything.
@@ -27,9 +28,10 @@ signIn:
   method: extension
   extension: nz.laspruca.kubeslop.cloudflare-access
   host: kubeslop.example.com
-  # Role bindings name cf:you@example.com and cf:admin. Only these groups are acted as.
+  # Role bindings name people, as cf:you@example.com. Only they are acted as, and no groups.
   identityPrefix: "cf:"
-  allowedGroups: ["cf:admin"]
+  allowedUsers: ["cf:you@example.com"]
+  actAsGroups: false
 extensions:
   - id: nz.laspruca.kubeslop.cloudflare-access
     version: 0.1.0
@@ -37,19 +39,19 @@ extensions:
       teamDomain: your-team.cloudflareaccess.com
       # The Access application's Application Audience (AUD) tag.
       audience: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-      # Optional: who may use kubeslop at all.
-      allowedGroups: [admin]
-      allowedEmails: ["you@example.com"]
+      # Optional: who may use kubeslop at all, by their token's claims.
+      claims:
+        custom.groups: admin
 ```
 
 - **In Cloudflare Zero Trust**, the team domain is in *Settings*, and the AUD tag on the Access
-  application's *Overview*. Groups reach the token through your identity provider's custom OIDC
-  claims, as `custom.groups`; set `groupsClaim` if they are somewhere else.
-- **In the cluster**, bind roles to the prefixed names. For example, everybody in `admin` may do
+  application's *Overview*. Claims your identity provider adds, such as groups, are under
+  `custom`.
+- **In the cluster**, bind roles to each person's prefixed name. For example, to let one person do
   anything:
 
   ```sh
-  kubectl create clusterrolebinding kubeslop-cf-admin --clusterrole=cluster-admin --group=cf:admin
+  kubectl create clusterrolebinding kubeslop-you --clusterrole=cluster-admin --user=cf:you@example.com
   ```
 
 ## Settings
@@ -58,8 +60,6 @@ extensions:
 |---|---|
 | `teamDomain` | Your team's domain, such as `your-team.cloudflareaccess.com`. Required. |
 | `audience` | The Access application's AUD tag, or a list of them. Required. |
-| `allowedEmails` | Only these people may use kubeslop. An entry starting with `@`, such as `@example.com`, lets in a whole domain. |
-| `allowedGroups` | Only people in these groups may use kubeslop. Without this or `allowedEmails`, everybody Access lets through gets in, and can still do only what their role bindings allow. |
-| `groupsClaim` | Where the token keeps groups, as a dotted path. By default `custom.groups`, then `groups`. |
+| `claims` | Only people whose token has these claims may use kubeslop. Each key is a dotted path into the token, such as `custom.groups` or `country`. A claim matches when it equals the value or, being a list, holds it; a list of values lets in any of them. Every claim named has to match. Without it, everybody Access lets through gets in, and can still do only what their role bindings allow. |
 
 Service tokens sign in as their `common_name`.

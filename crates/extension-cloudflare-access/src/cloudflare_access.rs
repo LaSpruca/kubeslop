@@ -5,8 +5,8 @@
 //! Cloudflare says to: an RS256 signature by one of the keys your team publishes at
 //! `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, issued by that team, for your
 //! application's AUD tag, and not run out. Whoever it names is who the server acts as, so the
-//! cluster's role bindings decide what they may do; the settings can also let in only some
-//! people.
+//! cluster's role bindings decide what they may do; the settings can also let in only those whose
+//! token has some claims.
 //!
 //! Checking the token is what matters: anything that reaches the server without going through
 //! Access, such as another pod or a port-forward, has no token Access signed.
@@ -17,16 +17,20 @@
 //! {
 //!   "teamDomain": "your-team.cloudflareaccess.com",
 //!   "audience": "the application's AUD tag",
-//!   "allowedEmails": ["you@example.com", "@example.com"],
-//!   "allowedGroups": ["admin"],
-//!   "groupsClaim": "custom.groups"
+//!   "claims": {
+//!     "custom.groups": "admin",
+//!     "country": ["NZ", "AU"]
+//!   }
 //! }
 //! ```
 //!
-//! `audience` may be a list. With neither `allowedEmails` nor `allowedGroups`, everybody Access
-//! lets through is let in; an entry of `allowedEmails` starting with `@` lets in a whole domain.
-//! `groupsClaim` is where the token keeps groups, as a path of names; by default
-//! `custom.groups`, where custom OIDC claims put them, then `groups`.
+//! `audience` may be a list. `claims` lets in only those whose token has every claim named, each
+//! a path of names into the token. A claim matches a value when it is that value or, being a list
+//! such as groups, holds it; given a list of values, any one of them will do. Without `claims`,
+//! everybody Access lets through is let in. Either way the server acts only as the person: the
+//! token's groups are not passed on, so role bindings name people.
+
+use std::collections::BTreeMap;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
 use kubeslop_extension::{
@@ -107,12 +111,9 @@ pub struct Config {
     pub team_domain: String,
     /// The application's AUD tag, or several.
     pub audience: OneOrMore,
+    /// The claims a token must have to be let in, by their path, such as `custom.groups`.
     #[serde(default)]
-    pub allowed_emails: Vec<String>,
-    #[serde(default)]
-    pub allowed_groups: Vec<String>,
-    #[serde(default)]
-    pub groups_claim: Option<String>,
+    pub claims: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -178,21 +179,24 @@ impl Config {
         Ok(audiences)
     }
 
-    /// Whether the settings let in somebody Access let through.
-    fn lets_in(&self, email: &str, groups: &[String]) -> bool {
-        if self.allowed_emails.is_empty() && self.allowed_groups.is_empty() {
-            return true;
-        }
-        let email = email.to_ascii_lowercase();
-        self.allowed_emails.iter().any(|allowed| {
-            let allowed = allowed.trim().to_ascii_lowercase();
-            match allowed.starts_with('@') {
-                true => email.ends_with(&allowed),
-                false => email == allowed,
+    /// Whether the settings let in somebody Access let through, by their token's claims.
+    pub fn lets_in(&self, claims: &Value) -> bool {
+        self.claims.iter().all(|(path, wanted)| {
+            let Some(claim) = path
+                .split('.')
+                .try_fold(claims, |value, name| value.get(name))
+            else {
+                return false;
+            };
+            let has = |wanted: &Value| match claim {
+                Value::Array(held) => held.contains(wanted),
+                claim => claim == wanted,
+            };
+            match wanted {
+                Value::Array(any) => any.iter().any(has),
+                one => has(one),
             }
-        }) || groups
-            .iter()
-            .any(|group| self.allowed_groups.contains(group))
+        })
     }
 }
 
@@ -225,8 +229,9 @@ impl Keys {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Claims {
     pub user: String,
-    pub groups: Vec<String>,
     pub expires: i64,
+    /// All of them, for the settings' `claims` to look at.
+    pub all: Value,
 }
 
 /// Why a token doesn't check out.
@@ -324,31 +329,11 @@ pub fn verify(token: &str, config: &Config, keys: &Keys, now: i64) -> Result<Cla
         .find(|user| !user.is_empty())
         .ok_or_else(|| untrusted("The Cloudflare Access token doesn't say who it is for"))?
         .to_string();
-    let groups = groups(&claims, config.groups_claim.as_deref());
     Ok(Claims {
         user,
-        groups,
         expires,
+        all: claims,
     })
-}
-
-/// The groups a token names, from `claim`, a path such as `custom.groups`.
-fn groups(claims: &Value, claim: Option<&str>) -> Vec<String> {
-    let at = |path: &str| {
-        path.split('.')
-            .try_fold(claims, |value, name| value.get(name))
-            .and_then(Value::as_array)
-    };
-    let found = match claim {
-        Some(claim) => at(claim),
-        None => at("custom.groups").or_else(|| at("groups")),
-    };
-    found
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(String::from)
-        .collect()
 }
 
 fn public_key(key: &Key) -> Result<RsaPublicKey, ()> {
@@ -443,14 +428,15 @@ pub fn authenticate(
         checked = verify(token, config, &keys, now);
     }
     let verdict = match checked {
-        Ok(claims) if config.lets_in(&claims.user, &claims.groups) => Verdict::SignedIn {
+        // Only the person is acted as: role bindings name people, not the token's groups.
+        Ok(claims) if config.lets_in(&claims.all) => Verdict::SignedIn {
             user: claims.user,
-            groups: claims.groups,
+            groups: Vec::new(),
             expires: Some(claims.expires),
         },
         Ok(claims) => Verdict::Forbidden {
             reason: format!(
-                "{} is signed in to Cloudflare Access, but isn't one of the people allowed to use kubeslop here",
+                "{} is signed in to Cloudflare Access, but their token doesn't have the claims kubeslop asks for here",
                 claims.user
             ),
         },
@@ -558,13 +544,13 @@ mod tests {
 
     #[test]
     fn a_good_token_names_who_it_is_for() {
-        let claims = verify(&token(0, "one", &claims()), &config(), &keys(), NOW).unwrap();
+        let checked = verify(&token(0, "one", &claims()), &config(), &keys(), NOW).unwrap();
         assert_eq!(
-            claims,
+            checked,
             Claims {
                 user: "you@example.com".into(),
-                groups: vec!["admin".into(), "cf-access".into()],
                 expires: NOW + 3600,
+                all: claims(),
             }
         );
     }
@@ -628,21 +614,21 @@ mod tests {
         let mut service = claims();
         service.as_object_mut().unwrap().remove("email");
         service["common_name"] = json!("abc.access");
-        service["groups"] = json!(["robots"]);
-        service.as_object_mut().unwrap().remove("custom");
         let claims = verify(&token(0, "one", &service), &config(), &keys(), NOW).unwrap();
         assert_eq!(claims.user, "abc.access");
-        assert_eq!(claims.groups, vec!["robots".to_string()]);
         let config = Config {
-            groups_claim: Some("custom.teams".into()),
             audience: OneOrMore::More(vec!["other".into(), AUD.into()]),
             team_domain: "https://Your-Team.cloudflareaccess.com/".into(),
             ..config()
         };
-        let mut teams = super::tests::claims();
-        teams["custom"]["teams"] = json!(["ops"]);
-        let claims = verify(&token(0, "one", &teams), &config, &keys(), NOW).unwrap();
-        assert_eq!(claims.groups, vec!["ops".to_string()]);
+        let claims = verify(
+            &token(0, "one", &super::tests::claims()),
+            &config,
+            &keys(),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(claims.user, "you@example.com");
     }
 
     /// Answers for the team's keys with those it is given, counting how often it is asked.
@@ -784,34 +770,47 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_can_let_in_only_some() {
+    fn the_settings_can_let_in_only_those_with_some_claims() {
         let host = FakeHost::new(vec![published(0, "one")]);
         let good = request(&token(0, "one", &claims()), Value::Null);
-        let only = |emails: &[&str], groups: &[&str]| {
+        let only = |wanted: Value| {
             let config = Config {
-                allowed_emails: emails.iter().map(|email| email.to_string()).collect(),
-                allowed_groups: groups.iter().map(|group| group.to_string()).collect(),
+                claims: serde_json::from_value(wanted).unwrap(),
                 ..config()
             };
             authenticate(&host, &config, &good, NOW).unwrap().verdict
         };
-        assert!(matches!(only(&[], &["admin"]), Verdict::SignedIn { .. }));
-        assert!(matches!(
-            only(&["You@Example.com"], &[]),
-            Verdict::SignedIn { .. }
+        let let_in = |wanted: Value| matches!(only(wanted), Verdict::SignedIn { .. });
+        // Nothing asked for: everybody Access let through.
+        assert!(let_in(json!({})));
+        // A list claim holds the value; a plain one equals it.
+        assert!(let_in(json!({ "custom.groups": "admin" })));
+        assert!(let_in(
+            json!({ "country": "NZ", "email": "you@example.com" })
         ));
-        assert!(matches!(
-            only(&["@example.com"], &[]),
-            Verdict::SignedIn { .. }
+        // A list of values: any one of them.
+        assert!(let_in(json!({ "country": ["AU", "NZ"] })));
+        assert!(let_in(json!({ "custom.groups": ["ops", "cf-access"] })));
+        // Every claim named has to match, and one that isn't there doesn't.
+        assert!(!let_in(
+            json!({ "custom.groups": "admin", "country": "AU" })
         ));
-        assert!(matches!(
-            only(&["boss@example.com"], &["ops"]),
-            Verdict::Forbidden { .. }
-        ));
-        assert!(matches!(
-            only(&["@example.org"], &[]),
-            Verdict::Forbidden { .. }
-        ));
+        assert!(!let_in(json!({ "custom.groups": "ops" })));
+        assert!(!let_in(json!({ "custom.teams": "admin" })));
+        assert!(!let_in(json!({ "email": "You@Example.com" })));
+    }
+
+    #[test]
+    fn only_the_person_is_acted_as() {
+        let host = FakeHost::new(vec![published(0, "one")]);
+        let good = request(&token(0, "one", &claims()), Value::Null);
+        let Verdict::SignedIn { user, groups, .. } =
+            authenticate(&host, &config(), &good, NOW).unwrap().verdict
+        else {
+            panic!("not signed in");
+        };
+        assert_eq!(user, "you@example.com");
+        assert!(groups.is_empty(), "the token's groups aren't passed on");
     }
 
     #[test]
