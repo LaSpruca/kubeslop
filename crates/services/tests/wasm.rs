@@ -119,12 +119,23 @@ fn the_argo_cd_component_draws_and_acts_through_the_host() {
         .invoke(host.clone(), &target(), "refresh", &Value::Null)
         .unwrap();
     assert!(done.message.is_some());
+    let synced = loaded
+        .runnable
+        .invoke(host.clone(), &target(), "sync", &Value::Null)
+        .unwrap();
+    assert!(synced.message.is_some());
     let requests = host.requests.lock().unwrap();
     assert!(
         requests
             .iter()
             .any(|request| request.method == Method::Patch)
     );
+    assert!(requests.iter().any(|request| {
+        request.method == Method::Patch
+            && request.body.as_ref().is_some_and(|body| {
+                body["operation"]["initiatedBy"]["username"] == "kubeslop"
+            })
+    }));
 
     // Errors come back as errors, not as traps.
     let unknown = loaded
