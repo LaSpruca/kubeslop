@@ -1,6 +1,8 @@
 # Publishes an extension in extensions/ when a tag like extension/argocd/v0.1.0 is pushed: builds
 # it, pushes it to ghcr.io, signs its digest, and opens a pull request to the store adding the
-# version, which merges itself once the store's checks pass.
+# version, which merges itself once the store's checks pass. The tag needs the version's
+# changelog, extensions/NAME/changelog.vX.Y.Z.md. Changes to a page between versions are sent by
+# store-pages.yml.
 #
 # Needs two secrets: EXTENSION_SIGNING_KEY, the OpenSSH key packages are signed with, and
 # STORE_TOKEN, a token that may open pull requests in the store as the extensions' owner. The
@@ -34,6 +36,12 @@ jobs:
           declared=$(sed -n 's/^version: *//p' "$manifest" | head -1)
           if [[ "$version" != "$declared" ]]; then
             echo "::error::the tag says $version, but $manifest says $declared"
+            exit 1
+          fi
+          # Every published version says what changed in it, on the store's page.
+          changelog="extensions/$name/changelog.v$version.md"
+          if [[ ! -s "$changelog" ]]; then
+            echo "::error::$changelog is missing: write what changed in $version, then tag again"
             exit 1
           fi
           id=$(sed -n 's/^id: *//p' "$manifest" | head -1)

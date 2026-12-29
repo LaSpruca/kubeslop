@@ -126,8 +126,9 @@ its keywords and the kinds that suggest it. Its page on the store's site comes f
 
 Raw HTML in the Markdown is dropped, as are links that aren't http(s), mailto or relative.
 
-Tag `extension/NAME/vX.Y.Z`, where the version is the manifest's. The *Publish an extension*
-workflow then:
+Tag `extension/NAME/vX.Y.Z`, where the version is the manifest's, once
+`extensions/NAME/changelog.vX.Y.Z.md` says what changed in it: without it the tag publishes
+nothing. The *Publish an extension* workflow then:
 
 1. builds the package and pushes it to `ghcr.io/laspruca/kubeslop-NAME`;
 2. signs its digest with the `EXTENSION_SIGNING_KEY` secret;
@@ -140,3 +141,9 @@ workflow then:
 ```bash
 git tag extension/gcp/v0.1.0 && git push origin extension/gcp/v0.1.0
 ```
+
+Between versions, changes to a page (`storepage.md`, a changelog, an image) reach the store when
+they reach `main`: the *Update store pages* workflow opens a pull request to the store for each
+extension whose page changed, on the branch `pages/<id>`, kept up to date by later pushes and
+merged once the store's checks pass. It sends the changelogs of versions the store lists, and
+nothing for an extension the store doesn't list yet. Run it by hand to send every page.

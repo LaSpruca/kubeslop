@@ -1,6 +1,7 @@
 ---
-# No screenshots yet: the store shows the extension's initial instead.
-screenshots: []
+screenshots:
+  - src: ./img/sync-tab.png
+    alt: The Sync tab on an Application, with one resource out of sync
 ---
 
 Sync, refresh and inspect Argo CD Applications without leaving kubeslop. Everything goes through

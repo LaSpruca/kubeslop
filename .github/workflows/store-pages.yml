@@ -1,0 +1,80 @@
+# Sends changes to extensions' store pages (storepage.md, changelogs and img/ in extensions/NAME/)
+# to the store when they reach main, without a new version: one pull request per extension, kept
+# up to date on the branch pages/<id>, which merges itself once the store's checks pass. New
+# versions, and their pages, are sent by extensions.yml when they are tagged.
+name: Update store pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "extensions/*/storepage.md"
+      - "extensions/*/changelog.v*.md"
+      - "extensions/*/img/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-pages
+  cancel-in-progress: false
+
+jobs:
+  pages:
+    runs-on: ubuntu-24.04
+    env:
+      STORE: ${{ vars.EXTENSION_STORE || 'LaSpruca/kubeslop-extensions' }}
+      HAS_STORE_TOKEN: ${{ secrets.STORE_TOKEN != '' }}
+    steps:
+      - name: Without STORE_TOKEN, there is nowhere to send them
+        if: env.HAS_STORE_TOKEN != 'true'
+        run: echo "::warning::STORE_TOKEN isn't set, so the store's pages aren't updated"
+      - uses: actions/checkout@v7
+        if: env.HAS_STORE_TOKEN == 'true'
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v7
+        if: env.HAS_STORE_TOKEN == 'true'
+        with:
+          repository: ${{ env.STORE }}
+          token: ${{ secrets.STORE_TOKEN }}
+          path: store
+      - name: Open or update a pull request to the store for each changed page
+        if: env.HAS_STORE_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.STORE_TOKEN }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          pip install --quiet pyyaml==6.0.3
+          # By hand, every extension; on a push, those whose page changed in it.
+          if [[ "${{ github.event_name }}" == push ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            names=$(git diff --name-only "$BEFORE" "$GITHUB_SHA" -- extensions | cut -d/ -f2 | sort -u)
+          else
+            names=$(find extensions -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+          fi
+          git -C store config user.name "kubeslop release"
+          git -C store config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for name in $names; do
+            [[ -f "extensions/$name/kubeslop-extension.yaml" ]] || continue
+            id=$(sed -n 's/^id: *//p' "extensions/$name/kubeslop-extension.yaml" | head -1)
+            branch="pages/$id"
+            git -C store switch -q --force-create "$branch" origin/main
+            written=$(script/store-listing --pages "$name" store)
+            if [[ "$written" == unchanged || "$written" == "not listed" ]]; then
+              echo "$id: $written" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            git -C store add -A "extensions/$id"
+            git -C store commit -q -m "Update the store page of $id" \
+              -m "From ${{ github.server_url }}/${{ github.repository }}/commit/$GITHUB_SHA"
+            git -C store push -q --force origin "$branch"
+            url=$(gh pr list --repo "$STORE" --head "$branch" --json url --jq '.[0].url')
+            if [[ -z "$url" ]]; then
+              url=$(gh pr create --repo "$STORE" --head "$branch" --base main \
+                --title "Update the store page of $id" \
+                --body "From ${{ github.server_url }}/${{ github.repository }}/commit/$GITHUB_SHA, by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}.")
+            fi
+            gh pr merge "$url" --repo "$STORE" --auto --squash
+            echo "$id: $url" >> "$GITHUB_STEP_SUMMARY"
+          done
