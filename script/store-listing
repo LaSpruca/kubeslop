@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """Adds a published version of an extension in extensions/ to its listing in a store checkout,
 writing the listing from extensions/NAME/listing.yaml and the manifest if it isn't there yet.
+Its page on the store's site comes along: extensions/NAME/storepage.md, the changelog.vX.Y.Z.md
+of each listed version, and the images in img/. The store's copies follow kubeslop's, removed
+when they are removed here.
 
     script/store-listing NAME VERSION PACKAGE STORE [--signature FILE] [--public-key KEY]
+    script/store-listing --pages NAME STORE
+
+With --pages it only brings the page up to date, for the versions the store already lists, and
+says `not listed` when the store doesn't list the extension yet.
 
 PACKAGE is the package pinned to its digest. Says `unchanged` when the store already lists the
-version just so, and fails when it lists the version differently: a listed version never
-changes.
+version just so, with the same page, and fails when it lists the version differently: a listed
+version never changes.
 """
 
 import argparse
+import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -48,7 +57,7 @@ def listing(name, version, package, store, signature=None, public_key=None):
                 **entry,
                 "signature": entry.get("signature", "").strip(),
             }:
-                return path, None
+                return path, None, [known["version"] for known in versions]
             sys.exit(f"the store already lists {manifest['id']} {version} differently: publish a new version")
     if listed.get("publicKey") and not signature:
         sys.exit(f"the store's listing of {manifest['id']} is signed, so this version has to be signed too")
@@ -70,10 +79,56 @@ def listing(name, version, package, store, signature=None, public_key=None):
         ],
     }
     written = {field: written[field] for field in FIELDS if written.get(field) not in (None, "", [])}
-    return path, written
+    return path, written, [known["version"] for known in written["versions"]]
+
+
+PAGE = re.compile(r"^(storepage\.md|changelog\.v(?P<version>.+)\.md|img/[a-z0-9][a-z0-9._-]{0,63}\.(png|jpe?g|webp|gif))$")
+
+
+def page_files(folder, versions):
+    """The files of a listing's page in a folder, by their path in it."""
+    found = {}
+    for file in sorted(folder.rglob("*")) if folder.exists() else []:
+        relative = file.relative_to(folder).as_posix()
+        match = PAGE.match(relative)
+        if file.is_file() and match and (match["version"] is None or match["version"] in versions):
+            found[relative] = file
+    return found
+
+
+def copy_page(name, store_folder, versions):
+    """Makes the store's copy of the page what it is here. Says whether anything changed."""
+    ours = page_files(ROOT / "extensions" / name, versions)
+    theirs = page_files(store_folder, versions)
+    changed = False
+    for relative, file in ours.items():
+        target = store_folder / relative
+        if not target.exists() or target.read_bytes() != file.read_bytes():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(file, target)
+            changed = True
+    for relative, file in theirs.items():
+        if relative not in ours:
+            file.unlink()
+            changed = True
+    return changed
+
+
+def pages(name, store):
+    manifest = yaml.safe_load((ROOT / "extensions" / name / "kubeslop-extension.yaml").read_text())
+    path = Path(store) / "extensions" / manifest["id"] / "listing.yaml"
+    if not path.exists():
+        print("not listed")
+        return
+    versions = [known["version"] for known in yaml.safe_load(path.read_text()).get("versions", [])]
+    print(path if copy_page(name, path.parent, versions) else "unchanged")
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--pages":
+        if len(sys.argv) != 4:
+            sys.exit("usage: script/store-listing --pages NAME STORE")
+        return pages(sys.argv[2], sys.argv[3])
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("name")
     parser.add_argument("version")
@@ -82,7 +137,7 @@ def main():
     parser.add_argument("--signature")
     parser.add_argument("--public-key")
     arguments = parser.parse_args()
-    path, written = listing(
+    path, written, versions = listing(
         arguments.name,
         arguments.version,
         arguments.package,
@@ -90,13 +145,12 @@ def main():
         arguments.signature,
         arguments.public_key,
     )
-    if written is None:
-        print("unchanged")
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump(written, sort_keys=False, width=200, allow_unicode=True)
-    path.write_text("# Written by kubeslop's release workflow.\n" + text)
-    print(path)
+    if written is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = yaml.safe_dump(written, sort_keys=False, width=200, allow_unicode=True)
+        path.write_text("# Written by kubeslop's release workflow.\n" + text)
+    page_changed = copy_page(arguments.name, path.parent, versions)
+    print(path if written is not None or page_changed else "unchanged")
 
 
 if __name__ == "__main__":

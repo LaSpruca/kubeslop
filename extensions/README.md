@@ -106,19 +106,44 @@ The server takes the same variable.
 ## Publishing
 
 Beside its manifest, an extension here has a `listing.yaml`: what the store says about it, such as
-its keywords and the kinds that suggest it.
+its keywords and the kinds that suggest it. Its page on the store's site comes from beside it too:
 
-Tag `extension/NAME/vX.Y.Z`, where the version is the manifest's. The *Publish an extension*
-workflow then:
+- `storepage.md`, the page itself, in Markdown. Its front matter can name screenshots, which open
+  the page and give the store's grid its picture, and an icon:
+
+  ```markdown
+  ---
+  icon: ./img/icon.png
+  screenshots:
+    - src: ./img/sync-tab.png
+      alt: The Sync tab on an Application
+  ---
+  ```
+
+- `changelog.vX.Y.Z.md`, what changed in that version, with an optional `date: 2026-12-31` in
+  its front matter. The store shows them on the version's entry.
+- `img/`, the images: PNG, JPEG, WebP or GIF, at most 2 MiB each. No SVG.
+
+Raw HTML in the Markdown is dropped, as are links that aren't http(s), mailto or relative.
+
+Tag `extension/NAME/vX.Y.Z`, where the version is the manifest's, once
+`extensions/NAME/changelog.vX.Y.Z.md` says what changed in it: without it the tag publishes
+nothing. The *Publish an extension* workflow then:
 
 1. builds the package and pushes it to `ghcr.io/laspruca/kubeslop-NAME`;
 2. signs its digest with the `EXTENSION_SIGNING_KEY` secret;
 3. checks the package can be pulled without signing in. A new package on ghcr.io starts out
    private: make it public in its settings once, then re-run the job;
 4. opens a pull request to [the store](https://github.com/LaSpruca/kubeslop-extensions), as the
-   `STORE_TOKEN` secret's account, adding the version to the listing, and sets it to merge itself
-   once the store's checks pass. The store's index is published again when it merges.
+   `STORE_TOKEN` secret's account, adding the version to the listing and bringing the page's
+   files with it, and sets it to merge itself once the store's checks pass. The store's index is published again when it merges.
 
 ```bash
 git tag extension/gcp/v0.1.0 && git push origin extension/gcp/v0.1.0
 ```
+
+Between versions, changes to a page (`storepage.md`, a changelog, an image) reach the store when
+they reach `main`: the *Update store pages* workflow opens a pull request to the store for each
+extension whose page changed, on the branch `pages/<id>`, kept up to date by later pushes and
+merged once the store's checks pass. It sends the changelogs of versions the store lists, and
+nothing for an extension the store doesn't list yet. Run it by hand to send every page.
