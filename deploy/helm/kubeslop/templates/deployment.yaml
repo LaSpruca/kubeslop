@@ -1,3 +1,19 @@
+{{- /* With oidc, an oauth2-proxy in the pod signs people in; with extension, the server asks an
+installed extension, such as Cloudflare Access, about every request. */}}
+{{- $method := .Values.signIn.method | default "oidc" }}
+{{- if not (has $method (list "oidc" "extension")) }}
+{{- fail (printf "signIn.method is %q: it is oidc or extension" $method) }}
+{{- end }}
+{{- $proxy := and .Values.signIn.enabled (eq $method "oidc") }}
+{{- $byExtension := and .Values.signIn.enabled (eq $method "extension") }}
+{{- if $byExtension }}
+{{- $id := required "signIn.extension names the extension that signs people in, such as nz.laspruca.kubeslop.cloudflare-access" .Values.signIn.extension }}
+{{- $listed := hasKey (.Values.builtinExtensions | default dict) $id }}
+{{- range .Values.extensions }}{{ if eq .id $id }}{{ $listed = true }}{{ end }}{{ end }}
+{{- if not $listed }}
+{{- fail (printf "signIn.extension is %s, but extensions doesn't install it" $id) }}
+{{- end }}
+{{- end }}
 {{- if and .Values.ingress.enabled (not .Values.signIn.enabled) }}
 {{- fail "ingress.enabled needs signIn.enabled: without it anyone who finds the address can read the cluster" }}
 {{- end }}
@@ -45,13 +61,20 @@ spec:
             - name: KUBESLOP_NAMESPACE
               valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
             {{- if .Values.signIn.enabled }}
+            {{- if $proxy }}
             - { name: KUBESLOP_LISTEN, value: "127.0.0.1:8080" }
             - { name: KUBESLOP_SIGN_IN, value: proxy }
             - name: KUBESLOP_PROXY_SECRET
               valueFrom: { secretKeyRef: { name: {{ .Values.signIn.existingSecret | quote }}, key: proxy-secret } }
+            - { name: KUBESLOP_USER_HEADER, value: {{ .Values.signIn.userHeader | quote }} }
+            {{- else }}
+            # Every request, the page included, has to be one the extension signs somebody in for.
+            - { name: KUBESLOP_LISTEN, value: "0.0.0.0:8080" }
+            - { name: KUBESLOP_SIGN_IN, value: extension }
+            - { name: KUBESLOP_AUTHENTICATOR, value: {{ .Values.signIn.extension | quote }} }
+            {{- end }}
             {{- $hosts := prepend .Values.hosts (required "signIn.host is needed" .Values.signIn.host) }}
             - { name: KUBESLOP_HOSTS, value: {{ join "," (uniq $hosts) | quote }} }
-            - { name: KUBESLOP_USER_HEADER, value: {{ .Values.signIn.userHeader | quote }} }
             - { name: KUBESLOP_IDENTITY_PREFIX, value: {{ .Values.signIn.identityPrefix | quote }} }
             {{- with .Values.signIn.allowedGroups }}
             - { name: KUBESLOP_ALLOWED_GROUPS, value: {{ join "," . | quote }} }
@@ -64,7 +87,7 @@ spec:
             - { name: KUBESLOP_HOSTS, value: {{ join "," . | quote }} }
             {{- end }}
             {{- end }}
-          {{- if not .Values.signIn.enabled }}
+          {{- if not $proxy }}
           ports:
             - { name: http, containerPort: 8080 }
           readinessProbe:
@@ -73,7 +96,7 @@ spec:
           resources: {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - { name: extensions, mountPath: /var/lib/kubeslop/extensions }
-        {{- if .Values.signIn.enabled }}
+        {{- if $proxy }}
         - name: sign-in
           image: {{ .Values.signIn.proxy.image | quote }}
           securityContext: {{- include "kubeslop.lockedDown" . | nindent 12 }}
