@@ -1,0 +1,25 @@
+[package]
+name = "kubeslop-cloudflare-access"
+description = "Signs people in to a kubeslop server with the token Cloudflare Access adds to each request"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/cloudflare_access.rs"
+
+[dependencies]
+base64.workspace = true
+kubeslop-extension.workspace = true
+serde.workspace = true
+# Pure Rust, so it builds for wasm32-wasip2. Only verifying is done, with public keys, so the
+# timing attack on decrypting (RUSTSEC-2023-0071) doesn't apply.
+rsa = { version = "0.9", default-features = false, features = ["sha2"] }
+sha2 = { version = "0.10", default-features = false, features = ["oid"] }
+
+[dev-dependencies]
+rand = "0.8"
+rsa = { version = "0.9", features = ["sha2"] }
+
+[lints]
+workspace = true

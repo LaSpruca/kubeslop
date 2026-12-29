@@ -36,6 +36,10 @@ wasmtime-wasi = { version = "51", default-features = false, features = ["p2"], o
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 axum = { version = "0.8", features = ["ws"] }
+# To sign tokens for the Cloudflare Access component in tests/wasm.rs.
+rand = "0.8"
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = { version = "0.10", features = ["oid"] }
 
 [features]
 # Extensions compiled to WebAssembly, loaded while running.
