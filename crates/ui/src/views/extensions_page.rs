@@ -3,17 +3,19 @@
 //! server, which installs only what its values list.
 
 use editor::Editor;
+use std::{cell::Cell, rc::Rc};
+
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement, Render,
-    ScrollHandle, SharedString, Styled, Task, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement, Pixels,
+    Render, ScrollHandle, SharedString, Styled, Task, Window, canvas, div, prelude::*, px,
 };
 use services_api::{
-    ErrorKind, Request, Response, ServiceError, Tone,
+    ErrorKind, ExtensionInfo, Request, Response, ServiceError, Tone,
     store::{Detect, Installed, Listing},
 };
 
 use crate::{
-    components::{Button, ScrollbarState, banner, empty, scrollbar, section_title, tag},
+    components::{Button, ScrollbarState, banner, empty, page_tab, page_tabs, scrollbar, tag},
     copy_menu::CopyMenu as _,
     overlays, shell,
     stores::AppState,
@@ -23,6 +25,18 @@ use crate::{
 
 pub const KEY: &str = "extensions";
 
+/// The narrowest a card is laid out, and the space between cards.
+const CARD_WIDTH: f32 = 320.;
+const CARD_GAP: f32 = 12.;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    /// What is installed, built in included.
+    Installed,
+    /// What the stores offer that isn't installed.
+    Marketplace,
+}
+
 pub struct ExtensionsPage {
     listings: Option<Result<Vec<Listing>, ServiceError>>,
     search: Entity<Editor>,
@@ -30,6 +44,9 @@ pub struct ExtensionsPage {
     busy: Option<String>,
     /// What to add to the Helm values, for the extension it is for.
     snippet: Option<(String, Entity<Editor>)>,
+    tab: Tab,
+    /// How wide the cards' grid was last drawn, to know how many columns fit.
+    width: Rc<Cell<Pixels>>,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
     scrollbar: ScrollbarState,
@@ -51,6 +68,8 @@ impl ExtensionsPage {
             search,
             busy: None,
             snippet: None,
+            tab: Tab::Installed,
+            width: Rc::new(Cell::new(px(0.))),
             focus_handle: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
@@ -84,6 +103,23 @@ impl ExtensionsPage {
             Some(Ok(listings)) => listings,
             _ => &[],
         }
+    }
+
+    #[doc(hidden)]
+    pub fn search_field(&self) -> Entity<Editor> {
+        self.search.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    #[doc(hidden)]
+    pub fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.scroll.set_offset(gpui::Point::default());
+        cx.notify();
     }
 
     #[doc(hidden)]
@@ -196,10 +232,18 @@ impl ExtensionsPage {
         self.send(request, listing.entry.name.clone(), window, cx);
     }
 
-    fn card(&self, listing: &Listing, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn card(
+        &self,
+        listing: &Listing,
+        suggested: bool,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let entry = &listing.entry;
         let latest = entry.latest();
-        let installs = AppState::get(cx).capabilities.read(cx).install_extensions;
+        let state = AppState::get(cx).clone();
+        let installs = state.capabilities.read(cx).install_extensions;
+        let loaded = state.extensions.read(cx).has(&entry.id);
         let busy = self.busy.as_deref() == Some(&entry.id);
         let outdated = matches!((&listing.installed, latest), (Some(installed), Some(latest)) if *installed != latest.version);
         let mut buttons = Vec::new();
@@ -210,18 +254,6 @@ impl ExtensionsPage {
             (Some(_), true, false) => Some("Update in values"),
             (Some(_), false, _) => None,
         };
-        if let Some(label) = label {
-            let listing = listing.clone();
-            buttons.push(
-                Button::new(("install", index), label)
-                    .primary()
-                    .busy(busy)
-                    .disabled(self.busy.is_some() || latest.is_none())
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.install(&listing, window, cx)),
-                    ),
-            );
-        }
         if listing.installed.is_some() && installs {
             let listing = listing.clone();
             buttons.push(
@@ -235,71 +267,117 @@ impl ExtensionsPage {
                     ),
             );
         }
+        if let Some(label) = label {
+            let listing = listing.clone();
+            buttons.push(
+                Button::new(("install", index), label)
+                    .primary()
+                    .busy(busy)
+                    .disabled(self.busy.is_some() || latest.is_none())
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.install(&listing, window, cx)),
+                    ),
+            );
+        }
         let version = match (&listing.installed, latest) {
-            (Some(installed), Some(latest)) if *installed != latest.version => {
-                format!("{installed} installed, {} available", latest.version)
-            }
-            (Some(installed), _) => format!("{installed} installed"),
+            (Some(installed), _) => installed.clone(),
             (None, Some(latest)) => latest.version.clone(),
             (None, None) => "no versions".into(),
+        };
+        // What there is to know about it at a glance, at the foot of the card.
+        let status: Option<(SharedString, gpui::Hsla)> = match (&listing.installed, latest) {
+            (Some(_), Some(latest)) if outdated => Some((
+                format!("{} available", latest.version).into(),
+                theme::accent(),
+            )),
+            (Some(_), _) if !loaded && installs => Some(("Not loaded".into(), theme::error())),
+            (Some(_), _) if loaded => Some(("Loaded".into(), theme::good())),
+            _ => None,
         };
         let snippet = self
             .snippet
             .as_ref()
             .filter(|(id, _)| *id == entry.id)
             .map(|(_, editor)| editor.clone());
+        let byline = match listing.is_built_in() {
+            true if entry.owner.is_empty() => "Built in".to_string(),
+            true => format!("by {} · built in", entry.owner),
+            false => format!("by {} · from {}", entry.owner, listing.store),
+        };
+        let description = match (entry.description.is_empty(), listing.is_built_in()) {
+            (true, true) => "Comes with kubeslop.".to_string(),
+            (true, false) => "No description.".to_string(),
+            (false, _) => entry.description.clone(),
+        };
         div()
             .debug_selector({
                 let id = entry.id.clone();
                 move || format!("extension {id}")
             })
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_2()
-            .p_3()
+            .p_4()
+            .bg(theme::panel())
             .border_1()
             .border_color(theme::border())
             .rounded_lg()
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .items_start()
+                    .gap_3()
+                    .child(monogram(&entry.name))
                     .child(
                         div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(entry.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme::muted())
-                            .child(version),
-                    )
-                    .when(listing.privileged(), |this| {
-                        this.child(tag("privileged").text_color(theme::warning()))
-                    })
-                    .when(listing.signed(), |this| this.child(tag("signed")))
-                    .child(div().flex_1())
-                    .child(div().flex().gap_2().children(buttons)),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(entry.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(12.))
+                                            .text_color(theme::muted())
+                                            .child(version),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(theme::muted())
+                                    .child(byline),
+                            ),
+                    ),
             )
             .child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(theme::muted())
-                    .copy_menu(SharedString::from(entry.id.clone()))
-                    .child(match listing.is_built_in() {
-                        true => format!("{} · comes with kubeslop", entry.id),
-                        false => format!(
-                            "{} · by {} · from {}",
-                            entry.id, entry.owner, listing.store
-                        ),
-                    }),
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .when(suggested, |this| {
+                        this.child(tag("suggested").text_color(theme::accent()))
+                    })
+                    .when(listing.privileged(), |this| {
+                        this.child(tag("privileged").text_color(theme::warning()))
+                    })
+                    .when(listing.signed(), |this| this.child(tag("signed"))),
             )
-            .when(
-                !entry.description.is_empty() && !listing.is_built_in(),
-                |this| this.child(div().text_size(px(13.)).child(entry.description.clone())),
-            )
+            .child(div().text_size(px(13.)).child(description))
             .when(!listing.is_built_in(), |this| {
                 this.child(
                     div()
@@ -337,8 +415,150 @@ impl ExtensionsPage {
                             .child(editor),
                     )
             }))
+            // Keeps the foot at the bottom when a card is stretched to its row.
+            .child(div().flex_1())
+            .child(
+                div()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(theme::row_border())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(theme::faint())
+                            .copy_menu(SharedString::from(entry.id.clone()))
+                            .child(entry.id.clone()),
+                    )
+                    .children(status.map(|(text, color)| {
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(color)
+                            .child(text)
+                    }))
+                    .children(buttons),
+            )
             .into_any_element()
     }
+
+    /// A card for an extension that's loaded but that no store lists, such as one being made.
+    fn loaded_card(info: &ExtensionInfo) -> AnyElement {
+        div()
+            .debug_selector({
+                let id = info.id.clone();
+                move || format!("extension {id}")
+            })
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .bg(theme::panel())
+            .border_1()
+            .border_color(theme::border())
+            .rounded_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(monogram(&info.name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(info.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(12.))
+                                            .text_color(theme::muted())
+                                            .child(info.version.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::muted())
+                                    .child("Not from a store"),
+                            ),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(theme::row_border())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(theme::faint())
+                            .copy_menu(SharedString::from(info.id.clone()))
+                            .child(info.id.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::good())
+                            .child("Loaded"),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+/// The first letter of a name, on a tile, standing in for an icon.
+fn monogram(name: &str) -> gpui::Div {
+    let letter = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".into());
+    div()
+        .flex_none()
+        .size(px(36.))
+        .rounded_md()
+        .bg(theme::raised())
+        .border_1()
+        .border_color(theme::border())
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme::accent())
+        .child(letter)
+}
+
+/// How many cards fit across `width`.
+fn columns(width: Pixels) -> u16 {
+    let fit = ((f32::from(width) + CARD_GAP) / (CARD_WIDTH + CARD_GAP)).floor();
+    fit.clamp(1., 4.) as u16
 }
 
 /// What a listing's newest version may do, a line to a rule.
@@ -433,111 +653,137 @@ impl Item for ExtensionsPage {
 
 impl Render for ExtensionsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let installed = AppState::get(cx).extensions.read(cx).list().to_vec();
+        let loaded = AppState::get(cx).extensions.read(cx).list().to_vec();
         let search = self.search.read(cx).text();
         let kinds = shell::kinds(cx);
-        let mut sections: Vec<AnyElement> = Vec::new();
-        sections.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(section_title("LOADED"))
-                .children(match installed.is_empty() {
-                    true => vec![
-                        div()
-                            .text_color(theme::muted())
-                            .child("No extensions are loaded.")
-                            .into_any_element(),
-                    ],
-                    false => installed
-                        .iter()
-                        .map(|info| {
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(info.name.clone())
-                                .child(
-                                    div()
-                                        .text_color(theme::muted())
-                                        .child(format!("{} {}", info.id, info.version)),
-                                )
-                                .into_any_element()
-                        })
-                        .collect(),
+        let listings = match &self.listings {
+            Some(Ok(listings)) => listings.clone(),
+            _ => Vec::new(),
+        };
+        // Built in first, then by name.
+        let (mut installed, mut available): (Vec<_>, Vec<_>) = listings
+            .iter()
+            .cloned()
+            .partition(|listing| listing.installed.is_some());
+        installed
+            .sort_by_key(|listing| (!listing.is_built_in(), listing.entry.name.to_lowercase()));
+        // Those the clusters look as if they want first.
+        available.sort_by_key(|listing| {
+            (
+                !suggested(listing, &kinds),
+                listing.entry.name.to_lowercase(),
+            )
+        });
+        let unlisted: Vec<_> = loaded
+            .iter()
+            .filter(|info| !listings.iter().any(|listing| listing.entry.id == info.id))
+            .filter(|info| {
+                search.split_whitespace().all(|word| {
+                    let word = word.to_lowercase();
+                    info.name.to_lowercase().contains(&word)
+                        || info.id.to_lowercase().contains(&word)
                 })
-                .into_any_element(),
-        );
-        let mut index = 0;
-        match &self.listings {
-            None => sections.push(empty("Reading the stores…").into_any_element()),
-            Some(Err(error)) => sections.push(
-                banner(
-                    Tone::Error,
-                    format!("The stores can't be read: {}", error.message),
-                )
-                .into_any_element(),
-            ),
-            Some(Ok(listings)) => {
-                let (built_in, listings): (Vec<_>, Vec<_>) = listings
-                    .iter()
-                    .filter(|listing| matches_search(listing, &search))
-                    .cloned()
-                    .partition(Listing::is_built_in);
-                if !built_in.is_empty() {
-                    let mut cards = Vec::new();
-                    for listing in &built_in {
-                        cards.push(self.card(listing, index, cx));
-                        index += 1;
-                    }
-                    sections.push(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(section_title("BUILT IN"))
-                            .children(cards)
-                            .into_any_element(),
-                    );
+            })
+            .cloned()
+            .collect();
+        installed.retain(|listing| matches_search(listing, &search));
+        available.retain(|listing| matches_search(listing, &search));
+        let updates = installed
+            .iter()
+            .filter(|listing| {
+                matches!((&listing.installed, listing.entry.latest()), (Some(installed), Some(latest)) if *installed != latest.version)
+            })
+            .count();
+
+        let mut cards = Vec::new();
+        match self.tab {
+            Tab::Installed => {
+                for (index, listing) in installed.iter().enumerate() {
+                    cards.push(self.card(listing, false, index, cx));
                 }
-                let (suggestions, rest): (Vec<_>, Vec<_>) = listings
-                    .into_iter()
-                    .partition(|listing| listing.installed.is_none() && suggested(listing, &kinds));
-                if !suggestions.is_empty() {
-                    let mut cards = Vec::new();
-                    for listing in &suggestions {
-                        cards.push(self.card(listing, index, cx));
-                        index += 1;
-                    }
-                    sections.push(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(section_title("SUGGESTED FOR YOUR CLUSTERS"))
-                            .children(cards)
-                            .into_any_element(),
-                    );
+                cards.extend(unlisted.iter().map(Self::loaded_card));
+            }
+            Tab::Marketplace => {
+                for (index, listing) in available.iter().enumerate() {
+                    let suggested = suggested(listing, &kinds);
+                    cards.push(self.card(listing, suggested, index, cx));
                 }
-                let mut cards = Vec::new();
-                for listing in &rest {
-                    cards.push(self.card(listing, index, cx));
-                    index += 1;
-                }
-                sections.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section_title("IN THE STORES"))
-                        .when(cards.is_empty(), |this| {
-                            this.child(div().text_color(theme::muted()).child("Nothing matches."))
-                        })
-                        .children(cards)
-                        .into_any_element(),
-                );
             }
         }
+        let body: AnyElement = match (&self.listings, cards.is_empty()) {
+            (None, true) => empty("Reading the stores…").into_any_element(),
+            (_, true) if !search.trim().is_empty() => {
+                empty(format!("No extensions match “{}”.", search.trim())).into_any_element()
+            }
+            (_, true) if self.tab == Tab::Installed => {
+                empty("Nothing is installed. Extensions in the Marketplace add tabs and actions for what your clusters run.").into_any_element()
+            }
+            (Some(Ok(_)), true) => {
+                empty("Everything the stores offer is installed.").into_any_element()
+            }
+            _ => {
+                let width = self.width.clone();
+                let drawn = columns(width.get());
+                let this = cx.entity().downgrade();
+                div()
+                    .relative()
+                    .w_full()
+                    .grid()
+                    .grid_cols(drawn)
+                    .gap(px(CARD_GAP))
+                    .children(cards)
+                    // Measures the grid, and draws again when a different number of columns fits.
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                width.set(bounds.size.width);
+                                if columns(bounds.size.width) != drawn {
+                                    this.update(cx, |_, cx| cx.notify()).ok();
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .into_any_element()
+            }
+        };
+        let error = match &self.listings {
+            Some(Err(error)) => Some(banner(
+                Tone::Error,
+                format!("The stores can't be read: {}", error.message),
+            )),
+            _ => None,
+        };
+        let count = |n: usize| {
+            div()
+                .px_1p5()
+                .rounded_full()
+                .bg(theme::raised())
+                .text_size(px(11.))
+                .text_color(theme::muted())
+                .child(n.to_string())
+        };
+        let tabs = page_tabs()
+            .child(
+                page_tab("installed", "Installed", self.tab == Tab::Installed)
+                    .child(count(installed.len() + unlisted.len()))
+                    .when(updates > 0, |this| {
+                        this.child(div().text_size(px(11.)).text_color(theme::accent()).child(
+                            match updates {
+                                1 => "1 update".to_string(),
+                                n => format!("{n} updates"),
+                            },
+                        ))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Installed, cx))),
+            )
+            .child(
+                page_tab("marketplace", "Marketplace", self.tab == Tab::Marketplace)
+                    .child(count(available.len()))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Marketplace, cx))),
+            );
         div()
             .size_full()
             .flex()
@@ -548,7 +794,6 @@ impl Render for ExtensionsPage {
                     .flex_none()
                     .px_4()
                     .pt_3()
-                    .pb_2()
                     .flex()
                     .items_center()
                     .gap_3()
@@ -558,10 +803,10 @@ impl Render for ExtensionsPage {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child("Extensions"),
                     )
+                    .child(div().flex_1())
                     .child(
                         div()
-                            .flex_1()
-                            .max_w(px(360.))
+                            .w(px(300.))
                             .px_2()
                             .py_1()
                             .border_1()
@@ -570,6 +815,8 @@ impl Render for ExtensionsPage {
                             .child(self.search.clone()),
                     ),
             )
+            .child(tabs)
+            .children(error)
             .child(
                 div()
                     .relative()
@@ -582,10 +829,7 @@ impl Render for ExtensionsPage {
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .p_4()
-                            .flex()
-                            .flex_col()
-                            .gap_6()
-                            .children(sections),
+                            .child(body),
                     )
                     .child(scrollbar(
                         &self.scroll,
